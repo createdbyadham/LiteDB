@@ -1,0 +1,89 @@
+name: Bug report
+description: Something in LiteDB does not work as it should
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. A security problem (a way around write safety, a leaked password) goes to the address in [SECURITY.md](https://github.com/createdbyadham/LiteDB/blob/main/SECURITY.md) instead, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        I approved an agent's UPDATE in LiteDB, then pressed Undo in the Audit tab. I expected the old values back; instead…
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps, and a statement or schema if it matters. Leave out real data and passwords.
+      placeholder: |
+        1. Open a SQLite file with a table `orders (id INTEGER PRIMARY KEY, status TEXT)`
+        2. Run `UPDATE orders SET status = 'x' WHERE id = 1`
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LiteDB version
+      description: The release you installed. The installer's file name has it.
+      placeholder: "2.7.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      multiple: true
+      options:
+        - SQLite
+        - PostgreSQL
+        - Supabase
+        - A CSV, Excel or JSON file
+        - Not database specific
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where in LiteDB
+      multiple: true
+      options:
+        - Table editor (grid)
+        - SQL editor
+        - Text to SQL or inline suggestions
+        - Write safety, approval or the audit log
+        - Undo
+        - An agent over MCP
+        - Connecting (SSL, SSH, saved connections)
+        - Import or export
+        - Schema diagram
+        - Vector search
+        - Install or update
+        - Something else
+  - type: input
+    id: agent
+    attributes:
+      label: Agent host, if an agent was involved
+      placeholder: "Claude Code 2.x, Cursor, Claude Desktop…"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages or screenshots
+      description: Paste the exact message. Screenshots help for anything visual.

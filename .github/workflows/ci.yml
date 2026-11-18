@@ -30,6 +30,20 @@ jobs:
               process.exit(1);
             }
           }
+          // Every download link in the README, not just one of them: the
+          // badges once moved to a new version while the installer links
+          // stayed on the old one.
+          const readme = fs.readFileSync('README.md', 'utf8');
+          const stale = [];
+          for (const m of readme.matchAll(/releases\/(?:tag|download)\/v(\d+\.\d+\.\d+)(?:\/([^)\s"']+))?/g)) {
+            const [whole, linked, asset] = m;
+            if (linked !== version) stale.push(whole);
+            else if (asset && !asset.includes(version)) stale.push(whole);
+          }
+          if (stale.length > 0) {
+            console.error(`README.md links to another version than ${version}:\n  ${stale.join('\n  ')}`);
+            process.exit(1);
+          }
           const pkg = require('./package.json').version;
           if (pkg !== version) {
             console.error(`package.json is ${pkg}, tauri.conf.json is ${version}`);

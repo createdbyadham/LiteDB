@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question or idea to talk through
+    url: https://github.com/createdbyadham/LiteDB/discussions
+    about: How do I…, is this a bug or me, what should LiteDB do next. Discussions are the place.
+  - name: Security problem
+    url: https://github.com/createdbyadham/LiteDB/blob/main/SECURITY.md
+    about: A way around write safety, or a leaked secret. Report it privately, as SECURITY.md says.

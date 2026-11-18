@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: AdhamEhab.LiteDB
+PackageVersion: __VERSION__
+InstallerLocale: en-US
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+ReleaseDate: __RELEASE_DATE__
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/createdbyadham/LiteDB/releases/download/v__VERSION__/LiteDB___VERSION___x64-setup.exe
+  InstallerSha256: __SHA256__
+ManifestType: installer
+ManifestVersion: 1.6.0

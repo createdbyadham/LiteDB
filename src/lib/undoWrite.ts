@@ -1,15 +1,19 @@
-// Undo for an agent's write.
+// Undo for a write, whoever made it: you in the editor or the grid, an
+// import, Text to SQL, or an agent.
 //
-// Before an approved UPDATE or DELETE runs, litedb-mcp saves the rows it is
-// about to touch, keyed by primary key (or SQLite's rowid), next to the audit
-// log; for an UPDATE it also saves the values it is about to write. For a
-// SQLite INSERT it notes the rowids the new rows get. The audit entry links to
-// the file, and Undo in the Audit panel puts the rows back.
+// Before an UPDATE or DELETE runs, the rows it is about to touch are saved,
+// keyed by primary key (or SQLite's rowid), next to the audit log; for an
+// UPDATE also the values it is about to write. For a SQLite INSERT, the rowids
+// the new rows get; for a Postgres INSERT, the new rows themselves, returned
+// by the statement. CREATE TABLE, INDEX and VIEW note the name to drop again;
+// DROP saves the definition (and for a SQLite table, its rows) to rebuild it.
+// The audit entry links to the file, and Undo in the Audit panel puts it back.
 //
 // Undo restores only what is still as the write left it. A deleted row whose
-// key has been reused, or an updated row someone has changed again, is left
-// alone and counted, so undo never overwrites newer work. Cascades and
-// triggers are not undone: only the rows of the table the statement named.
+// key has been reused, an updated or inserted row someone has changed again,
+// a created table that holds rows it did not have, or a dropped name that is
+// in use again, is left alone, so undo never overwrites newer work. Cascades
+// and triggers are not undone: only the rows of the table the statement named.
 //
 // Free of Node, browser and Tauri imports: the server, the app and the
 // self-test share it.
@@ -28,10 +32,15 @@ const CHUNK = 200;
 
 export type Encoded = null | number | string | boolean | { $blob: string } | { $bigint: string };
 
+export type UndoKind = 'delete' | 'update' | 'insert' | 'create' | 'drop';
+
+/** What a CREATE or DROP record is about. */
+export type UndoObject = 'table' | 'index' | 'view';
+
 export interface UndoRecord {
     version: typeof UNDO_VERSION;
     id: string;
-    kind: 'delete' | 'update' | 'insert';
+    kind: UndoKind;
     /** As the statement wrote it, so it can be used in SQL again. */
     table: string;
     dialect: SqlDialect;
@@ -46,8 +55,26 @@ export interface UndoRecord {
     /** UPDATE: the columns it set, and per row the values it was about to write. */
     assigned?: string[];
     after?: Encoded[][];
-    /** SQLite INSERT: the new rows' rowids are greater than `after` and at most `upTo`. */
+    /**
+     * SQLite INSERT: the new rows' rowids are greater than `after` and at most
+     * `upTo`. Without it, an INSERT record holds the new rows themselves in
+     * `rows`, keyed by `key` (a Postgres INSERT, which returned them).
+     */
     rowids?: { after: number; upTo: number };
+    /** CREATE and DROP: the kind of object. `table` holds its name as written. */
+    object?: UndoObject;
+    /** CREATE and DROP on SQLite: the bare name, to look it up in sqlite_master. */
+    lookup?: string;
+    /** CREATE and DROP on SQLite: the schema it is in, when not `main`. */
+    schema?: string | null;
+    /** CREATE TABLE: the rows it held just after; undo drops it only while it still holds that many. */
+    expectRows?: number;
+    /**
+     * DROP: the statements that make it again. The first creates the object;
+     * the rest (a table's indexes and triggers) run after its rows are back,
+     * so a trigger does not fire on them.
+     */
+    definition?: string[];
     capturedAt: string;
     /** Set by the app once undone, so it cannot be undone twice. */
     undoneAt?: string;
@@ -87,8 +114,17 @@ export function decodeValue(value: Encoded): unknown {
     return null;
 }
 
+/** JSON read back as an object, a date as a Date: compared as the text the file keeps. */
+function plain(value: unknown): unknown {
+    if (value instanceof Date) return value.toISOString();
+    if (value && typeof value === 'object' && !(value instanceof Uint8Array)) return JSON.stringify(value);
+    return value;
+}
+
 /** Equal as data: 12.5 and "12.50" are the same number, whichever driver read them. */
-function sameValue(a: unknown, b: unknown): boolean {
+function sameValue(x: unknown, y: unknown): boolean {
+    const a = plain(x);
+    const b = plain(y);
     if (a === null || a === undefined || b === null || b === undefined) return (a ?? null) === (b ?? null);
     const num = (v: unknown) => (typeof v === 'number' || typeof v === 'bigint' ? Number(v) : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
     const na = num(a);
@@ -115,7 +151,7 @@ export function parseUndo(text: string): UndoRecord | null {
     if (!raw || typeof raw !== 'object') return null;
     const r = raw as Record<string, unknown>;
     if (r.version !== UNDO_VERSION || typeof r.id !== 'string' || typeof r.table !== 'string') return null;
-    if (r.kind !== 'delete' && r.kind !== 'update' && r.kind !== 'insert') return null;
+    if (!['delete', 'update', 'insert', 'create', 'drop'].includes(r.kind as string)) return null;
     if (r.dialect !== 'sqlite' && r.dialect !== 'postgres') return null;
     if (!Array.isArray(r.key) || !Array.isArray(r.columns) || !Array.isArray(r.rows)) return null;
     return raw as UndoRecord;
@@ -145,10 +181,13 @@ function keyFilter(record: UndoRecord, keys: unknown[][]): string {
  * the columns it set. Their results go to `planUndo`.
  */
 export function currentStateQueries(record: UndoRecord): string[] {
-    if (record.kind === 'insert' || record.rows.length === 0) return [];
+    if (record.kind === 'create' || record.kind === 'drop') return [];
+    if (record.kind === 'insert' && record.rowids) return [];
+    if (record.rows.length === 0) return [];
     const at = keyIndexes(record);
     if (at.some((i) => i < 0)) return [];
-    const select = [...record.key, ...(record.kind === 'update' ? (record.assigned ?? []) : [])].map(ident).join(', ');
+    const rest = record.kind === 'update' ? (record.assigned ?? []) : record.kind === 'insert' ? record.columns : [];
+    const select = [...record.key, ...rest].map(ident).join(', ');
     const queries: string[] = [];
     for (let i = 0; i < record.rows.length; i += CHUNK) {
         const keys = record.rows.slice(i, i + CHUNK).map((row) => at.map((k) => decodeValue(row[k])));
@@ -159,10 +198,12 @@ export function currentStateQueries(record: UndoRecord): string[] {
 
 export interface UndoPlan {
     statements: string[];
-    /** Rows that will be put back (an estimate for INSERT). */
+    /** Rows that will be put back (an estimate for INSERT); 1 for a CREATE or DROP. */
     restore: number;
     /** Rows left alone because they changed after the write. */
     skipped: number;
+    /** Why nothing can be put back, in a sentence, when that is the case. */
+    reason?: string;
 }
 
 const keyText = (values: unknown[]) => JSON.stringify(values.map((v) => (v instanceof Uint8Array ? Array.from(v) : typeof v === 'bigint' ? v.toString() : v)));
@@ -174,9 +215,12 @@ const keyText = (values: unknown[]) => JSON.stringify(values.map((v) => (v insta
  */
 export function planUndo(record: UndoRecord, current: unknown[][]): UndoPlan {
     const table = record.table;
-    if (record.kind === 'insert') {
+    if (record.kind === 'create' || record.kind === 'drop') {
+        return { statements: [], restore: 0, skipped: 0, reason: 'A CREATE or DROP is planned by planSchemaUndo.' };
+    }
+    if (record.kind === 'insert' && record.rowids) {
         const range = record.rowids;
-        if (!range || range.upTo <= range.after) return { statements: [], restore: 0, skipped: 0 };
+        if (range.upTo <= range.after) return { statements: [], restore: 0, skipped: 0 };
         return {
             statements: [`DELETE FROM ${table} WHERE rowid > ${range.after} AND rowid <= ${range.upTo}`],
             restore: range.upTo - range.after,
@@ -188,6 +232,22 @@ export function planUndo(record: UndoRecord, current: unknown[][]): UndoPlan {
     const width = record.key.length;
     const lit = (v: unknown) => sqlLiteral(v, record.dialect);
     const now = new Map(current.map((row) => [keyText(row.slice(0, width)), row.slice(width)]));
+
+    if (record.kind === 'insert') {
+        // Out again only where the row is still exactly as the insert left it.
+        if (at.some((i) => i < 0)) return { statements: [], restore: 0, skipped: record.rows.length };
+        const gone: unknown[][] = [];
+        for (const row of record.rows) {
+            const key = at.map((k) => decodeValue(row[k]));
+            const held = now.get(keyText(key));
+            if (held && row.every((value, i) => sameValue(held[i], decodeValue(value)))) gone.push(key);
+        }
+        const statements: string[] = [];
+        for (let i = 0; i < gone.length; i += CHUNK) {
+            statements.push(`DELETE FROM ${table} WHERE ${keyFilter(record, gone.slice(i, i + CHUNK))}`);
+        }
+        return { statements, restore: gone.length, skipped: record.rows.length - gone.length };
+    }
 
     if (record.kind === 'delete') {
         // Back in only where the key is free: a reused key is someone else's row now.
@@ -223,4 +283,78 @@ export function planUndo(record: UndoRecord, current: unknown[][]): UndoPlan {
         statements.push(`UPDATE ${table} SET ${set} WHERE ${where}`);
     });
     return { statements, restore: statements.length, skipped };
+}
+
+// --- CREATE and DROP -------------------------------------------------------------
+
+const OBJECT_WORD: Record<UndoObject, string> = { table: 'TABLE', index: 'INDEX', view: 'VIEW' };
+
+/** What there is now, for a CREATE or DROP record. `schemaStateQueries` finds out. */
+export interface SchemaState {
+    /** Whether an object of that kind and name exists now. */
+    exists: boolean;
+    /** A created table that exists: how many rows it holds now. */
+    rows: number | null;
+}
+
+/**
+ * Reads that say what is there now. `exists` returns one value, true or a
+ * count above zero when the object is there. `rows`, for a created table, is
+ * to be run only when it exists, since it reads the table.
+ */
+export function schemaStateQueries(record: UndoRecord): { exists: string; rows: string | null } {
+    const lit = (v: unknown) => sqlLiteral(v, record.dialect);
+    const object = record.object ?? 'table';
+    const master = record.schema ? `${quoteIdent(record.schema, 'column')}.sqlite_master` : 'sqlite_master';
+    const exists =
+        record.dialect === 'postgres'
+            ? `SELECT to_regclass(${lit(record.table)}) IS NOT NULL`
+            : `SELECT COUNT(*) FROM ${master} WHERE type = ${lit(object)} AND name = ${lit(record.lookup ?? record.table)} COLLATE NOCASE`;
+    const rows = record.kind === 'create' && object === 'table' ? `SELECT COUNT(*) FROM ${record.table}` : null;
+    return { exists, rows };
+}
+
+/** The value `schemaStateQueries().exists` returned, as a yes or no. */
+export function existsAnswer(value: unknown): boolean {
+    return value === true || value === 't' || value === 'true' || Number(value) > 0;
+}
+
+/** The writes that undo a CREATE or DROP record, given what is there now. */
+export function planSchemaUndo(record: UndoRecord, state: SchemaState): UndoPlan {
+    const object = record.object ?? 'table';
+    const none = (reason: string): UndoPlan => ({ statements: [], restore: 0, skipped: 0, reason });
+
+    if (record.kind === 'create') {
+        if (!state.exists) return none(`${record.table} is already gone.`);
+        const expected = record.expectRows ?? 0;
+        if (object === 'table' && state.rows !== null && state.rows !== expected) {
+            const now = `${state.rows.toLocaleString('en-US')} row${state.rows === 1 ? '' : 's'}`;
+            return none(
+                `${record.table} holds ${now} now, not the ${expected.toLocaleString('en-US')} it had just after it was made, so dropping it would lose newer rows.`,
+            );
+        }
+        return { statements: [`DROP ${OBJECT_WORD[object]} ${record.table}`], restore: 1, skipped: 0 };
+    }
+
+    if (record.kind === 'drop') {
+        if (state.exists) return none(`Something named ${record.table} exists again, so it is left as it is.`);
+        const definition = record.definition ?? [];
+        if (definition.length === 0) return none(`The definition of ${record.table} was not saved.`);
+        const statements = [definition[0]];
+        if (object === 'table' && record.rows.length > 0) {
+            const lit = (v: unknown) => sqlLiteral(v, record.dialect);
+            const columns = record.columns.map(ident).join(', ');
+            for (let i = 0; i < record.rows.length; i += CHUNK) {
+                const values = record.rows
+                    .slice(i, i + CHUNK)
+                    .map((row) => `(${row.map((v) => lit(decodeValue(v))).join(', ')})`)
+                    .join(', ');
+                statements.push(`INSERT INTO ${record.table} (${columns}) VALUES ${values}`);
+            }
+        }
+        statements.push(...definition.slice(1));
+        return { statements, restore: 1, skipped: 0 };
+    }
+
+    return none('Only a CREATE or DROP record is planned here.');
 }

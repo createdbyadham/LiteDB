@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
+# Render the Scoop bucket for one release into a directory:
+#   scoop.sh <tag> <outdir>
+# writes <outdir>/bucket/litedb.json and <outdir>/README.md. The workflow
+# installs the manifest from there, then pushes the directory to
+# <user>/scoop-bucket.
 set -euo pipefail
 tag=${1:?release tag}
-root=$(cd "$(dirname "$0")/../.." && pwd)
+out=${2:?output directory}
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 version=${tag#v}
 if [ "$tag" != "v${version}" ]; then
   echo "::error::Scoop manifest expects tag v<version>, got ${tag}"
@@ -9,25 +16,31 @@ if [ "$tag" != "v${version}" ]; then
 fi
 
 url="https://github.com/createdbyadham/LiteDB/releases/download/${tag}/LiteDB_${version}_x64-setup.exe"
-hash=$(curl -fsSL "$url" | sha256sum | awk '{print $1}')
-rendered=$(mktemp)
-VERSION="$version" HASH="$hash" TEMPLATE="${root}/packaging/scoop/litedb.json" OUT="$rendered" python3 - <<'PY'
-import json, os, pathlib
-data = json.loads(pathlib.Path(os.environ["TEMPLATE"]).read_text())
-version = os.environ["VERSION"]
-data["version"] = version
-data["architecture"]["64bit"]["url"] = (
-    "https://github.com/createdbyadham/LiteDB/releases/download/"
-    f"v{version}/LiteDB_{version}_x64-setup.exe#/dl.7z"
-)
-data["architecture"]["64bit"]["hash"] = os.environ["HASH"]
-pathlib.Path(os.environ["OUT"]).write_text(json.dumps(data, indent=4) + "\n")
-PY
+hash=$(bash "$here/sha256-url.sh" "$url")
 
-cd "$root"
-export FILES="bucket/litedb.json=${rendered}"
-export COMMIT_MESSAGE="litedb: Update to version ${version}"
-export PR_BODY="Authenticode-signed LiteDB ${version}.
+mkdir -p "$out/bucket"
+VERSION="$version" HASH="$hash" URL="$url" \
+TEMPLATE="$root/packaging/scoop/litedb.json" OUT="$out/bucket/litedb.json" node - <<'JS'
+const fs = require('fs');
+const data = JSON.parse(fs.readFileSync(process.env.TEMPLATE, 'utf8'));
+data.version = process.env.VERSION;
+data.architecture['64bit'].url = `${process.env.URL}#/dl.7z`;
+data.architecture['64bit'].hash = process.env.HASH;
+fs.writeFileSync(process.env.OUT, JSON.stringify(data, null, 4) + '\n');
+JS
 
-- https://github.com/createdbyadham/LiteDB/releases/tag/${tag}"
-bash packaging/publish/fork-pr.sh ScoopInstaller/Extras "litedb-${version}" "litedb: Update to version ${version}"
+cat > "$out/README.md" <<EOF
+# Scoop bucket for LiteDB
+
+\`\`\`powershell
+scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket
+scoop install litedb/litedb
+\`\`\`
+
+[LiteDB](https://github.com/createdbyadham/LiteDB) is a desktop client for
+SQLite and PostgreSQL where an AI agent's writes wait for your Approve and can
+be undone. This bucket is updated by LiteDB's release workflow; the current
+version is ${version}. Report problems in the
+[LiteDB issues](https://github.com/createdbyadham/LiteDB/issues).
+EOF
+echo "Rendered bucket/litedb.json for ${version}"

@@ -15,6 +15,7 @@ import { quoteIdent, type ColumnInfo } from '@/lib/types';
 import { DELIMITERS, detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor, type Delimiter, type InferredType } from '@/lib/db/csv';
 import { fileName } from '@/lib/db/savedConnections';
 import { auditGridWrite } from '@/lib/db/audit';
+import { UndoCollector } from '@/lib/db/undoCapture';
 import { refreshConnectionTables, visibleTables, type OpenConnection } from '@/lib/db/connections';
 
 interface ImportDialogProps {
@@ -131,9 +132,11 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
         if (conn.tables.some((t) => t.name.toLowerCase() === tableName.toLowerCase())) {
           throw new Error(`${tableName} already exists. Pick another name, or import into it.`);
         }
-        const created = await conn.client.createTable(tableName, header.map((name, i) => ({ name, type: sqlTypeFor(types[i] ?? 'text', conn.dialect) })));
+        const createUndo = new UndoCollector(conn);
+        const created = await conn.client.createTable(tableName, header.map((name, i) => ({ name, type: sqlTypeFor(types[i] ?? 'text', conn.dialect) })), createUndo);
         // An entry of its own: it changed no rows, and the table stays if the rows then fail.
-        auditGridWrite(conn, [created], { ok: true });
+        // Its Undo drops the table once the import's own Undo has emptied it.
+        auditGridWrite(conn, [created], { ok: true }, createUndo);
         await refreshConnectionTables(conn.id);
         columns = header;
         rows = body.map((r) => header.map((_, i) => cellValue(r[i], types[i])));
@@ -147,8 +150,10 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
       const summary = (count: number) =>
         `INSERT INTO ${conn.client.qualified(tableName)} (${columns.map((c) => quoteIdent(c, 'column')).join(', ')}) VALUES (…) /* ${count} rows from ${fileName(file.path)} */`;
       attempted = summary(rows.length);
-      const { inserted } = await conn.client.importRows(tableName, columns, rows);
-      auditGridWrite(conn, [summary(inserted)], { ok: true, rows: inserted });
+      const undo = new UndoCollector(conn);
+      const { inserted } = await conn.client.importRows(tableName, columns, rows, { collector: undo, auditSql: attempted });
+      undo.rekey(attempted, summary(inserted));
+      auditGridWrite(conn, [summary(inserted)], { ok: true, rows: inserted }, undo);
       toast({ title: 'Imported', description: `${inserted.toLocaleString()} rows into ${tableName}.` });
       onOpenChange(false);
       onImported(tableName);

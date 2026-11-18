@@ -225,7 +225,8 @@ async function runDirect(
             { maxChanges: limit.maxRows },
         );
         const actualRows = changedRows(statements, results);
-        const undoLink = undo && actualRows > 0 ? await undo.save().catch(() => null) : null;
+        // A CREATE or DROP changes no rows and is still worth saving.
+        const undoLink = undo && (actualRows > 0 || statements[0].kind !== 'write') ? await undo.save().catch(() => null) : null;
         const note = await flushNote(ctx.db);
         await record(ctx, {
             statements,
@@ -485,7 +486,9 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
     try {
         const results = await runApprovedStatements(ctx.db, decision.statements);
         const actualRows = results.reduce((sum, r) => sum + r.rowsAffected, 0);
-        const undoLink = undo && actualRows > 0 ? await undo.save().catch(() => null) : null;
+        // A CREATE or DROP changes no rows and is still worth saving.
+        const undoLink =
+            undo && (actualRows > 0 || decision.statements[0].kind !== 'write') ? await undo.save().catch(() => null) : null;
         const note = await flushNote(ctx.db);
 
         await record(ctx, {

@@ -21,8 +21,10 @@ import type {
 import type { SqlDialect } from '@/lib/schemaTypes';
 import { classifyStatement } from '@/lib/sqlClassifier';
 import { assertWritable } from '@/lib/queryGate';
+import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
 import { dbClose, dbRun, QueryError, type RunOptions, type RunResponse, type StatementResult } from './native';
 import { quoteString, sqlLiteral } from './sqlLiteral';
+import { withReturning, type UndoCollector } from './undoCapture';
 
 const EMPTY_RESULT: StatementResult = {
     statement: 0,
@@ -268,8 +270,11 @@ export abstract class DbClient {
             .join(' AND ');
     }
 
-    /** Insert one row. Columns left out (undefined) take their default. Returns the SQL that ran. */
-    async insertRow(table: string, values: RowData): Promise<string> {
+    /**
+     * Insert one row. Columns left out (undefined) take their default. Returns
+     * the SQL that ran. With `undo`, the new row is saved so Undo can take it out.
+     */
+    async insertRow(table: string, values: RowData, undo?: UndoCollector): Promise<string> {
         this.assertTableWritable(table, `the insert into ${table}`);
         const entries = Object.entries(values).filter(([column, value]) => column !== ROW_LOCATOR && value !== undefined);
         const sql = entries.length === 0
@@ -277,7 +282,9 @@ export abstract class DbClient {
             : `INSERT INTO ${this.qualified(table)} (${entries.map(([c]) => quoteIdent(c, 'column')).join(', ')}) VALUES (${entries
                   .map(([, v]) => sqlLiteral(v, this.dialect))
                   .join(', ')})`;
-        await this.query(sql);
+        const prepared = await undo?.prepare(sql, { returning: true });
+        const result = await this.query(prepared?.sql ?? sql);
+        await prepared?.saved(result);
         return sql;
     }
 
@@ -286,7 +293,7 @@ export abstract class DbClient {
      * open edit when an agent writes, and writing back every column would
      * quietly revert the agent's other changes. Returns the SQL that ran.
      */
-    async updateRow(table: string, oldRow: RowData, newRow: RowData): Promise<string | null> {
+    async updateRow(table: string, oldRow: RowData, newRow: RowData, undo?: UndoCollector): Promise<string | null> {
         this.assertTableWritable(table, `the edit to ${table}`);
         const keyColumns = primaryKeyColumns(await this.getColumns(table));
         const changed = Object.entries(newRow).filter(
@@ -295,22 +302,29 @@ export abstract class DbClient {
         if (changed.length === 0) return null;
         const set = changed.map(([column, value]) => `${quoteIdent(column, 'column')} = ${sqlLiteral(value, this.dialect)}`).join(', ');
         const sql = `UPDATE ${this.qualified(table)} SET ${set} WHERE ${this.keyWhere(keyColumns, oldRow)}`;
+        const prepared = await undo?.prepare(sql);
         const response = await this.runRowWrites([sql], 1);
         const affected = response.results[response.results.length - 1]?.rowsAffected ?? 0;
         if (affected === 0) {
+            prepared?.dropped();
             throw new Error('The row no longer exists. It may have been changed or deleted elsewhere.');
         }
+        await prepared?.saved();
         return sql;
     }
 
     /** Delete rows named by their whole key, in one transaction. Returns the statements. */
-    async deleteRows(table: string, rows: RowData[]): Promise<string[]> {
+    async deleteRows(table: string, rows: RowData[], undo?: UndoCollector): Promise<string[]> {
         if (rows.length === 0) return [];
         this.assertTableWritable(table, `the row deletion from ${table}`);
         const keyColumns = primaryKeyColumns(await this.getColumns(table));
         const from = this.qualified(table);
         const statements = rows.map((row) => `DELETE FROM ${from} WHERE ${this.keyWhere(keyColumns, row)}`);
+        // Each names one row by its key, so each is saved before any of them runs.
+        const prepared = [];
+        if (undo) for (const sql of statements) prepared.push(await undo.prepare(sql));
         await this.runRowWrites(statements, rows.length);
+        for (const p of prepared) await p.saved();
         return statements;
     }
 
@@ -339,29 +353,57 @@ export abstract class DbClient {
         table: string,
         columns: string[],
         rows: unknown[][],
+        undo?: { collector: UndoCollector; auditSql: string },
     ): Promise<{ inserted: number; statements: number }> {
         this.assertTableWritable(table, `the import into ${table}`);
         if (rows.length === 0) return { inserted: 0, statements: 0 };
         const head = `INSERT INTO ${this.qualified(table)} (${columns.map((c) => quoteIdent(c, 'column')).join(', ')}) VALUES `;
-        const statements: string[] = [];
+        let statements: string[] = [];
         for (let i = 0; i < rows.length; i += IMPORT_CHUNK_ROWS) {
             const chunk = rows.slice(i, i + IMPORT_CHUNK_ROWS);
             statements.push(head + chunk.map((row) => `(${row.map((v) => sqlLiteral(v, this.dialect)).join(', ')})`).join(', '));
         }
-        const response = await this.run(statements, { transaction: true });
+        // One record for the whole import, saved under its audit entry: SQLite
+        // notes the rowids, Postgres keeps the rows the chunks return.
+        let prepared = null;
+        if (undo) {
+            if (this.dialect === 'postgres' && rows.length > UNDO_MAX_ROWS) {
+                undo.collector.refuse(undo.auditSql, `It adds more than ${UNDO_MAX_ROWS.toLocaleString('en-US')} rows, too many to keep a copy of.`);
+            } else {
+                prepared = await undo.collector.prepare(statements[0], {
+                    returning: true,
+                    auditSql: undo.auditSql,
+                    statement: classifyStatement(undo.auditSql),
+                });
+                if (prepared.rewritten) statements = statements.map((sql) => withReturning(sql) ?? sql);
+            }
+        }
+        const response = await this.run(statements, { transaction: true, maxRows: UNDO_MAX_ROWS + 1 });
         if (response.errors.length > 0) {
+            prepared?.dropped();
             const error = response.errors[0];
             const firstRow = error.statement * IMPORT_CHUNK_ROWS + 1;
             throw new Error(`Nothing was imported. Rows ${firstRow.toLocaleString()}–${Math.min(firstRow + IMPORT_CHUNK_ROWS - 1, rows.length).toLocaleString()} failed: ${error.message}`);
         }
-        return { inserted: response.results.reduce((n, r) => n + r.rowsAffected, 0), statements: statements.length };
+        const returned = prepared?.rewritten ? response.results.filter((r) => r.returnsRows) : [];
+        if (prepared) {
+            await prepared.saved(
+                prepared.rewritten ? { columns: returned[0]?.columns ?? [], rows: returned.flatMap((r) => r.rows) } : undefined,
+            );
+        }
+        const inserted = prepared?.rewritten
+            ? returned.reduce((n, r) => n + Math.max(r.rows.length, r.rowsAffected), 0)
+            : response.results.reduce((n, r) => n + r.rowsAffected, 0);
+        return { inserted, statements: statements.length };
     }
 
-    /** Create a table for an import. Returns the statement that ran. */
-    async createTable(table: string, columns: { name: string; type: string }[]): Promise<string> {
+    /** Create a table for an import. Returns the statement that ran. With `undo`, Undo drops it while it is empty. */
+    async createTable(table: string, columns: { name: string; type: string }[], undo?: UndoCollector): Promise<string> {
         assertWritable(`creating ${table}`, this.policyId);
         const sql = `CREATE TABLE ${this.qualified(table)} (${columns.map((c) => `${quoteIdent(c.name, 'column')} ${c.type}`).join(', ')})`;
+        const prepared = await undo?.prepare(sql);
         await this.query(sql);
+        await prepared?.saved();
         return sql;
     }
 

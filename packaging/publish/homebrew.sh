@@ -1,29 +1,42 @@
 #!/usr/bin/env bash
+# Render the Homebrew tap for one release into a directory:
+#   homebrew.sh <tag> <outdir>
+# writes <outdir>/Casks/litedb.rb and <outdir>/README.md. The workflow
+# installs the cask from there, then pushes the directory to
+# <user>/homebrew-tap, so `brew install --cask createdbyadham/tap/litedb` works.
 set -euo pipefail
 tag=${1:?release tag}
-root=$(cd "$(dirname "$0")/../.." && pwd)
+out=${2:?output directory}
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 version=${tag#v}
 if [ "$tag" != "v${version}" ]; then
   echo "::error::Homebrew cask expects tag v<version>, got ${tag}"
   exit 1
 fi
 
-arm_url="https://github.com/createdbyadham/LiteDB/releases/download/${tag}/LiteDB_${version}_aarch64.dmg"
-intel_url="https://github.com/createdbyadham/LiteDB/releases/download/${tag}/LiteDB_${version}_x64.dmg"
-arm_sha=$(curl -fsSL "$arm_url" | sha256sum | awk '{print $1}')
-intel_sha=$(curl -fsSL "$intel_url" | sha256sum | awk '{print $1}')
+base="https://github.com/createdbyadham/LiteDB/releases/download/${tag}"
+arm_sha=$(bash "$here/sha256-url.sh" "${base}/LiteDB_${version}_aarch64.dmg")
+intel_sha=$(bash "$here/sha256-url.sh" "${base}/LiteDB_${version}_x64.dmg")
 
-rendered=$(mktemp)
+mkdir -p "$out/Casks"
 sed \
   -e "s/SHA256_ARM/${arm_sha}/g" \
   -e "s/SHA256_INTEL/${intel_sha}/g" \
   -e "s/VERSION/${version}/g" \
-  "${root}/packaging/homebrew/litedb.rb" > "$rendered"
+  "$root/packaging/homebrew/litedb.rb" > "$out/Casks/litedb.rb"
 
-cd "$root"
-export FILES="Casks/l/litedb.rb=${rendered}"
-export COMMIT_MESSAGE="litedb ${version}"
-export PR_BODY="Signed and notarized LiteDB ${version}.
+cat > "$out/README.md" <<EOF
+# Homebrew tap for LiteDB
 
-- https://github.com/createdbyadham/LiteDB/releases/tag/${tag}"
-bash packaging/publish/fork-pr.sh homebrew/homebrew-cask "litedb-${version}" "litedb ${version}"
+\`\`\`bash
+brew install --cask createdbyadham/tap/litedb
+\`\`\`
+
+[LiteDB](https://github.com/createdbyadham/LiteDB) is a desktop client for
+SQLite and PostgreSQL where an AI agent's writes wait for your Approve and can
+be undone. This tap is updated by LiteDB's release workflow; the current
+version is ${version}. Report problems in the
+[LiteDB issues](https://github.com/createdbyadham/LiteDB/issues).
+EOF
+echo "Rendered Casks/litedb.rb for ${version}"

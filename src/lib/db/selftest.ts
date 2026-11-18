@@ -23,7 +23,21 @@ import { postgresTarget } from '../mcpHandoff';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
-import { currentStateQueries, decodeValue, encodeValue, planUndo, type UndoRecord } from '../undoWrite';
+import {
+    currentStateQueries,
+    decodeValue,
+    encodeValue,
+    existsAnswer,
+    parseUndo,
+    planSchemaUndo,
+    planUndo,
+    schemaStateQueries,
+    type UndoRecord,
+} from '../undoWrite';
+import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
+import { runScriptWithUndo } from './runWithUndo';
+import type { RunOptions, RunResponse } from './native';
+import type { UndoCollector } from './undoCapture';
 import {
     buildDiffQuery,
     columnIndex,
@@ -481,6 +495,67 @@ equal('12.5 and "12.50" are the same number, whichever driver read them', planUn
     'UPDATE lines SET "price" = \'10.00\' WHERE "id" = 1',
 ]);
 
+process.stdout.write('\nUndo for every change\n');
+const keyedInsert: UndoRecord = {
+    ...undoBase,
+    dialect: 'postgres',
+    kind: 'insert',
+    key: ['id'],
+    columns: ['id', 'email', 'meta'],
+    rows: [[1, 'a@x', '{"tier":1}'], [2, 'b@x', null]],
+};
+equal('a Postgres INSERT reads its rows back by key, every column', currentStateQueries(keyedInsert), [
+    'SELECT "id", "id", "email", "meta" FROM lines WHERE "id" IN (1, 2)',
+]);
+const outAgain = planUndo(keyedInsert, [
+    [1, 1, 'a@x', { tier: 1 }],
+    [2, 2, 'changed@x', null],
+]);
+equal('undo deletes the rows still as inserted, and leaves an edited one', [outAgain.restore, outAgain.skipped, outAgain.statements], [
+    1,
+    1,
+    ['DELETE FROM lines WHERE "id" IN (1)'],
+]);
+check('JSON read back as an object matches the text saved', outAgain.restore === 1);
+equal('a row deleted since is nothing to take out', planUndo(keyedInsert, []).restore, 0);
+
+const created: UndoRecord = { ...undoBase, kind: 'create', table: 'notes', object: 'table', lookup: 'notes', expectRows: 0, key: [], columns: [], rows: [] };
+equal('a created table is looked up in sqlite_master', schemaStateQueries(created), {
+    exists: "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes' COLLATE NOCASE",
+    rows: 'SELECT COUNT(*) FROM notes',
+});
+equal('and in Postgres by to_regclass', schemaStateQueries({ ...created, dialect: 'postgres', table: '"public"."notes"' }).exists, `SELECT to_regclass('"public"."notes"') IS NOT NULL`);
+equal('an empty created table is dropped', planSchemaUndo(created, { exists: true, rows: 0 }).statements, ['DROP TABLE notes']);
+check('one that gained rows is kept', /holds 3 rows now/.test(planSchemaUndo(created, { exists: true, rows: 3 }).reason ?? ''));
+check('one already gone is nothing to drop', planSchemaUndo(created, { exists: false, rows: null }).restore === 0);
+equal('a created index is dropped', planSchemaUndo({ ...created, object: 'index', table: 'by_email' }, { exists: true, rows: null }).statements, ['DROP INDEX by_email']);
+check('existsAnswer reads Postgres and SQLite alike', existsAnswer(true) && existsAnswer('t') && existsAnswer(1) && !existsAnswer(0) && !existsAnswer(false));
+
+const dropped: UndoRecord = {
+    ...undoBase,
+    kind: 'drop',
+    table: 'notes',
+    object: 'table',
+    lookup: 'notes',
+    definition: ['CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)', 'CREATE INDEX by_body ON notes (body)', 'CREATE TRIGGER t AFTER INSERT ON notes BEGIN SELECT 1; END'],
+    key: [],
+    columns: ['id', 'body'],
+    rows: [[1, 'a'], [2, "it's"]],
+};
+equal('a dropped table comes back: table, rows, then its index and trigger', planSchemaUndo(dropped, { exists: false, rows: null }).statements, [
+    'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)',
+    `INSERT INTO notes ("id", "body") VALUES (1, 'a'), (2, 'it''s')`,
+    'CREATE INDEX by_body ON notes (body)',
+    'CREATE TRIGGER t AFTER INSERT ON notes BEGIN SELECT 1; END',
+]);
+check('not over a table that took its name since', /exists again/.test(planSchemaUndo(dropped, { exists: true, rows: null }).reason ?? ''));
+check('a record of a new kind survives the file', parseUndo(JSON.stringify(dropped))?.kind === 'drop');
+
+equal('RETURNING goes before a trailing comment', withReturning('INSERT INTO t (a) VALUES (1) -- note'), 'INSERT INTO t (a) VALUES (1) RETURNING * -- note');
+equal('an INSERT with its own RETURNING is left as it is', withReturning('INSERT INTO t (a) VALUES (1) RETURNING id'), null);
+equal('a quoted, qualified name is read in parts', nameParts('"public"."Orders"', 'postgres'), ['public', 'Orders']);
+equal('Postgres folds an unquoted name', nameParts('Public.Orders', 'postgres'), ['public', 'orders']);
+
 process.stdout.write('\nPostgres row address\n');
 equal('a row address is its table oid and its ctid', PG_ROW_LOCATOR_EXPR, "tableoid::text || ':' || ctid::text");
 equal('it parses into the oid, the block and the offset', parsePgRowAddress('16398:(0,1)'), { oid: '16398', block: '0', offset: '1' });
@@ -730,7 +805,94 @@ check(
 );
 check('the old checkbox still means require', postgresTarget({ ...base, ssl: true }).endsWith('?sslmode=no-verify'));
 
+async function runnerChecks(): Promise<void> {
+    process.stdout.write('\nThe editor runs a writing script a statement at a time\n');
+    let calls: string[] = [];
+    let events: string[] = [];
+    let failOn: string | null = null;
+    let cancel = false;
+    let open = false;
+    const client = {
+        async execute(sqls: string[], options: RunOptions): Promise<RunResponse> {
+            const sql = sqls[0];
+            calls.push(`${sql} [${options.maxRows}]`);
+            if (sql === 'BEGIN') open = true;
+            if (sql === 'COMMIT' || sql === 'ROLLBACK') open = false;
+            const failed = failOn !== null && sql.startsWith(failOn);
+            const returning = sql.includes('RETURNING');
+            return {
+                results: failed
+                    ? []
+                    : [{ statement: 0, columns: returning ? ['id'] : [], columnTypes: [], rows: returning ? [[1], [2]] : [], returnsRows: returning, rowsAffected: returning ? 0 : 1, truncated: false, elapsedMs: 1 }],
+                errors: failed ? [{ statement: 0, message: 'boom', code: null, cancelled: cancel, position: null }] : [],
+                rolledBack: false,
+                inTransaction: open,
+                elapsedMs: 1,
+            };
+        },
+    };
+    const collector = {
+        setInTransaction(inTransaction: boolean) {
+            events.push(`in transaction: ${inTransaction}`);
+        },
+        async prepare(sql: string) {
+            const rewritten = sql.startsWith('INSERT');
+            events.push(`prepare ${sql.split(' ')[0]}`);
+            return {
+                sql: rewritten ? `${sql} RETURNING *` : sql,
+                rewritten,
+                saved: async (result?: { rows: unknown[][] }) => {
+                    events.push(`saved ${sql.split(' ')[0]}${result ? ` with ${result.rows.length} rows` : ''}`);
+                },
+                dropped: () => {
+                    events.push(`dropped ${sql.split(' ')[0]}`);
+                },
+            };
+        },
+    } as unknown as UndoCollector;
+    const script = ['UPDATE t SET a = 1 WHERE id = 1', 'SELECT * FROM t', 'INSERT INTO t (a) VALUES (1), (2)'].map((sql) => classifyStatement(sql));
+    const writes = [true, false, true];
+    const run = (transaction: boolean, inTransaction = false) => {
+        calls = [];
+        events = [];
+        open = inTransaction;
+        return runScriptWithUndo(client, script, writes, { transaction, base: { session: true, maxRows: 1000 }, stopAtLimit: true, inTransaction }, collector);
+    };
+    const steps = () => events.filter((e) => !e.startsWith('in transaction'));
+
+    const ok = await run(true);
+    equal('Transaction mode wraps the statements in BEGIN and COMMIT', calls, [
+        'BEGIN [1000]',
+        'UPDATE t SET a = 1 WHERE id = 1 [1000]',
+        'SELECT * FROM t [1000]',
+        'INSERT INTO t (a) VALUES (1), (2) RETURNING * [5001]',
+        'COMMIT [1000]',
+    ]);
+    equal('each write is saved for Undo just before it runs and kept just after', steps(), ['prepare UPDATE', 'saved UPDATE', 'prepare INSERT', 'saved INSERT with 2 rows']);
+    check('captures read inside the transaction it opened', events[0] === 'in transaction: true');
+    equal('the rows an INSERT returned for Undo show as a count', [ok.results[2].statement, ok.results[2].returnsRows, ok.results[2].rowsAffected, ok.results[2].rows], [2, false, 2, []]);
+
+    failOn = 'SELECT';
+    const rolled = await run(true);
+    equal('a failure rolls the whole script back', calls.slice(-2), ['SELECT * FROM t [1000]', 'ROLLBACK [1000]']);
+    check('and what was saved before it no longer counts', steps().includes('dropped UPDATE') && rolled.rolledBack && rolled.errors[0].statement === 1);
+
+    failOn = 'UPDATE';
+    const carried = await run(false);
+    check('without Transaction, the rest still runs after a failure', calls.length === 3 && carried.errors[0].statement === 0 && steps().includes('saved INSERT with 2 rows'));
+
+    cancel = true;
+    await run(false);
+    check('Cancel stops the script', calls.length === 1);
+    cancel = false;
+    failOn = null;
+
+    await run(true, true);
+    check('inside a transaction you opened, no BEGIN or COMMIT of its own', calls[0].startsWith('UPDATE') && !calls.some((c) => c.startsWith('COMMIT')));
+}
+
 void suggesterChecks()
+    .then(runnerChecks)
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);

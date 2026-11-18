@@ -93,6 +93,12 @@ export interface AuditEntry {
      */
     undo?: string | null;
     /**
+     * Why this change cannot be undone, in a sentence (more rows than a copy
+     * is kept of, an ALTER, a table without a key). Absent when it can be, when
+     * it changed nothing, and in entries written before the field existed.
+     */
+    noUndo?: string | null;
+    /**
      * An agent's write that ran without approval, because it changed no more
      * than this many rows and the connection allows that (Settings → Agents).
      */

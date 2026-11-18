@@ -8,7 +8,8 @@ order changes: if something here matters to you, say so there.
 - **Approve agent writes in LiteDB.** An agent's write waits in the LiteDB
   window with its row count and the rows it changes, and runs only when you
   click Approve, even when the agent's app runs tools without asking.
-- **Undo for agent writes**, from the audit log.
+- **Undo for every change**, from the audit log: agents' writes, your own
+  statements and grid edits, imports, and created or dropped tables.
 - **Inline suggestions** in the SQL editor, from a local or hosted model.
 - **MCP without Node.** The app is the server: agents start `LiteDB --mcp`,
   so *Add to Claude Desktop* points at a file that is guaranteed to exist, and
@@ -22,12 +23,13 @@ order changes: if something here matters to you, say so there.
   benchmark in [`evals/`](./evals) is rerunnable and has a held-out split.
   Publish rankings by GPU memory ("best for 8 GB"), rerun them when a big open
   model ships, and let Settings → AI recommend a model from them.
+- **MySQL and MariaDB.** Two dialects is the gap people hit first; MySQL is
+  the third, through the same safety layer, approval and Undo.
 
 ## Later
 
 - sqlite-vec, so vector search works on SQLite (today it needs pgvector).
 - Parquet files, opened read-only the way CSV, Excel and JSON files are.
-- MySQL.
 
 ## Good first issues
 
@@ -36,15 +38,15 @@ Small, well-contained, and a tour of one part of the codebase each.
 
 | Idea | Where to start |
 | --- | --- |
-| A keyboard shortcut sheet (press `?`) listing every shortcut | `src/lib/commands.ts`, `src/components/CommandPalette.tsx` |
-| Filter the Audit panel by agent, decision or table | `src/components/SqlEditor/AuditLogView.tsx` |
-| Export the audit log as CSV | `src/components/SqlEditor/AuditLogView.tsx`, `src/lib/db/sqlLiteral.ts` (`formatRows`) |
-| Step through several waiting agent requests instead of oldest-first only | `src/components/AgentApprovalDialog.tsx` |
-| Choose the default row limit for new editor tabs in Settings | `src/components/SqlEditor/index.tsx`, `src/components/ui/settings-dialog.tsx` |
-| Export as JSON Lines (`.jsonl`) | `src/components/ExportDialog.tsx`, `src/lib/db/client.ts` |
-| CSV import: choose the text encoding (UTF-16, Latin-1) | `src/components/ImportDialog.tsx`, `src/lib/db/csv.ts` |
-| "Duplicate" for a saved connection | `src/components/Connections/ConnectionsView.tsx` |
-| Copy a column's name from the grid header's menu | `src/components/DataGrid/index.tsx` |
-| Export the schema diagram as Mermaid ER text | `src/components/SchemaVisualizer/` |
-| Show relative times in History ("5 minutes ago") | `src/components/SqlEditor/SidePanel.tsx` |
-| Remember the editor/results split position | `src/components/SqlEditor/index.tsx` |
+| [A keyboard shortcut sheet (press `?`) listing every shortcut](https://github.com/createdbyadham/LiteDB/issues/5) | `src/lib/commands.ts`, `src/components/CommandPalette.tsx` |
+| [Filter the Audit panel by agent, decision or table](https://github.com/createdbyadham/LiteDB/issues/6) | `src/components/SqlEditor/AuditLogView.tsx` |
+| [Export the audit log as CSV](https://github.com/createdbyadham/LiteDB/issues/7) | `src/components/SqlEditor/AuditLogView.tsx`, `src/lib/db/sqlLiteral.ts` (`formatRows`) |
+| [Step through several waiting agent requests instead of oldest-first only](https://github.com/createdbyadham/LiteDB/issues/11) | `src/components/AgentApprovalDialog.tsx` |
+| [Choose the default row limit for new editor tabs in Settings](https://github.com/createdbyadham/LiteDB/issues/12) | `src/components/SqlEditor/index.tsx`, `src/components/ui/settings-dialog.tsx` |
+| [Export as JSON Lines (`.jsonl`)](https://github.com/createdbyadham/LiteDB/issues/8) | `src/components/ExportDialog.tsx`, `src/lib/db/client.ts` |
+| [CSV import: choose the text encoding (UTF-16, Latin-1)](https://github.com/createdbyadham/LiteDB/issues/13) | `src/components/ImportDialog.tsx`, `src/lib/db/csv.ts` |
+| ["Duplicate" for a saved connection](https://github.com/createdbyadham/LiteDB/issues/9) | `src/components/Connections/ConnectionsView.tsx` |
+| [Copy a column's name from the grid header's menu](https://github.com/createdbyadham/LiteDB/issues/14) | `src/components/DataGrid/index.tsx` |
+| [Export the schema diagram as Mermaid ER text](https://github.com/createdbyadham/LiteDB/issues/10) | `src/components/SchemaVisualizer/` |
+| [Show relative times in History ("5 minutes ago")](https://github.com/createdbyadham/LiteDB/issues/15) | `src/components/SqlEditor/SidePanel.tsx` |
+| [Remember the editor/results split position](https://github.com/createdbyadham/LiteDB/issues/16) | `src/components/SqlEditor/index.tsx` |

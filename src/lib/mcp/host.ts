@@ -29,7 +29,7 @@ import { directWritesFor } from '@/lib/agentDirectWrites';
 import { inTauri } from '@/lib/db/native';
 import { mcpPolicyFromApp } from '@/lib/mcpHandoff';
 import { activeConnection, policyFor } from '@/lib/queryGate';
-import { serializeUndo, UNDO_FOLDER, type UndoRecord } from '@/lib/undoWrite';
+import { saveUndoRecord } from '@/lib/db/undoCapture';
 import { AppFileDatabase, AppPostgresDatabase, AppSqliteDatabase } from './appDatabase';
 
 type McpEvent =
@@ -80,16 +80,6 @@ class BridgeTransport implements Transport {
         }
         this.onmessage?.(message);
     }
-}
-
-/** Undo files beside the audit log, where the Audit panel's Undo looks. */
-async function writeUndoFile(record: UndoRecord): Promise<string> {
-    const fs = await import('@tauri-apps/plugin-fs');
-    const base = { baseDir: fs.BaseDirectory.AppLocalData };
-    const folder = `audit/${UNDO_FOLDER}`;
-    await fs.mkdir(folder, { ...base, recursive: true });
-    await fs.writeTextFile(`${folder}/${record.id}.json`, serializeUndo(record), base);
-    return `${UNDO_FOLDER}/${record.id}.json`;
 }
 
 /** Wait for the window's answer, but no longer than one call should take. */
@@ -206,7 +196,7 @@ class AppToolSession implements ToolSession {
                           DEFAULT_APPROVAL_WAIT_MS,
                       )
                 : undefined,
-            undo: (statement) => captureUndo(db, statement, config.connectionId, writeUndoFile),
+            undo: (statement) => captureUndo(db, statement, config.connectionId, saveUndoRecord),
         };
     }
 }

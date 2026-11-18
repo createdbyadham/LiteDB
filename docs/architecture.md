@@ -26,7 +26,7 @@ SQL ─▶ tokenize ─▶ classify ─▶ policy ─▶ impact preview ─▶ a
 | Approval | `src/components/SqlEditor/ApprovalDialog.tsx`; for agents `src/components/AgentApprovalDialog.tsx` | The person decides with the count in front of them. Unbounded destructive statements need the table name typed out. |
 | Run | `src-tauri/src/db/` | Rust runs it: rusqlite for SQLite, sqlx for Postgres. Scripts can run in one transaction. |
 | Audit | `src/lib/auditLog.ts` | One JSON line per statement in `<app data>/audit/sql-audit.jsonl`: provenance, policy, decision, predicted and actual rows, and the agent or model behind it. |
-| Undo | `src/lib/undoWrite.ts` | For agent writes, the rows saved before the write and the plan that puts back only what is still as the write left it. |
+| Undo | `mcp/src/undoCapture.ts`, `src/lib/undoWrite.ts` | For every change: what it is about to touch, saved just before it runs, and the plan that puts back only what is still as the change left it. The editor runs a writing script a statement at a time so each one is saved first (`src/lib/db/runWithUndo.ts`); the grid and imports pass an `UndoCollector` (`src/lib/db/undoCapture.ts`). |
 
 Two layers do not depend on the classifier being right:
 
@@ -69,7 +69,7 @@ The tools live in `mcp/src/tools/` and register on an MCP server through
   when the app allows it for a connection (`src/lib/agentDirectWrites.ts`):
   counted first, and held to the limit while they run by the `maxChanges`
   run option in `src-tauri/src/db/`.
-- `mcp/src/undoCapture.ts`: saves the rows an approved write touches, for Undo.
+- `mcp/src/undoCapture.ts`: saves what an approved write touches, for Undo. The app uses the same capture for your own changes.
 - `mcp/src/audit.ts`: writes to the same audit log, with the host's name.
 
 Shared code stays host-neutral: everything in `src/lib/` that the npm server
@@ -97,12 +97,35 @@ app imports is free of Node, and the self-tests run the shared parts in Node.
   schema context, few-shot examples, and a repair loop that compiles the SQL
   against the live database before you see it. Measured by `evals/`.
 
+The Text-to-SQL and write-safety modules are free of browser, Tauri and
+network imports, so the eval harness and the npm server run the code the app
+ships rather than a copy of it:
+
+```
+src/lib/
+  ├── promptBuilder.ts    # the prompt, including retrieved few-shot exemplars
+  ├── fewShot.ts          # exemplar bank and lexical retrieval
+  ├── schemaSamples.ts    # sample values for enumerated columns, with guards
+  ├── sqlTokenizer.ts     # strings, comments, identifiers, paren depth
+  ├── sqlClassifier.ts    # read / write / destructive / ddl / session / unknown
+  ├── sqlPolicy.ts        # policy + provenance -> allow / confirm / block
+  ├── sqlGuard.ts         # read-only guard, shared with the harness
+  ├── sqlValidator.ts     # compiles generated SQL without running it
+  ├── impactPreview.ts    # exact row counts and EXPLAIN
+  ├── auditLog.ts         # append-only JSONL
+  ├── undoWrite.ts        # undo records and the plans that restore them
+  ├── queryGate.ts        # per-connection policy, the audit write path
+  ├── mcpHandoff.ts       # mcp-handoff.json for litedb-mcp; Postgres password in plaintext while connected
+  ├── mcpAgentConfig.ts   # copy-paste snippets (Claude Code, Cursor, OpenCode, VS Code)
+  └── claudeDesktopMcp.ts # Settings → Agents "Add to Claude Desktop"
+```
+
 ## Tests
 
 | Command | Covers |
 | --- | --- |
-| `npm run test:unit` | Pure helpers: URLs, CSV, literals, completion, approvals, undo plans. |
-| `npm run mcp:selftest` | The MCP server end to end against a real SQLite file: policies, previews, tokens, in-window approval, undo. |
+| `npm run test:unit` | Pure helpers: URLs, CSV, literals, completion, approvals, undo plans, the editor's statement-at-a-time run. |
+| `npm run mcp:selftest` | The MCP server end to end against a real SQLite file: policies, previews, tokens, in-window approval, undo of rows, tables, indexes and views. |
 | `npm run eval:selftest` | The Text-to-SQL eval harness itself, without calling a model. |
 | `cd src-tauri && cargo test` | The Rust SQLite engine. |
 

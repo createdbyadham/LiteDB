@@ -29,6 +29,7 @@ import {
 } from '@/lib/db/connections';
 import { PgClient } from '@/lib/db/pgClient';
 import { auditGridWrite } from '@/lib/db/audit';
+import { UndoCollector } from '@/lib/db/undoCapture';
 import { ReadOnlyConnectionError } from '@/lib/queryGate';
 import { useAppCommand } from '@/lib/commands';
 
@@ -214,8 +215,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   // changed others meanwhile.
   const handleUpdateRow = async (oldRow: RowData, newRow: RowData): Promise<boolean> => {
     try {
-      const sql = await client.updateRow(selectedTable, oldRow, newRow);
-      if (sql) auditGridWrite(conn, [sql], { ok: true, rows: 1 });
+      const undo = new UndoCollector(conn);
+      const sql = await client.updateRow(selectedTable, oldRow, newRow, undo);
+      if (sql) auditGridWrite(conn, [sql], { ok: true, rows: 1 }, undo);
       setDataVersion((v) => v + 1);
       return true;
     } catch (error) {
@@ -226,8 +228,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
 
   const handleInsertRow = async (values: RowData): Promise<boolean> => {
     try {
-      const sql = await client.insertRow(selectedTable, values);
-      auditGridWrite(conn, [sql], { ok: true, rows: 1 });
+      const undo = new UndoCollector(conn);
+      const sql = await client.insertRow(selectedTable, values, undo);
+      auditGridWrite(conn, [sql], { ok: true, rows: 1 }, undo);
       setDataVersion((v) => v + 1);
       toast({ title: 'Row inserted', description: `Added to ${selectedTable}.` });
       return true;
@@ -239,8 +242,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
 
   const handleDeleteRows = async (rows: RowData[]): Promise<boolean> => {
     try {
-      const statements = await client.deleteRows(selectedTable, rows);
-      auditGridWrite(conn, statements, { ok: true, rows: rows.length });
+      const undo = new UndoCollector(conn);
+      const statements = await client.deleteRows(selectedTable, rows, undo);
+      auditGridWrite(conn, statements, { ok: true, rows: rows.length }, undo);
       setDataVersion((v) => v + 1);
       return true;
     } catch (error) {
@@ -495,8 +499,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                 getTableColumns={getColumnsForSearch}
                 insertRow={async (table, values) => {
                   try {
-                    const sql = await client.insertRow(table, values);
-                    auditGridWrite(conn, [sql], { ok: true, rows: 1 });
+                    const undo = new UndoCollector(conn);
+                    const sql = await client.insertRow(table, values, undo);
+                    auditGridWrite(conn, [sql], { ok: true, rows: 1 }, undo);
                     return true;
                   } catch (error) {
                     reportError('Row not inserted', error);

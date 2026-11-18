@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Undo for every change, not only an agent's.** Statements you run in the SQL editor (typed or written by Text to SQL), edits, inserts and deletes in the grid, CSV imports and new tables are now saved before they run, and **Undo** in the Audit tab puts them back, as it already did for agents.
+  - A script is saved a statement at a time, just before each one runs, so a later statement's undo sees the rows as the earlier ones left them. In Transaction mode, a script that fails keeps nothing.
+  - A Postgres INSERT of listed rows can now be undone: the editor and the grid add `RETURNING *` to learn the new rows, and show the count as before. Undo deletes only the rows that are still as inserted.
+  - `CREATE TABLE`, `CREATE INDEX` and `CREATE VIEW` are undone by dropping what they made (a table only while it holds the rows it had just after). `DROP INDEX` and `DROP VIEW` are undone from the saved definition, and on SQLite `DROP TABLE` too, with its rows, indexes and triggers. Agents' schema changes are saved the same way.
+  - Postgres `TRUNCATE` of one table is saved like a DELETE of every row.
+  - A change that cannot be undone says why: hover **can't undo** on its audit entry (more than 5,000 rows, an ALTER, a Postgres table without a primary key, and so on).
+  - Table names written quoted or with their schema, as the grid writes them, are found for undo; before, such an agent write was not saved.
+- **Homebrew, Scoop and winget.** `brew install --cask createdbyadham/tap/litedb` and `scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket` from LiteDB's own tap and bucket, and a winget listing submitted for review. The release workflow installs each package on a fresh runner before publishing it.
+
+### Changed
+
+- **The README** is shorter: what LiteDB is, how to install it, connecting Claude Code, and the comparison. The detail moved to [docs/](docs): the user guide, write safety, the MCP server and Text to SQL.
+
+### Fixed
+
+- **The Scoop manifest** expected an Electron-style installer and would have failed to install LiteDB.
+
 ## [2.7.0] - 2026-11-17
 
 ### Added

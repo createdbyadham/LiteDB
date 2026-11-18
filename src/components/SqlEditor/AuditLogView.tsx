@@ -57,8 +57,18 @@ const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
  */
 const shortConnection = (connection: string) => connection.replace(/^(sqlite:).*[\\/]/, '$1');
 
-/** What Undo will do, in the words of the write it reverses. */
+/** What Undo will do, in the words of the change it reverses. */
 function undoSummary(record: UndoRecord, plan: UndoPlan): string {
+    const object = record.object ?? 'table';
+    if (record.kind === 'create') {
+        const held = object === 'table' && record.expectRows ? ` It still holds the ${rows(record.expectRows)} it had when it was made.` : '';
+        return `Drops the ${object} ${record.table} this statement made.${held}`;
+    }
+    if (record.kind === 'drop') {
+        const extras = (record.definition?.length ?? 0) > 1 ? ', with its indexes and triggers' : '';
+        const back = object === 'table' ? ` and puts back its ${rows(record.rows.length)}` : '';
+        return `Makes the ${object} ${record.table} again${extras}${back}.`;
+    }
     const what =
         record.kind === 'delete'
             ? `Puts back ${rows(plan.restore)} deleted from ${record.table}.`
@@ -117,7 +127,7 @@ export function AuditLogView() {
         try {
             const record = await loadUndo(link);
             if (!record) {
-                toast({ title: 'Cannot undo', description: 'The rows saved for this write are gone.', variant: 'destructive' });
+                toast({ title: 'Cannot undo', description: 'What was saved for this change is gone.', variant: 'destructive' });
                 return;
             }
             if (record.undoneAt) {
@@ -126,14 +136,14 @@ export function AuditLogView() {
                 return;
             }
             if (!conn || conn.id !== record.connectionId) {
-                toast({ title: 'Open that database first', description: `This write was made to ${entry.connection}.` });
+                toast({ title: 'Open that database first', description: `This change was made to ${entry.connection}.` });
                 return;
             }
             const plan = await planUndoFor(conn, record);
             if (plan.restore === 0) {
                 toast({
                     title: 'Nothing to put back',
-                    description: 'Every row changed after the write, so undoing it would overwrite newer work.',
+                    description: plan.reason ?? 'Every row changed after the write, so undoing it would overwrite newer work.',
                 });
                 return;
             }
@@ -186,8 +196,8 @@ export function AuditLogView() {
                     </Button>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                    Every generated statement, and every change you made by hand. Kept on this
-                    machine, never sent anywhere.
+                    Every generated statement, and every change you made by hand, each with
+                    Undo where it can be put back. Kept on this machine, never sent anywhere.
                 </p>
                 <p className="truncate font-mono text-[11px] text-muted-foreground/70" title={auditLogLocation()}>
                     {auditLogLocation()}
@@ -291,6 +301,11 @@ export function AuditLogView() {
                                         </span>
                                     )}
                                     {entry.outcome === 'not-run' && <span>did not run</span>}
+                                    {!entry.undo && entry.noUndo && entry.outcome === 'ok' && (
+                                        <span className="ml-auto cursor-help text-muted-foreground/70" title={entry.noUndo}>
+                                            can't undo
+                                        </span>
+                                    )}
                                     {entry.undo && entry.outcome === 'ok' &&
                                         (undone.has(entry.undo) ? (
                                             <span className="ml-auto">undone</span>
@@ -315,7 +330,7 @@ export function AuditLogView() {
             <AlertDialog open={undoing !== null} onOpenChange={(open) => !open && setUndoing(null)}>
                 <AlertDialogContent>
                     <AlertDialogHeader>
-                        <AlertDialogTitle>Undo this write?</AlertDialogTitle>
+                        <AlertDialogTitle>Undo this change?</AlertDialogTitle>
                         <AlertDialogDescription>{undoing ? undoSummary(undoing.record, undoing.plan) : ''}</AlertDialogDescription>
                     </AlertDialogHeader>
                     {undoing && (

@@ -16,7 +16,17 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { decisionFileName, parseRequest, requestFileName, serializeDecision } from '../../src/lib/agentApproval';
-import { currentStateQueries, parseUndo, planUndo } from '../../src/lib/undoWrite';
+import {
+    currentStateQueries,
+    existsAnswer,
+    parseUndo,
+    planSchemaUndo,
+    planUndo,
+    schemaStateQueries,
+    type UndoRecord,
+} from '../../src/lib/undoWrite';
+import { classifyStatement } from '../../src/lib/sqlClassifier';
+import { prepareUndoFor } from './undoCapture';
 import { parseLog } from '../../src/lib/auditLog';
 import { pgSslHint } from '../../src/lib/pgSslHint';
 import {
@@ -776,6 +786,127 @@ async function main(): Promise<void> {
             'a script is not saved for undo: its statements depend on each other',
             auditEntries(harness).filter((e) => e.decision === 'approved').slice(-2).every((e) => !e.undo),
         );
+    } finally {
+        await db.close();
+        rmSync(harness.dir, { recursive: true, force: true });
+    }
+
+    // ---------------------------------------------- undo for every change ---
+    // What the app saves for your own statements, grid edits and imports: the
+    // same capture, called before each statement, against a real file.
+    process.stdout.write('\nundo for every change\n');
+
+    harness = buildFixture();
+    config = configFor(harness, 'unrestricted');
+    db = await openDatabase(config);
+
+    try {
+        const records: UndoRecord[] = [];
+        const keep = async (record: UndoRecord) => {
+            records.push(record);
+            return `undo/${record.id}.json`;
+        };
+        const change = async (sql: string) => {
+            const { undo, reason } = await prepareUndoFor(db, classifyStatement(sql), config.connectionId, keep);
+            await db.write(sql);
+            const link = undo ? await undo.save() : null;
+            return { record: link ? records[records.length - 1] : null, reason };
+        };
+        const own = () => new DatabaseSync(harness.dbPath);
+        const first = (handle: DatabaseSync, sql: string) => Object.values(handle.prepare(sql).get() as Record<string, unknown>)[0];
+        /** What the Audit panel does: look at what is there now, plan, run the plan. */
+        const undoIt = (record: UndoRecord | null) => {
+            if (!record) return null;
+            const handle = own();
+            try {
+                let plan;
+                if (record.kind === 'create' || record.kind === 'drop') {
+                    const queries = schemaStateQueries(record);
+                    const exists = existsAnswer(first(handle, queries.exists));
+                    const rows = exists && queries.rows ? Number(first(handle, queries.rows)) : null;
+                    plan = planSchemaUndo(record, { exists, rows });
+                } else {
+                    const current = currentStateQueries(record).flatMap((sql) =>
+                        handle.prepare(sql).all().map((row) => Object.values(row as Record<string, unknown>)),
+                    );
+                    plan = planUndo(record, current);
+                }
+                for (const sql of plan.statements) handle.exec(sql);
+                return plan;
+            } finally {
+                handle.close();
+            }
+        };
+        const has = (type: string, name: string) => {
+            const handle = own();
+            try {
+                return Number(first(handle, `SELECT COUNT(*) FROM sqlite_master WHERE type = '${type}' AND name = '${name}'`)) > 0;
+            } finally {
+                handle.close();
+            }
+        };
+
+        const quoted = await change(`UPDATE "main"."orders" SET status = 'held' WHERE id = 4`);
+        check('a quoted, schema-qualified UPDATE is saved, as the grid writes them', quoted.record?.kind === 'update' && quoted.record.key.join() === 'id');
+        undoIt(quoted.record);
+        check('and undone', countRows(harness, 'orders', "id = 4 AND status = 'cancelled'") === 1);
+
+        const made = await change('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
+        check('CREATE TABLE saves the name and that it was empty', made.record?.kind === 'create' && made.record.expectRows === 0);
+        undoIt(made.record);
+        check('undo drops it', !has('table', 'notes'));
+
+        const again = await change('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
+        const writer = own();
+        writer.exec("INSERT INTO notes (body) VALUES ('kept')");
+        writer.close();
+        const refused = undoIt(again.record);
+        check('a created table that gained rows is not dropped', refused?.restore === 0 && /holds 1 row now/.test(refused.reason ?? '') && has('table', 'notes'));
+
+        const index = await change('CREATE INDEX customers_country_idx ON customers (country)');
+        undoIt(index.record);
+        check('CREATE INDEX is undone by dropping it', index.record?.object === 'index' && !has('index', 'customers_country_idx'));
+
+        const setup = own();
+        setup.exec(`
+            DROP TABLE notes;
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+            CREATE INDEX notes_body ON notes (body);
+            CREATE TABLE note_log (note_id INTEGER);
+            CREATE TRIGGER notes_logged AFTER INSERT ON notes BEGIN INSERT INTO note_log VALUES (new.id); END;
+            INSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b');
+            CREATE VIEW shipped AS SELECT * FROM orders WHERE status = 'shipped';
+        `);
+        setup.close();
+
+        const dropped = await change('DROP TABLE notes');
+        check(
+            'DROP TABLE saves its definition, index, trigger and rows',
+            dropped.record?.kind === 'drop' && dropped.record.definition?.length === 3 && dropped.record.rows.length === 2,
+        );
+        undoIt(dropped.record);
+        check(
+            'undo makes it again with its rows, index and trigger',
+            countRows(harness, 'notes') === 2 && has('index', 'notes_body') && has('trigger', 'notes_logged'),
+        );
+        check("the trigger does not fire on the rows coming back", countRows(harness, 'note_log') === 2);
+
+        const view = await change('DROP VIEW shipped');
+        undoIt(view.record);
+        check('DROP VIEW is undone from its definition', has('view', 'shipped') && countRows(harness, 'shipped') === 2);
+
+        const droppedIndex = await change('DROP INDEX orders_status_idx');
+        undoIt(droppedIndex.record);
+        check('DROP INDEX is undone from its definition', has('index', 'orders_status_idx'));
+
+        const nothing = await change('DROP TABLE IF EXISTS no_such_table');
+        check('a DROP IF EXISTS that dropped nothing has nothing to undo', nothing.record === null && nothing.reason === null);
+
+        const altered = await change('ALTER TABLE customers ADD COLUMN phone TEXT');
+        check('ALTER says why it cannot be undone', altered.record === null && /ALTER/.test(altered.reason ?? ''));
+
+        const upsert = await change("INSERT INTO customers (id, email) VALUES (1, 'x@example.com') ON CONFLICT(id) DO UPDATE SET email = excluded.email");
+        check('an upsert says why it cannot be undone', upsert.record === null && /upsert/.test(upsert.reason ?? ''));
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });

@@ -1,0 +1,37 @@
+name: Feature request
+description: Something LiteDB should do that it does not
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [roadmap](https://github.com/createdbyadham/LiteDB/blob/main/ROADMAP.md) lists what is planned. If your idea is there, a 👍 on its issue says it matters to you.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what gets in the way today.
+      placeholder: I review what my agent changed at the end of the day, and…
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: How it could work. A rough sketch is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead now
+      description: Workarounds, or other tools you use for this.
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to build it?
+      options:
+        - "No, just suggesting it"
+        - "Yes, with some pointers"
+        - "Yes, I know where to start"

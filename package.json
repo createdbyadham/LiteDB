@@ -2,7 +2,7 @@
   "name": "LiteDB",
   "private": true,
   "version": "2.7.0",
-  "description": "LiteDB - A simple and lightweight database viewer/editor for your projects",
+  "description": "Desktop client for SQLite and PostgreSQL where an AI agent's writes wait for your approval, and any change can be undone",
   "repository": {
     "type": "git",
     "url": "https://github.com/createdbyadham/LiteDB.git"

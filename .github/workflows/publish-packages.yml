@@ -1,16 +1,23 @@
 name: Publish packages
 
-# Runs when a draft release is published. Each store gets its own job.
-# A missing token fails that store and leaves the others running.
+# Runs when a release is published, or by hand with a tag (Actions > Publish
+# packages > Run workflow) to publish one again. Each store gets its own job.
+# A missing secret fails that store and leaves the others running.
 #
 # Secrets:
-#   HOMEBREW_GITHUB_TOKEN   PAT that can fork homebrew/homebrew-cask and open a PR
-#   WINGET_TOKEN            PAT that can fork microsoft/winget-pkgs (public_repo)
-#   SCOOP_TOKEN             PAT that can fork ScoopInstaller/Extras and open a PR
+#   PACKAGES_TOKEN          classic PAT with public_repo, of the account that
+#                           owns the tap and bucket. Homebrew pushes to
+#                           <user>/homebrew-tap and Scoop to <user>/scoop-bucket
+#                           (both created on first run); winget forks
+#                           microsoft/winget-pkgs and opens a pull request.
 #   AUR_SSH_PRIVATE_KEY     SSH key registered on aur.archlinux.org for litedb-bin
 #   AUR_USERNAME
 #   AUR_EMAIL               the address registered on the AUR account
 #   FLATHUB_TOKEN           PAT that can fork flathub/com.adhamehab.litedb
+# Homebrew's and Scoop's main repos take self-submitted apps only past a
+# popularity bar (Homebrew: 225 stars), so the tap and bucket are LiteDB's own.
+# The Homebrew, Scoop and winget jobs use the scripts of the commit the run
+# starts from, so a manual run from main can publish an older tag.
 # The Flathub repo does not exist until the app is accepted. The job still
 # builds the manifest and uploads it as an artifact for the first submission:
 # https://github.com/flathub/flathub/wiki/App-Submission
@@ -53,65 +60,101 @@ jobs:
 
   homebrew:
     needs: guard
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.guard.outputs.tag }}
       - name: Require token
         env:
-          HOMEBREW_GITHUB_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: |
-          if [ -z "$HOMEBREW_GITHUB_TOKEN" ]; then
-            echo "::error::HOMEBREW_GITHUB_TOKEN is not set."
+          if [ -z "$PACKAGES_TOKEN" ]; then
+            echo "::error::PACKAGES_TOKEN is not set."
             exit 1
           fi
-      - name: Open cask pull request
+      - name: Render the tap
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
           TAG: ${{ needs.guard.outputs.tag }}
-        run: bash packaging/publish/homebrew.sh "$TAG"
+        run: bash packaging/publish/homebrew.sh "$TAG" "$RUNNER_TEMP/tap"
+      # Install the cask before anyone else can: a broken cask never reaches the tap.
+      - name: Install from the rendered cask
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git litedb/check
+          tap="$(brew --repository litedb/check)"
+          mkdir -p "$tap/Casks"
+          cp "$RUNNER_TEMP/tap/Casks/litedb.rb" "$tap/Casks/"
+          brew install --cask litedb/check/litedb
+          test -d /Applications/LiteDB.app
+          brew uninstall --cask litedb/check/litedb
+      - name: Push to the tap
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: bash packaging/publish/push-to-repo.sh homebrew-tap "Homebrew tap for LiteDB" "$RUNNER_TEMP/tap" "litedb ${VERSION}"
 
   winget:
     needs: guard
-    runs-on: windows-latest
-    steps:
-      - name: Require token
-        env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-        shell: bash
-        run: |
-          if [ -z "$WINGET_TOKEN" ]; then
-            echo "::error::WINGET_TOKEN is not set."
-            exit 1
-          fi
-      - uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: AdhamEhab.LiteDB
-          installers-regex: 'LiteDB_.+_x64-setup\.exe$'
-          token: ${{ secrets.WINGET_TOKEN }}
-          release-tag: ${{ needs.guard.outputs.tag }}
-
-  scoop:
-    needs: guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.guard.outputs.tag }}
       - name: Require token
         env:
-          SCOOP_TOKEN: ${{ secrets.SCOOP_TOKEN }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: |
-          if [ -z "$SCOOP_TOKEN" ]; then
-            echo "::error::SCOOP_TOKEN is not set."
+          if [ -z "$PACKAGES_TOKEN" ]; then
+            echo "::error::PACKAGES_TOKEN is not set."
             exit 1
           fi
-      - name: Open extras pull request
+      - name: Render the manifests
         env:
-          GH_TOKEN: ${{ secrets.SCOOP_TOKEN }}
           TAG: ${{ needs.guard.outputs.tag }}
-        run: bash packaging/publish/scoop.sh "$TAG"
+        run: bash packaging/publish/winget.sh "$TAG" "$RUNNER_TEMP/winget"
+      - name: Open the winget-pkgs pull request
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: bash packaging/publish/winget-pr.sh "$VERSION" "$RUNNER_TEMP/winget"
+
+  scoop:
+    needs: guard
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require token
+        env:
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$PACKAGES_TOKEN" ]; then
+            echo "::error::PACKAGES_TOKEN is not set."
+            exit 1
+          fi
+      - name: Render the bucket
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        shell: bash
+        run: bash packaging/publish/scoop.sh "$TAG" "$(cygpath -u "$RUNNER_TEMP")/bucket"
+      # Install the manifest before anyone else can: a broken one never reaches the bucket.
+      - name: Install from the rendered manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-scoop.ps1'
+          Invoke-RestMethod get.scoop.sh -OutFile $installer
+          & $installer -RunAsAdmin
+          $env:PATH = (Join-Path $env:USERPROFILE 'scoop/shims') + [IO.Path]::PathSeparator + $env:PATH
+          scoop install (Join-Path $env:RUNNER_TEMP 'bucket/bucket/litedb.json')
+          $app = scoop prefix litedb
+          if (-not (Test-Path (Join-Path $app 'LiteDB.exe'))) { throw "LiteDB.exe is not in $app" }
+          scoop uninstall litedb
+      - name: Push to the bucket
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        shell: bash
+        run: |
+          bash packaging/publish/push-to-repo.sh scoop-bucket "Scoop bucket for LiteDB" \
+            "$(cygpath -u "$RUNNER_TEMP")/bucket" "litedb: Update to version ${VERSION}"
 
   aur:
     needs: guard

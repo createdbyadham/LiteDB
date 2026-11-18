@@ -11,6 +11,8 @@ upstream=$1
 branch=$2
 title=$3
 root=$(pwd)
+# git push below authenticates with GH_TOKEN through gh.
+gh auth setup-git
 login=$(gh api user --jq .login)
 fork="${login}/$(basename "$upstream")"
 

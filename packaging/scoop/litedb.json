@@ -1,17 +1,21 @@
 {
     "version": "VERSION",
-    "description": "SQLite and PostgreSQL desktop client",
+    "description": "SQLite and PostgreSQL client where an AI agent's writes wait for your approval and can be undone",
     "homepage": "https://github.com/createdbyadham/LiteDB",
     "license": "MIT",
+    "notes": "Settings > Agents in LiteDB copies the MCP command for this install.",
     "architecture": {
         "64bit": {
             "url": "https://github.com/createdbyadham/LiteDB/releases/download/vVERSION/LiteDB_VERSION_x64-setup.exe#/dl.7z",
             "hash": "SHA256"
         }
     },
-    "pre_install": [
-        "Expand-7zipArchive \"$dir\\`$PLUGINSDIR\\app-64.7z\" \"$dir\" -Removal",
-        "Remove-Item \"$dir\\`$PLUGINSDIR\", \"$dir\\Uninstall*\" -Force -Recurse"
+    "pre_install": "Remove-Item \"$dir\\`$*\", \"$dir\\uninstall.exe\" -Force -Recurse -ErrorAction SilentlyContinue",
+    "bin": [
+        [
+            "LiteDB.exe",
+            "litedb"
+        ]
     ],
     "shortcuts": [
         [

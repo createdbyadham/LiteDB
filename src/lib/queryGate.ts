@@ -258,6 +258,8 @@ export interface DecisionRecord {
     prompt?: string | null;
     /** The connection it ran on, when that is not the active one. */
     connection?: { label: string; dialect: SqlDialect };
+    /** Per statement: the saved undo record's link, or why it cannot be undone. */
+    undo?: Map<StatementClassification, { link: string | null; reason: string | null }>;
 }
 
 // Ids of the entries this window wrote. The MCP server appends to the same
@@ -312,6 +314,10 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
             model: record.model ?? null,
             prompt: record.prompt ?? null,
         };
+        // Only a change that stuck can be undone.
+        const undo = record.outcome === 'ok' ? record.undo?.get(statement) : undefined;
+        if (undo?.link) entry.undo = undo.link;
+        else if (undo?.reason) entry.noUndo = undo.reason;
         await recordAudit(entry);
     }
 }

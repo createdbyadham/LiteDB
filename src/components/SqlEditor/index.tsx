@@ -28,7 +28,9 @@ import { evaluateScript, type GateDecision, type Provenance } from '@/lib/sqlPol
 import { previewImpact, type ImpactEstimate, type PreviewRunner } from '@/lib/impactPreview';
 import { activePolicy, auditableStatements, isYolo, recordDecision, ReadOnlyConnectionError } from '@/lib/queryGate';
 import { canValidate, validateScript } from '@/lib/sqlValidator';
-import { classifyStatement, losesData } from '@/lib/sqlClassifier';
+import { classifyStatement, losesData, type StatementClassification } from '@/lib/sqlClassifier';
+import { UndoCollector } from '@/lib/db/undoCapture';
+import { runScriptWithUndo, UNDO_MAX_STATEMENTS } from '@/lib/db/runWithUndo';
 import type { AuditDecision, AuditOutcome } from '@/lib/auditLog';
 import { placeAfterStatement, statementAt, statementRanges, type StatementRange } from '@/lib/sqlCursor';
 import { completionName } from '@/lib/types';
@@ -368,10 +370,12 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   // --- running ---------------------------------------------------------------------
 
   const executeScript = async (
-    statements: string[],
+    classified: StatementClassification[],
     writes: boolean[],
     ranges: StatementRange[] | null,
+    undo?: UndoCollector,
   ): Promise<{ success: boolean; errors: string[]; rowsAffected: number; failedStatement: number | null }> => {
+    const statements = classified.map((s) => s.sql);
     const queryId = newQueryId();
     const startedAt = Date.now();
     setRunning({ queryId, startedAt });
@@ -382,14 +386,34 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     // Still running after two seconds: Star waits, tapping, watching for the results.
     const slow = setTimeout(() => mascot.setWaiting(true, resultsRef.current), 2000);
     try {
-      const response = await client.execute(statements, {
-        session: true,
-        queryId,
-        transaction,
-        continueOnError: !transaction,
-        maxRows: rowLimit ?? undefined,
-        stopAtLimit: statements.length === 1 && rowLimit !== null,
-      });
+      // A script that writes runs a statement at a time, each saved for Undo
+      // just before it runs. A very long one runs in one go, unsaved.
+      const stepwise = undo !== undefined && writes.some(Boolean) && statements.length <= UNDO_MAX_STATEMENTS;
+      if (undo && !stepwise && writes.some(Boolean)) {
+        const reason = `A script of more than ${UNDO_MAX_STATEMENTS} statements runs in one go, without saving each step for Undo.`;
+        classified.forEach((s, i) => writes[i] && undo.refuse(s.sql, reason));
+      }
+      const response = stepwise
+        ? await runScriptWithUndo(
+            client,
+            classified,
+            writes,
+            {
+              transaction,
+              base: { session: true, queryId, maxRows: rowLimit ?? undefined },
+              stopAtLimit: rowLimit !== null,
+              inTransaction: conn.inTransaction,
+            },
+            undo,
+          )
+        : await client.execute(statements, {
+            session: true,
+            queryId,
+            transaction,
+            continueOnError: !transaction,
+            maxRows: rowLimit ?? undefined,
+            stopAtLimit: statements.length === 1 && rowLimit !== null,
+          });
       // Star has held its breath since the transaction opened: COMMIT lets it
       // out, ROLLBACK is a relieved sag.
       if (conn.inTransaction && !response.inTransaction) {
@@ -479,7 +503,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   ) => {
     const started = performance.now();
     const writes = decision.statements.map((s) => s.kind !== 'read');
-    const result = await executeScript(decision.statements.map((s) => s.sql), writes, ranges);
+    const undo = new UndoCollector(conn, { session: true, inTransaction: conn.inTransaction });
+    const result = await executeScript(decision.statements, writes, ranges, undo);
     const outcomeKind: AuditOutcome = result.success ? 'ok' : 'error';
 
     if (result.success) {
@@ -506,6 +531,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       durationMs: Math.round(performance.now() - started),
       prompt: origin.prompt,
       model: authorModel(origin),
+      undo: undo.notesFor(decision.statements),
     });
   };
 

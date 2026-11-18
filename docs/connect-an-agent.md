@@ -1,10 +1,10 @@
 # Connect an agent
 
-LiteDB is the MCP server. Your agent's app, Claude Desktop, Claude Code,
-Cursor, VS Code, starts `LiteDB --mcp`, which connects to the LiteDB window
+LiteDB is the MCP server. Your agent's app (Claude Desktop, Claude Code,
+Cursor, VS Code) starts `LiteDB --mcp`, which connects to the LiteDB window
 you have open. There is nothing else to install: no Node, no npm package.
 
-The agent follows the connection on screen, no path, no URL, no restart when
+The agent follows the connection on screen: no path, no URL, no restart when
 you switch databases. The status-bar policy is the agent's policy (YOLO maps
 down to guarded), and a connection tagged production starts read-only for the
 agent as well. Its queries run on the app's own connection, so `LiteDB --mcp`
@@ -33,8 +33,8 @@ Settings → **Agents**, or the **MCP** chip in the status bar.
 
 - Green “Agents can see this connection” means a database is open for agents.
 - **Add to Claude Desktop** merges `mcpServers.litedb` into
-  `claude_desktop_config.json`, always the documented file, plus the Windows
-  Store copy when the Store version is installed. Fully quit Claude, tray too,
+  `claude_desktop_config.json` (always the documented file, plus the Windows
+  Store copy when the Store version is installed). Fully quit Claude, tray too,
   then a new chat.
 - Everyone else: copy the snippet for Claude Code, Cursor, OpenCode, or VS Code.
   The snippets carry this install's path.
@@ -58,7 +58,7 @@ Windows (the default install path; Settings → Agents copies yours):
 ```
 
 macOS: `"command": "/Applications/LiteDB.app/Contents/MacOS/LiteDB"`.
-Linux: the AppImage's path, or `litedb` from the AUR package. Flatpak:
+Linux: the AppImage's path, or the installed `LiteDB` binary's. Flatpak:
 `"command": "flatpak", "args": ["run", "--command=litedb", "com.adhamehab.litedb", "--mcp"]`.
 
 Claude Code:
@@ -71,19 +71,19 @@ MCP servers load at host startup. Add the entry, then start a **new** session.
 
 ## Without the app
 
-On a machine without LiteDB, CI, a server, the same tools ship as the npm
+On a machine without LiteDB (CI, a server), the same tools ship as the npm
 package `litedb-mcp` (Node 22.5+ with `npx` on the host's PATH): set
 `LITEDB_SQLITE_PATH` or `LITEDB_DATABASE_URL`. Run alongside the app, it
-follows the window through `mcp-handoff.json` instead, Postgres password
-included while you are connected. Details:
+follows the window through `mcp-handoff.json` instead, which includes the
+Postgres password while you are connected. Details:
 [`mcp/README.md`](../mcp/README.md).
 
 ## Tutorial: two prompts
 
 Connect in LiteDB first. Then in the agent:
 
-1. **“What’s in this database?”**, should call `list_tables` / `describe_table`.
-2. **“Delete the shipped orders.”**, should `query` a DELETE, return a preview
+1. **“What’s in this database?”** It should call `list_tables` / `describe_table`.
+2. **“Delete the shipped orders.”** It should `query` a DELETE, return a preview
    and a token, and **not** run it yet.
 
 Watch, in this order:
@@ -91,7 +91,8 @@ Watch, in this order:
 1. When the agent calls `execute_approved`, LiteDB shows the request: the
    statement, `Affects 2 of 4 rows in orders`, and the two rows it deletes.
    Nothing runs until you click Approve there. Decline, and the agent is told
-   nothing ran.
+   nothing ran. Approve, and **Undo** on its entry in the Audit tab puts the
+   rows back.
 2. Does the model relay the row count, or only say it needs approval?
 3. If you take longer than 50 seconds, the agent hears `WAITING FOR APPROVAL IN
    LITEDB` and should call again with the same token.
