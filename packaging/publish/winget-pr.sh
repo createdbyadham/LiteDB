@@ -41,20 +41,30 @@ fi
 # Bring the fork's master up to date, then start the branch from upstream's.
 gh api -X POST "repos/${fork}/merge-upstream" -f branch=master >/dev/null 2>&1 || true
 base=$(gh api "repos/${upstream}/git/ref/heads/master" --jq .object.sha)
-if gh api "repos/${fork}/git/ref/heads/${branch}" >/dev/null 2>&1; then
-  gh api -X PATCH "repos/${fork}/git/refs/heads/${branch}" -f sha="$base" -F force=true >/dev/null
-else
-  gh api -X POST "repos/${fork}/git/refs" -f ref="refs/heads/${branch}" -f sha="$base" >/dev/null
-fi
-
+# One commit with every file, and only then move the branch. Resetting the
+# branch first would leave an open pull request empty, and GitHub closes it.
+files=()
 for file in "$dir"/*.yaml; do
-  name=$(basename "$file")
-  content=$(base64 < "$file" | tr -d '\n')
-  gh api -X PUT "repos/${fork}/contents/${path}/${version}/${name}" \
-    -f message="$title" \
-    -f content="$content" \
-    -f branch="$branch" >/dev/null
+  # Only -f here: gh sends every -f before any -F, which would mix up the
+  # files. The x keeps the trailing newline that $( ) strips.
+  content=$(cat "$file"; printf x)
+  files+=(
+    -f "tree[][path]=${path}/${version}/$(basename "$file")"
+    -f "tree[][mode]=100644"
+    -f "tree[][type]=blob"
+    -f "tree[][content]=${content%x}"
+  )
 done
+base_tree=$(gh api "repos/${fork}/git/commits/${base}" --jq .tree.sha)
+tree=$(gh api -X POST "repos/${fork}/git/trees" -f base_tree="$base_tree" "${files[@]}" --jq .sha)
+commit=$(gh api -X POST "repos/${fork}/git/commits" \
+  -f message="$title" -f tree="$tree" -f "parents[]=${base}" --jq .sha)
+
+if gh api "repos/${fork}/git/ref/heads/${branch}" >/dev/null 2>&1; then
+  gh api -X PATCH "repos/${fork}/git/refs/heads/${branch}" -f sha="$commit" -F force=true >/dev/null
+else
+  gh api -X POST "repos/${fork}/git/refs" -f ref="refs/heads/${branch}" -f sha="$commit" >/dev/null
+fi
 
 existing=$(gh pr list --repo "$upstream" --author "$login" --state open \
   --json number,headRefName --jq ".[] | select(.headRefName == \"${branch}\") | .number" | head -n 1)
