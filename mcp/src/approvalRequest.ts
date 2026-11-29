@@ -16,6 +16,7 @@ import {
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import { TTL_MS, type PendingApproval } from './approvals';
 import type { Database } from './catalog';
+import { captureUndo } from './undoCapture';
 
 /** The window's answer, or 'waiting' when nobody has answered within one call. */
 export type AppAnswer = ApprovalAnswer | 'waiting';
@@ -63,6 +64,8 @@ export async function buildRequest(ctx: RequestContext, approval: PendingApprova
             diff: statement.kind === 'read' ? null : await sampleRows(ctx.db, statement),
         });
     }
+    // Looked at through the read-only connection, like the rows above: nobody has approved it yet.
+    const { undo, reason } = await captureUndo(ctx.db, decision.statements, ctx.config.connectionId, async () => '').catch(() => ({ undo: null, reason: null }));
     return {
         version: REQUEST_VERSION,
         token: approval.token,
@@ -76,7 +79,8 @@ export async function buildRequest(ctx: RequestContext, approval: PendingApprova
         reason: decision.reason,
         destructive: decision.kind === 'destructive',
         requireTypedConfirmation: decision.requireTypedConfirmation,
-        confirmPhrase: decision.worst?.table ?? decision.worst?.verb ?? 'RUN',
+        noUndo: undo?.partial ?? reason,
+        confirmPhrase: decision.worst?.table || decision.worst?.verb || 'RUN',
         statements,
     };
 }

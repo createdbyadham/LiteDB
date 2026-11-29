@@ -40,7 +40,8 @@ import { TooManyChangesError, type Database, type QueryResult } from '../catalog
 import { directVerdict, type DirectWrites } from '../directWrites';
 import { formatCount, pluralRows, renderTable } from '../render';
 import type { ToolConfig } from '../toolConfig';
-import type { PreparedUndo } from '../undoCapture';
+import type { UndoNote } from '../../../src/lib/undoWrite';
+import { runPictured, type CaptureResult } from '../undoCapture';
 
 /**
  * One tool call's view of its host. The npm server and the desktop app each
@@ -58,7 +59,7 @@ export interface ToolContext {
      */
     approve?: (approval: approvals.PendingApproval) => Promise<AppAnswer>;
     /** Save what a write is about to change, for Undo. Absent: no Undo. */
-    undo?: (statement: StatementClassification) => Promise<PreparedUndo | null>;
+    undo?: (statements: StatementClassification[]) => Promise<CaptureResult>;
 }
 
 export interface ToolResult {
@@ -216,17 +217,12 @@ async function runDirect(
 ): Promise<ToolResult | null> {
     const { statements } = decision;
     // Saved for Undo before it runs, as for an approved write.
-    const undo =
-        statements.length === 1 && ctx.undo ? await ctx.undo(statements[0]).catch(() => null) : null;
+    const captured = await capture(ctx, statements);
     const started = Date.now();
     try {
-        const results = await ctx.db.writeAll(
-            statements.map((statement) => statement.sql),
-            { maxChanges: limit.maxRows },
-        );
+        const direct = { maxChanges: limit.maxRows };
+        const { results, undo } = await runCaptured(ctx.db, captured, statements, (sqls) => ctx.db.writeAll(sqls, direct), direct);
         const actualRows = changedRows(statements, results);
-        // A CREATE or DROP changes no rows and is still worth saving.
-        const undoLink = undo && (actualRows > 0 || statements[0].kind !== 'write') ? await undo.save().catch(() => null) : null;
         const note = await flushNote(ctx.db);
         await record(ctx, {
             statements,
@@ -235,7 +231,7 @@ async function runDirect(
             durationMs: Date.now() - started,
             estimatedRows: counted,
             actualRows,
-            undo: undoLink,
+            undo,
             directLimit: limit.maxRows,
         });
         return {
@@ -262,6 +258,30 @@ async function runDirect(
     }
 }
 
+/** Picture what is about to change. A failure here only means no Undo. */
+const capture = (ctx: ToolContext, statements: StatementClassification[]): Promise<CaptureResult> =>
+    ctx.undo
+        ? ctx.undo(statements).catch(() => ({ undo: null, reason: 'LiteDB could not read what it changes beforehand.' }))
+        : Promise.resolve({ undo: null, reason: null });
+
+/** Run an approved write with what Undo needs around it. One record covers all of it. */
+async function runCaptured(
+    db: Database,
+    { undo, reason }: CaptureResult,
+    statements: StatementClassification[],
+    run: (sqls: string[]) => Promise<QueryResult[]>,
+    options?: { maxChanges?: number },
+): Promise<{ results: QueryResult[]; undo: UndoNote }> {
+    const sqls = statements.map((s) => s.sql);
+    if (undo?.around) {
+        const done = await runPictured(db, undo.around, sqls, options);
+        return { results: done.results, undo: { link: done.link, reason: done.link ? null : (undo.reason?.() ?? null) } };
+    }
+    const results = await run(sqls);
+    const link = undo ? await undo.save(results[results.length - 1]).catch(() => null) : null;
+    return { results, undo: { link, reason: link ? null : (undo?.reason?.() ?? reason) } };
+}
+
 /** Total of the per-statement estimates, or null when none could be made. */
 function totalEstimate(estimates: ImpactEstimate[]): number | null {
     return estimates.reduce<number | null>((total, e) => {
@@ -282,7 +302,7 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
     // Provenance is always 'ai'. That is not a default, it is what MCP means,
     // and it is what holds generated SQL to the policy floor no matter how
     // permissively the server was started.
-    const decision = evaluateScript(sql, ctx.config.policy, 'ai', ctx.config.readOnlyCopy ?? false);
+    const decision = evaluateScript(sql, ctx.config.policy, 'ai', ctx.config.readOnlyCopy ?? false, ctx.db.dialect);
 
     if (decision.action === 'block') {
         await record(ctx, {
@@ -477,18 +497,12 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
     const { decision, estimates } = approval;
     const estimated = totalEstimate(estimates);
     // Saved for Undo before it runs. A failure here only means no Undo.
-    const undo =
-        decision.statements.length === 1 && ctx.undo
-            ? await ctx.undo(decision.statements[0]).catch(() => null)
-            : null;
+    const captured = await capture(ctx, decision.statements);
     const started = Date.now();
 
     try {
-        const results = await runApprovedStatements(ctx.db, decision.statements);
+        const { results, undo } = await runCaptured(ctx.db, captured, decision.statements, () => runApprovedStatements(ctx.db, decision.statements));
         const actualRows = results.reduce((sum, r) => sum + r.rowsAffected, 0);
-        // A CREATE or DROP changes no rows and is still worth saving.
-        const undoLink =
-            undo && (actualRows > 0 || decision.statements[0].kind !== 'write') ? await undo.save().catch(() => null) : null;
         const note = await flushNote(ctx.db);
 
         await record(ctx, {
@@ -498,7 +512,7 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
             durationMs: Date.now() - started,
             estimatedRows: estimated,
             actualRows,
-            undo: undoLink,
+            undo,
         });
 
         // Saying so when the two disagree is the point of keeping both. A log

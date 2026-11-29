@@ -62,3 +62,6 @@ evals/results/*
 
 # Claude Code local config and worktrees
 .claude/
+
+# The Claude Desktop extension, built by npm run mcp:mcpb
+mcp/dist-mcpb

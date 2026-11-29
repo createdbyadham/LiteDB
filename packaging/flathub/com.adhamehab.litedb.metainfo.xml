@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>com.adhamehab.litedb</id>
   <name>LiteDB</name>
-  <summary>SQLite and PostgreSQL desktop client</summary>
+  <summary>SQLite, PostgreSQL and MySQL desktop client</summary>
   <developer id="com.adhamehab">
     <name>Adham Ehab</name>
   </developer>
@@ -12,7 +12,7 @@
   <url type="bugtracker">https://github.com/createdbyadham/LiteDB/issues</url>
   <url type="vcs-browser">https://github.com/createdbyadham/LiteDB</url>
   <description>
-    <p>LiteDB is a desktop client for SQLite and PostgreSQL. It browses and edits rows, draws the schema, and turns a question into SQL that is classified before it runs.</p>
+    <p>LiteDB is a desktop client for SQLite, PostgreSQL and MySQL. It browses and edits rows, draws the schema, and turns a question into SQL that is classified before it runs.</p>
   </description>
   <launchable type="desktop-id">com.adhamehab.litedb.desktop</launchable>
   <screenshots>

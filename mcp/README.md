@@ -1,7 +1,7 @@
 # litedb-mcp
 
 An MCP server that lets Claude Desktop, Claude Code or any MCP client work
-against a local SQLite or PostgreSQL database, through LiteDB's write-safety
+against a local SQLite, PostgreSQL or MySQL database, through LiteDB's write-safety
 layer rather than around it.
 
 The difference from pointing a model at a raw connection string is one
@@ -88,7 +88,7 @@ target as environment variables. Env wins when both are present:
 }
 ```
 
-For PostgreSQL, swap the env block:
+For PostgreSQL or MySQL (`mysql://` or `mariadb://`), swap the env block:
 
 ```json
 "env": {
@@ -103,12 +103,15 @@ For PostgreSQL, swap the env block:
 | --- | --- | --- |
 | *(none)* | the app's currently open database | `mcp-handoff.json` beside the `audit` folder. Removed on disconnect and when the app quits. A crash can leave it until the next time the window opens. |
 | `LITEDB_SQLITE_PATH` |, | Path to a SQLite file. Mutually exclusive with the next. Wins over the app. |
-| `LITEDB_DATABASE_URL` |, | `postgres://…` connection string. Wins over the app. |
+| `LITEDB_DATABASE_URL` |, | `postgres://…`, `mysql://…` or `mariadb://…` connection string. Wins over the app. |
 | `LITEDB_POLICY` | app dropdown, or `read-only` for env | `read-only`, `guarded`, or `unrestricted`. |
 | `LITEDB_MAX_ROWS` | `200` | Cap on rows returned by one tool call. |
 | `LITEDB_AUDIT_PATH` | the desktop app's log | Where statements are recorded. |
 | `LITEDB_EMBEDDING_MODEL` | `minilm` | `minilm` (384d), `bge-base` (768d), `bge-large` (1024d). |
 | `LITEDB_EMBEDDING_CACHE` | `<app data>/models` | Where the embedding model is downloaded to. |
+
+**MySQL** works from `LITEDB_DATABASE_URL`. A MySQL connection open in the app is
+not followed by this package; use `LiteDB --mcp` for that.
 
 **Following the app.** Connect in LiteDB and the agent uses that database. The
 status-bar dropdown is the policy. SQLite is the file on disk, not the
@@ -215,7 +218,8 @@ write run on the first call.
 
 **3. The engine.** Parsing can be beaten. So reads do not rely on it: SQLite
 gets a connection opened read-only, and PostgreSQL runs every read inside
-`BEGIN READ ONLY` that is always rolled back. A statement that slips past the
+`BEGIN READ ONLY` that is always rolled back. MySQL does the same with the
+session read-only as well. A statement that slips past the
 classifier meets an engine that refuses it:
 
 ```
@@ -243,14 +247,12 @@ client, as before.
 
 ### Undo
 
-Before an approved UPDATE or DELETE runs, the server saves the rows it is about
-to touch, up to 5,000, keyed by primary key or SQLite's rowid, and for an
-UPDATE the values it is about to write, to `undo/<id>.json` beside the audit
-log, and the audit entry links to it. For a SQLite INSERT it notes the rowids
-the new rows get. **Undo** in the app's Audit panel puts the rows back, leaving
-alone any row that changed again since. Scripts of several statements, upserts,
-Postgres INSERTs and Postgres tables without a primary key are not saved, and
-cascades and triggers are not undone.
+Around an approved write the server looks at the tables it could touch, before
+and after, and saves the difference to `undo/<id>.json` beside the audit log,
+up to 5,000 rows. **Undo** in the app puts it back, cascades, triggers and whole
+scripts included, and leaves alone any row that changed again since. What it
+does not cover, the approval says beforehand and the audit entry afterwards.
+[The whole list](https://github.com/createdbyadham/litedb/blob/main/docs/write-safety.md#undo).
 
 ### What it does not do
 
@@ -298,7 +300,8 @@ Point `LITEDB_AUDIT_PATH` somewhere else if you would rather keep them apart.
 ## Development
 
 ```bash
-npm run mcp:selftest   # 73 assertions, no model, no API key, no network
+npm run mcp:selftest   # no model, no API key, no network
+npm run mcp:mcpb       # the Claude Desktop extension
 npm run typecheck:mcp
 npm run mcp:build      # bundles to mcp/dist/index.js
 ```

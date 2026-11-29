@@ -17,6 +17,7 @@
 import type { ImpactEstimate } from '../../src/lib/impactPreview';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import type { GateDecision } from '../../src/lib/sqlPolicy';
+import type { SqlDialect } from '../../src/lib/schemaTypes';
 import { tokenize } from '../../src/lib/sqlTokenizer';
 
 export interface DirectWrites {
@@ -34,8 +35,8 @@ const COUNTABLE = new Set(['INSERT', 'UPDATE', 'DELETE']);
  * `DEFAULT VALUES`. Null for an INSERT fed by a SELECT, whose size is not
  * written in the statement.
  */
-export function insertedRows(sql: string): number | null {
-    const tokens = tokenize(sql);
+export function insertedRows(sql: string, dialect?: SqlDialect): number | null {
+    const tokens = tokenize(sql, dialect);
     const top = tokens.filter((t) => t.depth === 0);
     if (top.some((t) => t.kind === 'word' && t.value === 'SELECT')) return null;
     const at = top.findIndex((t) => t.kind === 'word' && t.value === 'VALUES');
@@ -54,9 +55,10 @@ export function insertedRows(sql: string): number | null {
  * An upsert or REPLACE can change rows it does not list: REPLACE deletes every
  * row it conflicts with, and ON CONFLICT DO UPDATE rewrites existing ones.
  */
-function overwrites(sql: string): boolean {
-    const top = tokenize(sql).filter((t) => t.depth === 0 && t.kind === 'word');
+function overwrites(sql: string, dialect?: SqlDialect): boolean {
+    const top = tokenize(sql, dialect).filter((t) => t.depth === 0 && t.kind === 'word');
     if (top.some((t) => t.value === 'REPLACE')) return true;
+    if (top.some((t, i) => t.value === 'ON' && top[i + 1]?.value === 'DUPLICATE')) return true;
     const conflict = top.findIndex((t, i) => t.value === 'ON' && top[i + 1]?.value === 'CONFLICT');
     return conflict !== -1 && top.slice(conflict).some((t, i, rest) => t.value === 'DO' && rest[i + 1]?.value === 'UPDATE');
 }
@@ -78,12 +80,12 @@ export function directVerdict(
         if (statement.kind !== 'write' || !COUNTABLE.has(statement.verb)) {
             return { run: false, why: askingReason(statement) };
         }
-        if (overwrites(statement.sql)) {
+        if (overwrites(statement.sql, statement.dialect)) {
             return { run: false, why: 'an upsert can change rows it does not list' };
         }
         const counted =
             statement.verb === 'INSERT'
-                ? insertedRows(statement.sql)
+                ? insertedRows(statement.sql, statement.dialect)
                 : (estimates.find((e) => e.statement === statement)?.exactRows ?? null);
         if (counted === null) {
             return { run: false, why: 'how many rows it changes could not be counted first' };

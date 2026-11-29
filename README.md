@@ -1,7 +1,7 @@
 # LiteDB
 
-A desktop database client for SQLite and PostgreSQL that lets AI agents in
-without letting them loose. When Claude Code, Cursor or any MCP agent wants to
+A desktop database client for SQLite, PostgreSQL and MySQL that lets AI agents
+in without letting them loose. When Claude Code, Cursor or any MCP agent wants to
 change your data, LiteDB shows you the statement, the exact row count and the
 rows it changes, and nothing runs until you click **Approve**. Every change,
 an agent's or your own, can be undone from the audit log.
@@ -49,7 +49,7 @@ scoop install litedb/litedb
 ## Connect Claude Code in 30 seconds
 
 1. Open a database in LiteDB: drop a SQLite file on the window, or paste a
-   `postgres://` URL.
+   `postgres://` or `mysql://` URL.
 2. Add LiteDB as an MCP server, then start a new Claude Code session:
 
    ```bash
@@ -86,13 +86,15 @@ More hosts, and what the agent can and cannot do: [Connect an agent](docs/connec
 - **Production tag**: the connection opens read-only for you and for agents,
   with a red title bar.
 - **Built-in MCP server**: `LiteDB --mcp`, no Node needed. Agents follow the
-  connection on screen and never see your Postgres password. [MCP server](docs/mcp.md).
+  connection on screen and work through the app's own connection.
+  [MCP server](docs/mcp.md), and [where your password is kept](docs/connect-an-agent.md).
 
 **Every day**
 
 - **SQLite** opened in place, so multi-gigabyte files open instantly, and
   **PostgreSQL** with every schema, SSL modes and SSH tunnels. Supabase works
   with its session pooler string.
+- **MySQL and MariaDB**, with the same approval, Undo, SSL modes and SSH tunnels.
 - **SQL editor** with autocomplete for the columns of the tables in your query,
   run the statement under the cursor, tabs that survive a restart, history and
   saved scripts.
@@ -127,13 +129,15 @@ generated SQL never runs unattended: see [Write safety](docs/write-safety.md).
 
 ## Compared honestly
 
-LiteDB is a SQLite and Postgres desktop client with an agent and a
+LiteDB is a SQLite, Postgres and MySQL desktop client with an agent and a
 write-safety layer. It is not a replacement for a general DBA workbench.
+If a mark in another column is wrong or out of date, please open an issue.
 
 | | LiteDB | TablePlus | Beekeeper Studio | DBeaver |
 | --- | :---: | :---: | :---: | :---: |
 | SQLite + PostgreSQL | ✓ | ✓ | ✓ | ✓ |
-| MySQL, SQL Server and the rest | ✗ | ✓ | ✓ | ✓ |
+| MySQL / MariaDB | ✓ | ✓ | ✓ | ✓ |
+| SQL Server, Oracle and the rest | ✗ | ✓ | ✓ | ✓ |
 | SSH tunnel / jump host | ✓ | ✓ | ✓ | ✓ |
 | ERD | ✓ | paid | plugins | ✓ |
 | Text to SQL (local or cloud) | ✓ | ✗ | ✗ | Pro AI |
@@ -145,8 +149,8 @@ write-safety layer. It is not a replacement for a general DBA workbench.
 | JDBC / every obscure driver | ✗ | ✗ | ✗ | ✓ |
 | Native polish / years of query UX | ✗ | ✓ | ✗ | ✗ |
 
-The loss that matters in practice is **two dialects**. If you need MySQL or
-SQL Server, use those tools. Use this one when a model is allowed near the
+The loss that matters in practice is **three dialects**. If you need SQL Server
+or Oracle, use those tools. Use this one when a model is allowed near the
 database, when production should be hard to change by accident, or when
 pgvector is the point.
 

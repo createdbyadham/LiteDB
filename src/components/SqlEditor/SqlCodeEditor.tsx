@@ -19,7 +19,7 @@ import {
   rectangularSelection,
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { PostgreSQL, SQLDialect, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql';
+import { MySQL, PostgreSQL, SQLDialect, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql';
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionSource } from '@codemirror/autocomplete';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting, syntaxTree } from '@codemirror/language';
@@ -182,7 +182,7 @@ function columnSource(catalog: () => ColumnCatalog | null): CompletionSource {
 }
 
 function languageFor(dialect: SqlDialect, schema: SQLNamespace, defaultSchema: string | undefined, catalog: () => ColumnCatalog | null): Extension {
-  const lang = dialect === 'postgres' ? PostgreSQL : SQLiteDialect;
+  const lang = dialect === 'postgres' ? PostgreSQL : dialect === 'mysql' ? MySQL : SQLiteDialect;
   return [
     sql({ dialect: lang, schema, defaultSchema, upperCaseKeywords: true }),
     lang.language.data.of({ autocomplete: columnSource(catalog) }),

@@ -7,16 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **A write after `WITH` ran without asking.** `WITH x AS (SELECT 1) DELETE FROM t` was taken for a read on SQLite and Postgres. The editor ran it without approval, on a read-only or production connection too, and so did Text to SQL's output in the modes that run reads. It is now gated by the write it contains, and every writing CTE is looked at, not only the first. Agents' reads were and are also refused by the engine's read-only connection or transaction.
+- **Explain ran the rest of the selection.** With several statements selected, *Explain* put EXPLAIN in front of the first and the database ran the others, without approval. It now takes one statement, and Explain, the row-count preview and the check of generated SQL all run read-only.
+- **SQL is read by its own engine's rules.** A Postgres `E'\''` string, a nested comment or an array bracket could hide the statements after it. `SELECT ... INTO`, which makes a table in Postgres, now asks.
+
 ### Added
 
+- **MySQL and MariaDB.** Paste a `mysql://` or `mariadb://` URL or fill the form, with SSL modes and SSH tunnels. Browse and edit, the SQL editor, import and export, the schema diagram, Text to SQL, agents with approval, the audit log and Undo.
+  - Reads by agents run with the session read-only as well as in a READ ONLY transaction, because MySQL commits DDL on its own.
+  - `#` comments, `--` that needs a space, backslash escapes and `/*! */` comments are read as MySQL reads them. Where the server's `sql_mode` could change the meaning, the worst reading counts. `SELECT ... INTO OUTFILE`, MariaDB's `ANALYZE` of a statement and anything in a `/*! */` comment ask first.
+  - A script in Transaction mode that holds a statement MySQL commits by itself (CREATE, ALTER, DROP and the like) is refused before anything runs, since it could not be rolled back.
+  - Undo of `DROP TABLE` rebuilds the table, its rows and its triggers.
+  - The `litedb-mcp` package follows the app on SQLite and Postgres only. For MySQL use `LiteDB --mcp`, or give the package a URL.
+- **A Claude Desktop extension**, built with `npm run mcp:mcpb`, and the MCP Registry listing's manifest.
+- **A leaderboard of local models for Text-to-SQL** (`npm run eval:leaderboard`), by GPU memory. No model has been scored for it yet.
 - **Undo for every change, not only an agent's.** Statements you run in the SQL editor (typed or written by Text to SQL), edits, inserts and deletes in the grid, CSV imports and new tables are now saved before they run, and **Undo** in the Audit tab puts them back, as it already did for agents.
   - A script is saved a statement at a time, just before each one runs, so a later statement's undo sees the rows as the earlier ones left them. In Transaction mode, a script that fails keeps nothing.
-  - A Postgres INSERT of listed rows can now be undone: the editor and the grid add `RETURNING *` to learn the new rows, and show the count as before. Undo deletes only the rows that are still as inserted.
-  - `CREATE TABLE`, `CREATE INDEX` and `CREATE VIEW` are undone by dropping what they made (a table only while it holds the rows it had just after). `DROP INDEX` and `DROP VIEW` are undone from the saved definition, and on SQLite `DROP TABLE` too, with its rows, indexes and triggers. Agents' schema changes are saved the same way.
-  - Postgres `TRUNCATE` of one table is saved like a DELETE of every row.
-  - A change that cannot be undone says why: hover **can't undo** on its audit entry (more than 5,000 rows, an ALTER, a Postgres table without a primary key, and so on).
+  - A change that cannot be undone says why: hover **can't undo** on its audit entry (more than 5,000 rows, a GRANT, and so on).
   - Table names written quoted or with their schema, as the grid writes them, are found for undo; before, such an agent write was not saved.
-- **Homebrew, Scoop and winget.** `brew install --cask createdbyadham/tap/litedb` and `scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket` from LiteDB's own tap and bucket, and a winget listing submitted for review. The release workflow installs each package on a fresh runner before publishing it.
+- **Homebrew, Scoop and winget.** `brew install --cask createdbyadham/tap/litedb` and `scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket` from LiteDB's own tap and bucket, and a winget manifest. The workflow installs the Homebrew and Scoop packages on a fresh runner before publishing them; winget's is checked by its reviewers.
 
 ### Changed
 
@@ -24,7 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The Scoop manifest** expected an Electron-style installer and would have failed to install LiteDB.
+- **Undo, rebuilt, for every change.** It used to save the rows a statement named, and refused upserts, `WITH`, `ALTER`, agents' scripts, agents' Postgres INSERTs and more. It also failed or left the database wrong after a DELETE from a table with a generated column, an UPDATE of a key, or a write that fired a trigger. LiteDB now compares what the change touched before and after, so cascades, triggers, schema changes and scripts are undone too, whether you, Star or an agent ran them. An Undo button is on the message after each change, the approval dialog says beforehand when Undo will not cover something, and an undo of rows can be undone. [What Undo covers](docs/write-safety.md#undo).
+- **Part of a failed script could not be undone.** With Transaction off, a statement that ran before another one failed was logged as failed too, and offered no Undo though its change stayed. Each statement now has its own outcome, row count and Undo.
+- **Importing into a new table** on Postgres could not be undone. Undo on its CREATE TABLE entry now drops the table with the rows.
+- **Approval dialog:** a valid CREATE or BEGIN no longer shows a syntax error on Postgres, and a statement with no table name to type asks for RUN instead of nothing, which left *Run anyway* enabled.
+- **After a CREATE or DROP**, the editor no longer says "No rows changed, nothing matched".
+- **The Audit tab** shows what runs while it is open, and a long error no longer pushes its entries out of view.
+- **Undo of an INSERT checks the rows first.** On SQLite it deleted every row in the new rowid range, edited since or not. It now keeps the rows and leaves one that changed. An import of more than 5,000 rows still goes by range.
+- **Two identical statements in one script** each have their own Undo. Before, they shared one.
+- **Direct writes** (agents' small writes without approval) no longer include MySQL's `ON DUPLICATE KEY UPDATE`, which can change rows it does not list.
+- **The Scoop manifest** was written for an Electron-style installer. It now matches LiteDB's.
 
 ## [2.7.0] - 2026-11-17
 

@@ -30,7 +30,7 @@ import { inTauri } from '@/lib/db/native';
 import { mcpPolicyFromApp } from '@/lib/mcpHandoff';
 import { activeConnection, policyFor } from '@/lib/queryGate';
 import { saveUndoRecord } from '@/lib/db/undoCapture';
-import { AppFileDatabase, AppPostgresDatabase, AppSqliteDatabase } from './appDatabase';
+import { AppFileDatabase, AppMySqlDatabase, AppPostgresDatabase, AppSqliteDatabase } from './appDatabase';
 
 type McpEvent =
     | { kind: 'open'; session: number }
@@ -135,7 +135,9 @@ class Target {
             ? `memory:${active.id}`
             : active.dialect === 'sqlite'
               ? (active.sqlitePath as string)
-              : `${active.postgres?.username ?? ''}@${active.id}`;
+              : active.dialect === 'mysql'
+                ? active.id
+                : `${active.postgres?.username ?? ''}@${active.id}`;
         const fingerprint = [active.dialect, active.id, target, policy].join('\0');
         if (!this.db || this.fingerprint !== fingerprint) {
             const writable = policy !== 'read-only';
@@ -143,7 +145,9 @@ class Target {
                 ? new AppFileDatabase(active.id)
                 : active.dialect === 'sqlite'
                   ? new AppSqliteDatabase(target, writable)
-                  : new AppPostgresDatabase(active.id, writable);
+                  : active.dialect === 'mysql'
+                    ? new AppMySqlDatabase(active.id, writable)
+                    : new AppPostgresDatabase(active.id, writable);
             const previous = this.db;
             this.db = next;
             this.fingerprint = fingerprint;
@@ -196,7 +200,7 @@ class AppToolSession implements ToolSession {
                           DEFAULT_APPROVAL_WAIT_MS,
                       )
                 : undefined,
-            undo: (statement) => captureUndo(db, statement, config.connectionId, saveUndoRecord),
+            undo: (statements) => captureUndo(db, statements, config.connectionId, saveUndoRecord),
         };
     }
 }

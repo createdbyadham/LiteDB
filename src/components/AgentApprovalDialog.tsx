@@ -215,6 +215,8 @@ export function AgentApprovalDialog() {
           ))}
         </div>
 
+        {request.noUndo && <p className="text-xs text-warning">Undo will not cover this. {request.noUndo}</p>}
+
         {request.requireTypedConfirmation && (
           <div className="space-y-1.5">
             <p className="text-xs text-muted-foreground">

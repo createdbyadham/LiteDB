@@ -16,6 +16,7 @@ import { DELIMITERS, detectDelimiter, headerNames, inferColumnType, parseCsv, sq
 import { fileName } from '@/lib/db/savedConnections';
 import { auditGridWrite } from '@/lib/db/audit';
 import { UndoCollector } from '@/lib/db/undoCapture';
+import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
 import { refreshConnectionTables, visibleTables, type OpenConnection } from '@/lib/db/connections';
 
 interface ImportDialogProps {
@@ -106,8 +107,8 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
   const cellValue = (text: string | undefined, type?: InferredType): unknown => {
     const value = text ?? '';
     if (emptyAsNull && value === '') return null;
-    // SQLite has no boolean: store 1 and 0, as its own drivers do.
-    if (type === 'boolean' && conn.dialect === 'sqlite') {
+    // SQLite has no boolean, and MySQL's BOOLEAN is TINYINT(1): store 1 and 0.
+    if (type === 'boolean' && conn.dialect !== 'postgres') {
       const t = value.trim().toLowerCase();
       if (['true', 't', 'yes', 'y', '1'].includes(t)) return 1;
       if (['false', 'f', 'no', 'n', '0'].includes(t)) return 0;
@@ -122,6 +123,8 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
     setBusy(true);
     /** The INSERT the audit log records if the rows fail to go in. */
     let attempted: string | null = null;
+    /** A new table's entry, still to be logged. */
+    let logCreate: (() => Promise<void>) | null = null;
     try {
       let tableName = table;
       let columns: string[];
@@ -135,8 +138,14 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
         const createUndo = new UndoCollector(conn);
         const created = await conn.client.createTable(tableName, header.map((name, i) => ({ name, type: sqlTypeFor(types[i] ?? 'text', conn.dialect) })), createUndo);
         // An entry of its own: it changed no rows, and the table stays if the rows then fail.
+        logCreate = async () => {
+          logCreate = null;
+          await created.saved();
+          auditGridWrite(conn, [created.sql], { ok: true }, createUndo);
+        };
         // Its Undo drops the table once the import's own Undo has emptied it.
-        auditGridWrite(conn, [created], { ok: true }, createUndo);
+        // An import too large for an Undo of its own is dropped with the table.
+        if (conn.dialect === 'sqlite' || body.length <= UNDO_MAX_ROWS) await logCreate();
         await refreshConnectionTables(conn.id);
         columns = header;
         rows = body.map((r) => header.map((_, i) => cellValue(r[i], types[i])));
@@ -148,16 +157,21 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
         rows = body.map((r) => indexes.map((i) => cellValue(r[i])));
       }
       const summary = (count: number) =>
-        `INSERT INTO ${conn.client.qualified(tableName)} (${columns.map((c) => quoteIdent(c, 'column')).join(', ')}) VALUES (…) /* ${count} rows from ${fileName(file.path)} */`;
+        `INSERT INTO ${conn.client.qualified(tableName)} (${columns.map((c) => quoteIdent(c, 'column', conn.dialect)).join(', ')}) VALUES (…) /* ${count} rows from ${fileName(file.path)} */`;
       attempted = summary(rows.length);
       const undo = new UndoCollector(conn);
       const { inserted } = await conn.client.importRows(tableName, columns, rows, { collector: undo, auditSql: attempted });
       undo.rekey(attempted, summary(inserted));
+      if (logCreate) {
+        await (logCreate as () => Promise<void>)();
+        undo.refuse(summary(inserted), 'Undo the CREATE TABLE entry before it: that drops the table with these rows.');
+      }
       auditGridWrite(conn, [summary(inserted)], { ok: true, rows: inserted }, undo);
       toast({ title: 'Imported', description: `${inserted.toLocaleString()} rows into ${tableName}.` });
       onOpenChange(false);
       onImported(tableName);
     } catch (error) {
+      if (logCreate) await (logCreate as () => Promise<void>)().catch(() => undefined);
       if (attempted) auditGridWrite(conn, [attempted], { ok: false, error: error instanceof Error ? error.message : String(error) });
       if (error instanceof ReadOnlyConnectionError) mascot.gesture('refuse');
       toast({

@@ -203,6 +203,9 @@ function appendToLocalStorage(entry: AuditEntry): void {
 
 // Appends are chained rather than issued concurrently: two overlapping
 // appends to the same file can interleave mid-line and corrupt both records.
+/** Sent in the app's window after an entry is written, with the entry as its detail. */
+export const AUDIT_RECORDED = 'auditRecorded';
+
 let writeChain: Promise<void> = Promise.resolve();
 
 /**
@@ -232,6 +235,9 @@ export function recordAudit(entry: AuditEntry): Promise<void> {
             });
         } catch (error) {
             console.error('Failed to write audit entry:', error);
+        } finally {
+            // The server shares this file and has no window.
+            (globalThis as { dispatchEvent?: (event: Event) => boolean }).dispatchEvent?.(new CustomEvent(AUDIT_RECORDED, { detail: entry }));
         }
     });
     return writeChain;

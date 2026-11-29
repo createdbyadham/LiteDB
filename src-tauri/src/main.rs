@@ -281,6 +281,7 @@ fn main() {
             db::db_open_sqlite,
             db::db_open_file,
             db::db_open_postgres,
+            db::db_open_mysql,
             db::db_close,
             db::db_run,
             db::db_cancel,

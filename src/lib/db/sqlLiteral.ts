@@ -19,8 +19,29 @@ export function quoteString(text: string): string {
     return `'${text.replace(/'/g, "''")}'`;
 }
 
+/**
+ * A string literal for MySQL, where a backslash in a string is an escape, so
+ * it is doubled. The app's own MySQL connections turn NO_BACKSLASH_ESCAPES off
+ * (src-tauri/src/db/mysql.rs), so the doubled backslash always means one.
+ */
+function mysqlString(text: string): string {
+    if (text.includes('\0')) throw new Error('Text containing a NUL character cannot be written as SQL.');
+    return `'${text.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+}
+
 /** A SQL literal for a cell value. */
 export function sqlLiteral(value: unknown, dialect: SqlDialect): string {
+    if (dialect === 'mysql') {
+        if (value === null || value === undefined) return 'NULL';
+        if (value instanceof OmittedBlob) throw new Error('This blob is too large to copy into SQL text.');
+        if (value instanceof Uint8Array) return value.length === 0 ? "''" : `X'${hex(value)}'`;
+        if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
+        if (typeof value === 'bigint') return value.toString();
+        if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+        if (value instanceof Date) return mysqlString(value.toISOString().slice(0, 23).replace('T', ' '));
+        if (typeof value === 'object') return mysqlString(JSON.stringify(value));
+        return mysqlString(String(value));
+    }
     if (value === null || value === undefined) return 'NULL';
     if (value instanceof OmittedBlob) {
         throw new Error('This blob is too large to copy into SQL text.');

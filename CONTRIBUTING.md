@@ -48,7 +48,14 @@ Thank you for your interest in contributing to LiteDB! This document outlines ho
 | `npm run test:unit` | Self-test for the pure helpers |
 | `npm run mcp:selftest` | The MCP server end to end against a real SQLite file |
 | `npm run eval:selftest` | The Text-to-SQL eval harness, without calling a model |
-| `cd src-tauri && cargo test` | Rust tests for the SQLite engine |
+| `npm run eval:leaderboard -- --model <name>` | Score a local model for [the leaderboard](docs/leaderboard.md) |
+| `npm run mcp:mcpb` | Build the Claude Desktop extension |
+| `cd src-tauri && cargo test` | Rust tests for the database engines |
+
+The MySQL checks in `test:unit`, `mcp:selftest` and `cargo test` run when
+`EVAL_MYSQL_URL` names a server, such as
+`docker run -e MYSQL_ROOT_PASSWORD=litedb -e MYSQL_DATABASE=litedb -p 3306:3306 mysql:8.4`
+with `EVAL_MYSQL_URL=mysql://root:litedb@127.0.0.1:3306/litedb`.
 
 ## Pull Request Process
 

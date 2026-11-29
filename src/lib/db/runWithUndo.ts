@@ -8,8 +8,9 @@
 // the end), other scripts carry on past a failed statement, Cancel stops the
 // run, and the response looks as if the whole script had been sent at once.
 
-import type { StatementClassification } from '@/lib/sqlClassifier';
+import { mysqlNotAtomic, type StatementClassification } from '@/lib/sqlClassifier';
 import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
+import { isSerializationFailure } from '../../../mcp/src/undoCapture';
 import type { RunOptions, RunResponse, StatementResult } from './native';
 import type { PreparedWrite, UndoCollector } from './undoCapture';
 
@@ -44,6 +45,84 @@ function asCount(result: StatementResult): StatementResult {
     };
 }
 
+export interface StatementOutcome {
+    outcome: 'ok' | 'error' | 'not-run';
+    error: string | null;
+    /** Rows it changed; null when it did not run or has no such count (DDL, BEGIN). */
+    rows: number | null;
+}
+
+/** Whether a statement changes rows, so that a count of them means something. */
+const COUNTED = new Set(['INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'COPY', 'WITH']);
+export const countsRows = (statement: StatementClassification): boolean =>
+    statement.kind !== 'read' && COUNTED.has(statement.verb);
+
+/**
+ * What became of each statement of a run. They differ: with Transaction off,
+ * one that ran stays done when a later one fails, and it has to be logged as
+ * done, or nothing would offer to undo it.
+ */
+export function statementOutcomes(
+    statements: StatementClassification[],
+    response: Pick<RunResponse, 'results' | 'errors' | 'rolledBack'>,
+): StatementOutcome[] {
+    return statements.map((statement, i) => {
+        const error = response.errors.find((e) => e.statement === i);
+        if (error) return { outcome: 'error', error: error.message, rows: null };
+        const results = response.results.filter((r) => r.statement === i);
+        if (results.length === 0) return { outcome: 'not-run', error: null, rows: null };
+        if (response.rolledBack) {
+            return { outcome: 'error', error: `Rolled back: ${response.errors[0]?.message ?? 'a later statement failed.'}`, rows: null };
+        }
+        return { outcome: 'ok', error: null, rows: countsRows(statement) ? results.reduce((n, r) => n + r.rowsAffected, 0) : null };
+    });
+}
+
+/**
+ * One statement with its pictures around it, in a transaction: the one that is
+ * open, or one of its own that ends with it.
+ */
+async function pictured(
+    sql: string,
+    around: NonNullable<PreparedWrite['around']>,
+    extra: RunOptions,
+    inTransaction: boolean,
+    send: (sqls: string[], extra?: RunOptions) => Promise<RunResponse>,
+): Promise<RunResponse> {
+    const whole: RunOptions = { maxRows: UNDO_MAX_ROWS * 2, stopAtLimit: false };
+    const look = (first: string[] = []) => send([...first, ...around.queries], whole);
+    const rows = (r: RunResponse, skip = 0) => around.queries.map((_, i) => r.results.filter((x) => x.statement === i + skip).pop()?.rows ?? []);
+    const back = async (r: RunResponse): Promise<RunResponse> => {
+        if (!inTransaction) r.inTransaction = (await send(['ROLLBACK'])).inTransaction;
+        return { ...r, errors: r.errors.map((e) => ({ ...e, statement: 0 })), results: r.results.filter((x) => x.statement === 0 && x.columns.length === 0) };
+    };
+    for (let attempt = 0; ; attempt++) {
+        const first = inTransaction ? [] : ['BEGIN', ...around.isolation];
+        const before = await look(first);
+        if (before.errors.length) return { ...(await back(before)), results: [] };
+        const response = await send([sql], extra);
+        if (response.errors.length) {
+            const again = !inTransaction && attempt < 4 && response.errors.some((e) => isSerializationFailure(e.message));
+            const failed = await back(response);
+            if (again) continue;
+            return failed;
+        }
+        const after = await look();
+        if (after.errors.length) return { ...(await back(after)), results: [] };
+        if (!inTransaction) {
+            const done = await send(['COMMIT']);
+            if (done.errors.length) {
+                const failed = await back(done);
+                if (attempt < 4 && done.errors.some((e) => isSerializationFailure(e.message))) continue;
+                return { ...failed, results: [] };
+            }
+            response.inTransaction = done.inTransaction;
+        }
+        await around.pictures(rows(before, first.length), rows(after));
+        return response;
+    }
+}
+
 export async function runScriptWithUndo(
     client: ScriptRunner,
     statements: StatementClassification[],
@@ -61,6 +140,13 @@ export async function runScriptWithUndo(
 
     // Inside a transaction the user opened, the statements simply run in it.
     const wrap = options.transaction && !options.inTransaction;
+    if (wrap && statements[0]?.dialect === 'mysql') {
+        const refused = mysqlNotAtomic(statements.map((s) => s.sql));
+        if (refused) {
+            merged.errors.push({ ...refused, code: null, cancelled: false, position: null });
+            return merged;
+        }
+    }
     if (wrap) {
         const begun = await send(['BEGIN']);
         if (begun.errors.length > 0) {
@@ -72,12 +158,16 @@ export async function runScriptWithUndo(
     const kept: PreparedWrite[] = [];
     const last = statements.length - 1;
     for (let i = 0; i < statements.length; i++) {
-        undo.setInTransaction(merged.inTransaction);
-        const prepared = writes[i] ? await undo.prepare(statements[i].sql, { returning: true, statement: statements[i] }) : null;
+        const open = merged.inTransaction && !wrap;
+        undo.setInTransaction(merged.inTransaction, merged.inTransaction && !wrap);
+        const prepared = writes[i] ? await undo.prepare(statements[i].sql, { returning: true, around: true, statement: statements[i] }) : null;
         const extra: RunOptions = prepared?.rewritten
             ? { maxRows: UNDO_MAX_ROWS + 1 }
             : { stopAtLimit: options.stopAtLimit && statements.length === 1 };
-        const response = await send([prepared?.sql ?? statements[i].sql], extra);
+        const response = prepared?.around
+            ? await pictured(prepared.sql, prepared.around, extra, merged.inTransaction, send)
+            : await send([prepared?.sql ?? statements[i].sql], extra);
+        if (open && !merged.inTransaction) await undo.transactionEnded(/^(ROLLBACK|ABORT)$/.test(statements[i].verb)).catch(() => undefined);
         for (const result of response.results) {
             merged.results.push({ ...(prepared?.rewritten ? asCount(result) : result), statement: i });
         }
@@ -96,7 +186,7 @@ export async function runScriptWithUndo(
         if (prepared) {
             // Saved now: an INSERT's new rowids, or a new table's row count,
             // have to be read before the next statement changes them.
-            await prepared.saved(prepared.rewritten ? response.results[response.results.length - 1] : undefined);
+            if (!prepared.around) await prepared.saved(prepared.rewritten ? response.results[response.results.length - 1] : undefined);
             kept.push(prepared);
         }
     }

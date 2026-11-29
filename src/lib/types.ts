@@ -140,9 +140,14 @@ export function assertIdent(name: string, kind: IdentKind = 'identifier'): strin
     return name;
 }
 
-/** `Order Details` → `"Order Details"`, `a"b` → `"a""b"`. */
-export function quoteIdent(name: string, kind: IdentKind = 'identifier'): string {
+/**
+ * `Order Details` → `"Order Details"`, `a"b` → `"a""b"`. MySQL quotes
+ * names with backticks (double quotes are strings there unless ANSI_QUOTES is
+ * on), so pass the dialect wherever the SQL may run on MySQL.
+ */
+export function quoteIdent(name: string, kind: IdentKind = 'identifier', dialect?: 'sqlite' | 'postgres' | 'mysql'): string {
     assertIdent(name, kind);
+    if (dialect === 'mysql') return `\`${name.replace(/`/g, '``')}\``;
     return `"${name.replace(/"/g, '""')}"`;
 }
 
@@ -152,9 +157,10 @@ export function quoteIdent(name: string, kind: IdentKind = 'identifier'): string
  * case, so `createdAt` goes in as `"createdAt"`; SQLite does not, so
  * `Suppliers` goes in as written. Spaces and other characters always quote.
  */
-export function completionName(name: string, dialect: 'sqlite' | 'postgres'): string {
-    const plain = dialect === 'sqlite' ? /^[a-z_][a-z0-9_]*$/i : /^[a-z_][a-z0-9_]*$/;
-    return plain.test(name) ? name : `"${name.replace(/"/g, '""')}"`;
+export function completionName(name: string, dialect: 'sqlite' | 'postgres' | 'mysql'): string {
+    const plain = dialect === 'postgres' ? /^[a-z_][a-z0-9_]*$/ : /^[a-z_][a-z0-9_]*$/i;
+    if (plain.test(name)) return name;
+    return dialect === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : `"${name.replace(/"/g, '""')}"`;
 }
 
 /** A SQL string literal: `it's` → `'it''s'`. */

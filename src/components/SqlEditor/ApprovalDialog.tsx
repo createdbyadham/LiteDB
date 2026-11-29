@@ -36,6 +36,8 @@ interface ApprovalDialogProps {
     decision: GateDecision | null;
     previews: ImpactEstimate[];
     isPreviewing: boolean;
+    /** Why Undo will not be able to put it back, when it will not. */
+    noUndo?: string | null;
     /** True while the approved script is actually running. */
     isRunning?: boolean;
     onCancel: () => void;
@@ -118,6 +120,7 @@ export function ApprovalDialog({
     decision,
     previews,
     isPreviewing,
+    noUndo,
     isRunning = false,
     onCancel,
     onApprove,
@@ -162,7 +165,7 @@ export function ApprovalDialog({
     // "Employees", [Employees]). Asking for the quotes too made the phrase
     // impossible to match by reading it, so the name is shown bare, and the
     // quoted form is still accepted for anyone who copies it.
-    const written = (decision.worst?.table ?? decision.worst?.verb ?? 'RUN').trim();
+    const written = (decision.worst?.table || decision.worst?.verb || 'RUN').trim();
     const confirmPhrase = unquoteName(written);
     const confirmed =
         !decision.requireTypedConfirmation || typed.trim() === confirmPhrase || typed.trim() === written;
@@ -253,6 +256,8 @@ export function ApprovalDialog({
                         })}
                     </div>
                 </ScrollArea>
+
+                {noUndo && <p className="text-xs text-warning">Undo will not cover this. {noUndo}</p>}
 
                 {decision.requireTypedConfirmation && (
                     <div className="space-y-1.5 rounded-md border border-destructive/30 bg-destructive/5 p-3">

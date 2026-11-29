@@ -51,6 +51,12 @@ export interface ValidationFailure {
  * valid TRUNCATE was reported to the model as a syntax error and sent back to
  * be "fixed".
  */
+/**
+ * What MySQL and MariaDB EXPLAIN in a read-only transaction, the only place
+ * LiteDB asks them to: reads. EXPLAIN of a write is refused there.
+ */
+const MYSQL_EXPLAINABLE = new Set(['SELECT', 'TABLE', 'WITH']);
+
 const POSTGRES_EXPLAINABLE = new Set([
     'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'VALUES', 'WITH', 'TABLE',
     'EXECUTE', 'DECLARE',
@@ -73,7 +79,10 @@ export function canValidate(statement: StatementClassification, dialect: SqlDial
     if (!statement.sql.trim()) return false;
     // Already a plan request; wrapping it again explains the EXPLAIN.
     if (statement.verb === 'EXPLAIN') return false;
+    // Text whose end LiteDB cannot be sure of is not sent anywhere unapproved.
+    if (statement.kind === 'unknown' && statement.unbounded) return false;
     if (dialect === 'sqlite') return true;
+    if (dialect === 'mysql') return (statement.kind === 'read' && MYSQL_EXPLAINABLE.has(statement.verb)) || statement.kind === 'unknown';
     return POSTGRES_EXPLAINABLE.has(statement.verb) || statement.kind === 'unknown';
 }
 
@@ -100,7 +109,7 @@ export async function validateScript(
     dialect: SqlDialect,
     run: ValidateRunner,
 ): Promise<ValidationFailure | null> {
-    const { statements } = classifyScript(script);
+    const { statements } = classifyScript(script, dialect);
 
     for (const statement of statements) {
         if (!canValidate(statement, dialect)) continue;

@@ -256,7 +256,7 @@ const TableEditor = ({
         columns,
         rows.map((row) => columns.map((c) => row[c])),
         format,
-        { dialect, table: client.qualified(tableName), quotedColumns: columns.map((c) => quoteIdent(c, 'column')) },
+        { dialect, table: client.qualified(tableName), quotedColumns: columns.map((c) => quoteIdent(c, 'column', dialect)) },
       );
       await copyText(text);
       toast({ title: 'Copied', description: `${rows.length.toLocaleString()} ${rows.length === 1 ? 'row' : 'rows'} as ${COPY_FORMATS.find((f) => f.value === format)?.label.split(' (')[0]}.` });
@@ -827,7 +827,7 @@ const TableEditor = ({
             <AlertDialogTitle>
               Delete {selectedRows.size.toLocaleString()} {selectedRows.size === 1 ? 'row' : 'rows'}?
             </AlertDialogTitle>
-            <AlertDialogDescription>They are removed from {tableName}. This can't be undone.</AlertDialogDescription>
+            <AlertDialogDescription>They are removed from {tableName}. Undo in the Audit tab puts them back.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>

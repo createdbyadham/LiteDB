@@ -31,7 +31,7 @@ interface AppLayoutProps {
   activeTab?: string;
   onTabChange?: (tab: string) => void;
   isConnected?: boolean;
-  connectionType?: 'sqlite' | 'postgres' | null;
+  connectionType?: 'sqlite' | 'postgres' | 'mysql' | null;
   databaseName?: string;
   hasPgVector?: boolean;
 }

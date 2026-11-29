@@ -54,7 +54,7 @@ const TitleBar = () => {
           {connections.map((conn) => {
             const selected = onDatabase && conn.id === activeId;
             const swatch = colorSwatch(conn.color);
-            const Icon = conn.dialect === 'postgres' ? Server : conn.dataFile ? FileSpreadsheet : HardDrive;
+            const Icon = conn.dialect !== 'sqlite' ? Server : conn.dataFile ? FileSpreadsheet : HardDrive;
             return (
               <button
                 key={conn.id}

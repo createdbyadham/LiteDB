@@ -8,7 +8,7 @@ The agent follows the connection on screen: no path, no URL, no restart when
 you switch databases. The status-bar policy is the agent's policy (YOLO maps
 down to guarded), and a connection tagged production starts read-only for the
 agent as well. Its queries run on the app's own connection, so `LiteDB --mcp`
-never hands a Postgres password to the agent. A database behind SSH is reached
+never hands a database password to the agent. A database behind SSH is reached
 through the app's tunnel while LiteDB has it open.
 
 While a Postgres connection is on screen, the app also writes that connection,
@@ -115,7 +115,7 @@ With it on, the agent's `write` tool runs a change in one call when it is an
 INSERT of listed rows, or an UPDATE or DELETE with a WHERE clause, and changes
 no more rows than the limit. The rows are counted before it runs, and the write
 is rolled back if it changes more while it runs. It is still in the audit log,
-marked as run without approval, and Undo still works for a single statement.
+marked as run without approval, and Undo still works.
 
 Everything else still waits for approval: schema and permission changes, an
 UPDATE or DELETE with no WHERE clause, DROP, TRUNCATE, an upsert, an INSERT fed

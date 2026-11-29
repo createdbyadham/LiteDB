@@ -13,6 +13,10 @@
   and turn on *Connect through SSH* for a database behind a bastion (a key, a
   password or your SSH agent). *Test* checks it without saving. Every schema
   the role can see is listed, Supabase's `auth` and `storage` included.
+- **MySQL and MariaDB:** choose MySQL in the same form, or paste a `mysql://` or
+  `mariadb://` URL. SSL and SSH work as for Postgres. MySQL commits CREATE, ALTER,
+  DROP and the like by itself, so a script holding one cannot run as all or
+  nothing: turn Transaction off for it.
 - **CSV, Excel and JSON files:** *Open file* or drop it, as for SQLite. A
   `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`, `.json` or `.jsonl` file opens like
   a database: a table per file, sheet or JSON array, with column types read

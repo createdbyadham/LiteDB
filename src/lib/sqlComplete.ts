@@ -27,7 +27,7 @@ export interface CatalogTable {
 }
 
 export interface ColumnCatalog {
-    dialect: 'sqlite' | 'postgres';
+    dialect: 'sqlite' | 'postgres' | 'mysql';
     /** Postgres: where an unqualified table name resolves. */
     defaultSchema: string | null;
     tables: CatalogTable[];
@@ -169,6 +169,15 @@ export function findTable(catalog: ColumnCatalog, ref: TableRef): CatalogTable |
         const name = ref.table.name.toLowerCase();
         return catalog.tables.find((t) => t.table.toLowerCase() === name) ?? null;
     }
+    if (catalog.dialect === 'mysql') {
+        // MySQL: names compare without case on most servers, columns always.
+        const table = ref.table.name.toLowerCase();
+        const schema = ref.schema?.name.toLowerCase() ?? (catalog.defaultSchema ?? '').toLowerCase();
+        return (
+            catalog.tables.find((t) => (t.schema ?? '').toLowerCase() === schema && t.table.toLowerCase() === table) ??
+            (ref.schema ? null : catalog.tables.find((t) => t.table.toLowerCase() === table) ?? null)
+        );
+    }
     const fold = (p: NamePart) => (p.quoted ? p.name : p.name.toLowerCase());
     const table = fold(ref.table);
     if (ref.schema) {
@@ -214,7 +223,7 @@ export function columnOptions(catalog: ColumnCatalog, statement: string, offset:
     if (tokens[0]?.kind === 'word' && tokens[0].value === 'CREATE') return null;
     if (positionAt(tokens, offset) !== 'column') return null;
 
-    const key = (name: string) => (catalog.dialect === 'sqlite' ? name.toLowerCase() : name);
+    const key = (name: string) => (catalog.dialect === 'postgres' ? name : name.toLowerCase());
     const scoped: { ref: TableRef; table: CatalogTable }[] = [];
     for (const ref of readTables(tokens, statement)) {
         const table = findTable(catalog, ref);

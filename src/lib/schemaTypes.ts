@@ -4,7 +4,7 @@
 // These were previously referenced but never declared, which went unnoticed
 // because the root tsconfig has `files: []` and so typechecked nothing.
 
-export type SqlDialect = 'sqlite' | 'postgres';
+export type SqlDialect = 'sqlite' | 'postgres' | 'mysql';
 
 export interface ColumnSchema {
     name: string;

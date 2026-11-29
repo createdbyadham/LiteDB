@@ -214,3 +214,64 @@ export function formatPostgresUrl(
     const ssl = cfg.sslMode && cfg.sslMode !== 'disable' ? `?sslmode=${cfg.sslMode}` : '';
     return `postgresql://${auth}${host}:${cfg.port}/${encodeURIComponent(cfg.database)}${ssl}`;
 }
+
+// --- MySQL ------------------------------------------------------------------
+
+/** MySQL's own ssl-mode names, as connection strings from hosts spell them. */
+const MYSQL_SSL: Record<string, SslMode> = {
+    disabled: 'disable',
+    preferred: 'prefer',
+    required: 'require',
+    verify_ca: 'verify-ca',
+    verify_identity: 'verify-full',
+};
+
+export function looksLikeMySqlUrl(input: string): boolean {
+    return /^(mysql|mariadb):\/\//i.test(unwrap(input));
+}
+
+/**
+ * Null when the text is not a mysql:// or mariadb:// URL. The same shape as
+ * a Postgres URL; the port defaults to 3306 and the database to none.
+ */
+export function parseMySqlUrl(input: string): ParsedPostgresUrl | null {
+    const text = unwrap(input);
+    const scheme = /^(mysql|mariadb):\/\//i.exec(text);
+    if (!scheme) return null;
+    const rest = text.slice(scheme[0].length);
+    const parsed = parsePostgresUrl(`postgresql://${rest}`);
+    if (!parsed) return null;
+
+    const query = rest.includes('?') ? rest.slice(rest.indexOf('?') + 1) : '';
+    const params = new URLSearchParams(query);
+    const beforePath = rest.split(/[/?]/)[0] ?? '';
+    const hostPart = beforePath.slice(beforePath.lastIndexOf('@') + 1).split(',')[0] ?? '';
+    const explicitPort = /:\d+$/.test(hostPart) || params.has('port');
+    const hasPath = /^[^?]*\/[^?/]+/.test(rest.slice(rest.lastIndexOf('@', rest.indexOf('?') === -1 ? rest.length : rest.indexOf('?')) + 1));
+
+    let sslMode = parsed.sslMode;
+    const mode = (params.get('ssl-mode') ?? params.get('sslMode') ?? '').toLowerCase();
+    if (MYSQL_SSL[mode]) sslMode = MYSQL_SSL[mode];
+    if (!sslMode && params.get('ssl') && params.get('ssl') !== 'false' && params.get('ssl') !== '0') sslMode = 'require';
+    const sslRootCert = parsed.sslRootCert ?? params.get('ssl-ca') ?? params.get('sslca') ?? undefined;
+
+    return {
+        ...parsed,
+        port: explicitPort ? parsed.port : 3306,
+        database: hasPath ? parsed.database : '',
+        ...(sslMode ? { sslMode } : {}),
+        ...(sslRootCert ? { sslRootCert } : {}),
+    };
+}
+
+/** Build a mysql:// URL from fields. The password is left out unless asked for. */
+export function formatMySqlUrl(
+    cfg: { host: string; port: number; database: string; username: string; password?: string; sslMode?: SslMode },
+    options: { includePassword?: boolean } = {},
+): string {
+    return formatPostgresUrl(cfg, options).replace(/^postgresql:/, 'mysql:').replace(/\?sslmode=(.+)$/, (_, mode: string) => {
+        // MySQL's own names for them.
+        const names: Record<string, string> = { prefer: 'PREFERRED', require: 'REQUIRED', 'verify-ca': 'VERIFY_CA', 'verify-full': 'VERIFY_IDENTITY' };
+        return `?ssl-mode=${names[mode] ?? mode.toUpperCase()}`;
+    });
+}

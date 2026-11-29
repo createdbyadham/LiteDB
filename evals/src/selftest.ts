@@ -9,6 +9,7 @@
 import type OpenAI from 'openai';
 import { compareResultSets } from './compare';
 import { guardReadOnly } from '../../src/lib/sqlGuard';
+import { overall, rank, refuseModel, refuseRun, renderPage, tierOf, type LeaderboardEntry } from './leaderboard';
 import { splitStatements, tokenize } from '../../src/lib/sqlTokenizer';
 import { classifyScript, classifyStatement, losesData } from '../../src/lib/sqlClassifier';
 import { evaluateScript } from '../../src/lib/sqlPolicy';
@@ -119,6 +120,106 @@ async function main(): Promise<void> {
         tokenize(`SELECT 1 -- ${drop} TABLE t`).every((t) => t.value !== drop),
     );
     check('a SELECT is a read', classifyStatement('SELECT * FROM orders').kind === 'read');
+    {
+        const entry = (model: string, gib: number, passed: number): LeaderboardEntry => ({
+            model, digest: 'd', parameters: '7B', quantization: 'Q4', sizeBytes: gib * 1024 ** 3,
+            storefront: { passed, scored: 97 }, heldOut: { passed: 20, scored: 34 }, library: { passed: 10, scored: 12 },
+            secondsPerCase: 1, harnessVersion: '1', measuredAt: '',
+        });
+        const small = entry('small', 4, 80);
+        const big = entry('big', 18, 90);
+        check('leaderboard: the overall score counts every case once', overall(small).passed === 90 && overall(small).scored === 109);
+        check('leaderboard: best first', rank([small, big])[0] === big);
+        check('leaderboard: a tie goes to the smaller model', rank([entry('b', 8, 80), small])[0] === small);
+        check('leaderboard: a 7 GB model fits 8 GB, a 7.5 GB one does not', tierOf(7 * 1024 ** 3) === 8 && tierOf(7.5 * 1024 ** 3) === 12);
+        check('leaderboard: too large for every size', tierOf(60 * 1024 ** 3) === null);
+        const page = renderPage([small, big]);
+        check('leaderboard: a model is not offered where it does not fit', !page.split('## Best for 24 GB')[0].includes('big'));
+        check('leaderboard: with no results the page has no numbers', !/%/.test(renderPage([])));
+        check('leaderboard: a model built on this machine is refused', refuseModel({ name: 'm', digest: 'd', size: 1, details: { parent_model: 'x.gguf' } }) !== null);
+        check('leaderboard: a pulled model is accepted', refuseModel({ name: 'm', digest: 'd', size: 1, details: { parent_model: '' } }) === null);
+        const report = (api: number, pass: number) => ({ outcomes: { pass, wrong_result: 0, invalid_sql: 0, guard_rejected: 0, api_error: api } }) as unknown as Parameters<typeof refuseRun>[0];
+        check('leaderboard: a partial run is refused', refuseRun(report(0, 5), 97) !== null);
+        check('leaderboard: a run with provider failures is refused', refuseRun(report(1, 96), 97) !== null);
+        check('leaderboard: a whole run is kept', refuseRun(report(0, 97), 97) === null);
+    }
+
+    // Every one of these ran, or could have run, as something safer than it is.
+    const hides: [string, 'mysql' | 'postgres' | 'sqlite'][] = [
+        [`WITH x AS (SELECT 1) ${del} FROM t`, 'sqlite'],
+        [`WITH x AS (SELECT 1) ${del} FROM t`, 'postgres'],
+        [`WITH x AS (SELECT 1) UPDATE t SET a = 1`, 'mysql'],
+        [`WITH a AS (INSERT INTO t VALUES (1) RETURNING *), b AS (${del} FROM t RETURNING *) SELECT * FROM b`, 'postgres'],
+        [`SELECT E'\\''; ${del} FROM t; --'`, 'postgres'],
+        [`/* /* */ ' */ SELECT 1; ${del} FROM t; --'`, 'postgres'],
+        [`SELECT a[1 ; ${del} FROM t`, 'postgres'],
+        [`SELECT 1 # it's\n; ${del} FROM t`, 'mysql'],
+        [`SELECT 5 --1 ; ${del} FROM t`, 'mysql'],
+        [`SELECT 1 /*! ; ${del} FROM t */`, 'mysql'],
+        [`/*M!100100 ${del} FROM t */`, 'mysql'],
+        [`SELECT '\\'' ; ${del} FROM t; -- '`, 'mysql'],
+        [`SELECT 'a\\'; ${del} FROM t; -- '`, 'mysql'],
+        [`SELECT "\\"" ; ${del} FROM t; -- "`, 'mysql'],
+        [`SELECT "it's" ; ${del} FROM t; -- '`, 'mysql'],
+        [`SELECT $$ ; ${del} FROM t; -- $$`, 'mysql'],
+        [`SELECT a[1 ; ${del} FROM t`, 'mysql'],
+        [`SELECT * FROM t INTO OUTFILE '/tmp/x'`, 'mysql'],
+        ['SELECT * INTO copy FROM t', 'postgres'],
+        [`ANALYZE ${del} FROM t`, 'mysql'],
+        [`ANALYZE FORMAT=JSON ${del} FROM t`, 'mysql'],
+        [`DESC ANALYZE ${del} FROM t`, 'mysql'],
+    ];
+    for (const [sql, dialect] of hides) {
+        const got = classifyScript(sql, dialect).kind;
+        check(`${dialect}: gated as destructive: ${JSON.stringify(sql)}`, got === 'destructive', got);
+    }
+    const harmless: [string, 'mysql' | 'postgres' | 'sqlite'][] = [
+        ["SELECT 'it\\'s' FROM t", 'mysql'],
+        ["SELECT * FROM t WHERE path LIKE 'C:\\\\%'", 'mysql'],
+        ["SELECT '#x', \"it's\" FROM t -- note", 'mysql'],
+        ['ANALYZE SELECT * FROM t', 'mysql'],
+        ['EXPLAIN SELECT 1', 'mysql'],
+        ['SHOW CREATE TABLE t', 'mysql'],
+        ['WITH x AS (SELECT * FROM t FOR UPDATE) SELECT * FROM x', 'postgres'],
+        ["WITH x AS (SELECT 1) SELECT replace(a, 'b', 'c') FROM t", 'sqlite'],
+        ['WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE', 'postgres'],
+        ["SELECT a[1], data #>> '{x}' FROM t /* a /* b */ c */", 'postgres'],
+        ["SELECT 'C:\\' AS path", 'sqlite'],
+    ];
+    for (const [sql, dialect] of harmless) {
+        const got = classifyScript(sql, dialect).kind;
+        check(`${dialect}: still a read: ${JSON.stringify(sql)}`, got === 'read', got);
+    }
+    for (const sql of [`SELECT /*! '*/', 1 */ ; ${del} FROM t -- '`, `SELECT '\\'' ; ${del} FROM t; -- '`]) {
+        const { statements } = classifyScript(sql, 'mysql');
+        check(
+            `MySQL: nothing is sent to EXPLAIN unapproved: ${JSON.stringify(sql)}`,
+            statements.filter((s) => s.kind === 'unknown').every((s) => !canValidate(s, 'mysql')) && statements.some((s) => s.kind !== 'read'),
+        );
+    }
+    check('MySQL: EXPLAIN is not asked of a write, which a read-only transaction refuses', !canValidate(classifyStatement('INSERT INTO t VALUES (1)', 'mysql'), 'mysql'));
+
+    check(
+        'UPDATE IGNORE names its table in MySQL',
+        classifyStatement('UPDATE IGNORE orders SET a = 1 WHERE id = 1', 'mysql').table === 'orders',
+    );
+
+    check(
+        "a MySQL '#' comment that hides the WHERE leaves the DELETE unbounded",
+        classifyStatement(`${del} FROM orders # WHERE id = 1`).unbounded === true,
+    );
+    check(
+        "a '#' on the line before the WHERE does not hide it",
+        classifyStatement(`${del} FROM orders # note\nWHERE id = 1`).predicate === 'id = 1',
+    );
+    check(
+        "a '#' inside a string is text",
+        classifyStatement(`${del} FROM orders WHERE note = '# x'`).unbounded === false,
+    );
+    check(
+        'a MySQL UPDATE with ORDER BY and LIMIT but no WHERE is unbounded',
+        classifyStatement('UPDATE `order items` SET qty = 0 ORDER BY id LIMIT 1').unbounded === true,
+    );
     check(
         'a plain EXPLAIN is a read',
         classifyStatement('EXPLAIN SELECT * FROM orders').kind === 'read',

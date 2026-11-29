@@ -13,7 +13,7 @@ The agent's app starts `LiteDB --mcp`, which connects to the running window,
 so there is nothing else to install: no Node, no package. The agent follows
 whatever you have open, with no paths in the config and no restart when you
 switch databases. Its queries run on the app's own connection, so
-`LiteDB --mcp` never hands a Postgres password to the agent. While LiteDB is
+`LiteDB --mcp` never hands a database password to the agent. While LiteDB is
 closed, the agent still sees its tools, and every call says to open LiteDB.
 
 The status-bar policy is the agent's policy. Set the connection read-only in
@@ -24,7 +24,7 @@ exactly what isn't true over MCP.
 Without the app (in CI, or on a machine that has never run LiteDB), the same
 tools ship as [`litedb-mcp`](../mcp/README.md) on npm (Node 22.5+): set
 `LITEDB_SQLITE_PATH` or `LITEDB_DATABASE_URL`. Run alongside the app, it
-follows the window through `mcp-handoff.json`, which holds the Postgres
+follows the window, for SQLite and Postgres, through `mcp-handoff.json`, which holds the Postgres
 password in plaintext while you are connected;
 [Connect an agent](connect-an-agent.md) says where that file is and when it
 is deleted.
@@ -50,13 +50,15 @@ nothing ran. Settings → Agents turns this off, leaving the host's own prompt a
 the only check. What it does not stop is in
 [`mcp/README.md`](../mcp/README.md#what-it-does-not-do).
 
-**Approved writes can be undone.** The rows a write changes are saved before
-it runs, and Undo in the Audit tab puts them back, as for any other change:
+**Approved writes can be undone.** What a write changes, in every table, is saved
+as it runs, and Undo in the Audit tab puts them back, as for any other change:
 see [Undo](write-safety.md#undo).
 
 Underneath the classifier, the engine enforces the same boundary on its own:
-SQLite opened read-only, and Postgres reads inside a `BEGIN READ ONLY` that is
-always rolled back. A statement that beats the parser still meets
+SQLite opened read-only, Postgres reads inside a `BEGIN READ ONLY` that is
+always rolled back, and MySQL the same with the session read-only too, since it
+commits DDL outside any transaction. MySQL's read-only does not cover files the
+server writes, so `SELECT ... INTO` is held by the classifier. A statement that beats the parser still meets
 `cannot execute UPDATE in a read-only transaction`.
 
 Semantic search embeds your query text with MiniLM or BGE **in the server
@@ -64,3 +66,10 @@ process**, so searching a pgvector column by meaning sends nothing to an
 embedding API. And the server writes to the same audit log the desktop app
 reads: run something over MCP, open LiteDB, and it is there in the Audit tab
 next to your own statements.
+
+## Claude Desktop extension
+
+`npm run mcp:mcpb` builds `mcp/dist-mcpb/litedb.mcpb`, the `litedb-mcp` package
+with everything it needs in one file, to install from Claude Desktop's
+Settings → Extensions. It follows the LiteDB window, or uses the SQLite file or
+URL given in its settings.

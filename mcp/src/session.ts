@@ -34,7 +34,7 @@ export function nodeToolContext(db: Database, config: ServerConfig, client: stri
         config,
         client,
         approve: config.approvalsDir ? (approval) => askApp({ db, config, client }, approval) : undefined,
-        undo: (statement) => prepareUndo(db, statement, config.connectionId, config.auditPath),
+        undo: (statements) => prepareUndo(db, statements, config.connectionId, config.auditPath),
     };
 }
 

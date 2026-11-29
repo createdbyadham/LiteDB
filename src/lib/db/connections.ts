@@ -5,7 +5,7 @@
 // status bar, Text to SQL and the MCP handoff all follow.
 
 import { useSyncExternalStore } from 'react';
-import { postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
+import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
 import { clearActiveConnection, setActiveConnection, setDefaultPolicy, setReadOnlyLock } from '@/lib/queryGate';
 import type { HandoffPostgres } from '@/lib/mcpHandoff';
 import { aiService, type DatabaseSchema, type TableSchema } from '@/lib/aiService';
@@ -14,7 +14,8 @@ import type { TableInfo } from '@/lib/types';
 import type { DbClient } from './client';
 import { SqliteClient } from './sqliteClient';
 import { PgClient, type VectorColumnInfo } from './pgClient';
-import { dbClose, dbDataVersion, dbOpenFile, dbOpenPostgres, dbOpenSqlite, inTauri, type OpenInfo, type PgConnectConfig } from './native';
+import { MySqlClient } from './mysqlClient';
+import { dbClose, dbDataVersion, dbOpenFile, dbOpenMySql, dbOpenPostgres, dbOpenSqlite, inTauri, type MySqlConnectConfig, type OpenInfo, type PgConnectConfig } from './native';
 import { isDataFile } from './dataFiles';
 import { fileName, findSqliteConnection, saveConnection, touchConnection, type SavedConnection } from './savedConnections';
 
@@ -105,7 +106,7 @@ function patch(id: string, changes: Partial<OpenConnection>): void {
 
 /** The tables the sidebar, the schema view and Text to SQL show. */
 export function visibleTables(conn: OpenConnection): TableInfo[] {
-    if (conn.dialect !== 'postgres' || conn.schemaFilter === 'all') return conn.tables;
+    if (conn.dialect === 'sqlite' || conn.schemaFilter === 'all') return conn.tables;
     return conn.tables.filter((t) => t.schema === conn.schemaFilter);
 }
 
@@ -334,6 +335,58 @@ export async function openPostgres(config: PgConnectConfig, meta: ConnectMeta): 
         hasPgVector: client.hasPgVector,
         vectorColumns: client.vectorColumns,
         handoff,
+        inTransaction: false,
+        dataFile: false,
+        firstTable: null,
+    };
+    add(conn);
+    return conn;
+}
+
+/** Open a MySQL connection under a throwaway id and close it again. */
+export async function testMySql(config: MySqlConnectConfig): Promise<OpenInfo> {
+    const id = `test:${Date.now().toString(36)}`;
+    const info = await dbOpenMySql(id, config);
+    await dbClose(id).catch(() => undefined);
+    return info;
+}
+
+export async function openMySql(config: MySqlConnectConfig, meta: ConnectMeta): Promise<OpenConnection> {
+    const id = mysqlConnectionId(config.host, config.port, config.database);
+    const existing = getOpenConnection(id);
+    if (existing) {
+        activateConnection(id);
+        return existing;
+    }
+    const info = await dbOpenMySql(id, config);
+    const client = new MySqlClient(id, id);
+    try {
+        await client.init();
+        await client.refreshTables();
+    } catch (error) {
+        await dbClose(id).catch(() => undefined);
+        throw error;
+    }
+    if (meta.profileId) touchConnection(meta.profileId);
+    const tunneled = !!config.ssh?.host;
+    const engine = client.mariadb ? 'mariadb' : 'mysql';
+    const where = config.database || client.defaultSchema || '';
+    const conn: OpenConnection = {
+        id,
+        profileId: meta.profileId,
+        name: meta.name || (where ? `${where} on ${config.host}` : config.host),
+        color: meta.color,
+        production: meta.production,
+        dialect: 'mysql',
+        client,
+        info,
+        label: `${engine}:${config.host}/${where}`,
+        detail: `${config.username}@${config.host}:${config.port}/${where}${tunneled ? ` via ${config.ssh!.host}` : ''}`,
+        tables: client.tables,
+        schemaFilter: client.defaultSchema ?? 'all',
+        hasPgVector: false,
+        vectorColumns: [],
+        handoff: null,
         inTransaction: false,
         dataFile: false,
         firstTable: null,

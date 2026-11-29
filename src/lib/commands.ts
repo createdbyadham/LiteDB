@@ -15,6 +15,7 @@ export type AppCommand =
     | { type: 'insertRow' }
     | { type: 'refresh' }
     | { type: 'newPostgres' }
+    | { type: 'newMySql' }
     | { type: 'connectSaved'; id: string };
 
 const EVENT = 'appCommand';

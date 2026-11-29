@@ -169,12 +169,12 @@ export interface InlinePrompt {
     key: string;
 }
 
-const DIALECT_NAME: Record<SqlDialect, string> = { sqlite: 'SQLite', postgres: 'PostgreSQL' };
+const DIALECT_NAME: Record<SqlDialect, string> = { sqlite: 'SQLite', postgres: 'PostgreSQL', mysql: 'MySQL' };
 
 function tableText(table: CatalogTable, catalog: ColumnCatalog): string {
     const name = completionName(table.table, catalog.dialect);
-    if (catalog.dialect === 'postgres' && table.schema && table.schema !== catalog.defaultSchema) {
-        return `${completionName(table.schema, 'postgres')}.${name}`;
+    if (catalog.dialect !== 'sqlite' && table.schema && table.schema !== catalog.defaultSchema) {
+        return `${completionName(table.schema, catalog.dialect)}.${name}`;
     }
     return name;
 }

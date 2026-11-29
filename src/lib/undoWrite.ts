@@ -1,19 +1,15 @@
 // Undo for a write, whoever made it: you in the editor or the grid, an
-// import, Text to SQL, or an agent.
+// import, Text to SQL, or an agent. This is the file it is saved in, next to
+// the audit log, and the plan that puts it back.
 //
-// Before an UPDATE or DELETE runs, the rows it is about to touch are saved,
-// keyed by primary key (or SQLite's rowid), next to the audit log; for an
-// UPDATE also the values it is about to write. For a SQLite INSERT, the rowids
-// the new rows get; for a Postgres INSERT, the new rows themselves, returned
-// by the statement. CREATE TABLE, INDEX and VIEW note the name to drop again;
-// DROP saves the definition (and for a SQLite table, its rows) to rebuild it.
-// The audit entry links to the file, and Undo in the Audit panel puts it back.
+// A record of kind 'change' holds the difference between two pictures of the
+// tables (undoChange.ts), and is what nearly every write is saved as. The other
+// kinds hold the rows one statement named: they are for tables too large to
+// picture, and for files written by older versions.
 //
-// Undo restores only what is still as the write left it. A deleted row whose
-// key has been reused, an updated or inserted row someone has changed again,
-// a created table that holds rows it did not have, or a dropped name that is
-// in use again, is left alone, so undo never overwrites newer work. Cascades
-// and triggers are not undone: only the rows of the table the statement named.
+// Undo restores only what is still as the write left it, so it never
+// overwrites newer work. The one exception is a SQLite import too large to
+// keep a copy of: its rows go by rowid, edited since or not.
 //
 // Free of Node, browser and Tauri imports: the server, the app and the
 // self-test share it.
@@ -21,6 +17,7 @@
 import type { SqlDialect } from './schemaTypes';
 import { sqlLiteral } from './db/sqlLiteral';
 import { quoteIdent } from './types';
+import { inverse, planChange, stateQueries, type Change } from './undoChange';
 
 export const UNDO_VERSION = 1;
 /** Next to the audit log: `<audit folder>/undo/<id>.json`. */
@@ -30,9 +27,18 @@ export const UNDO_MAX_ROWS = 5000;
 /** Keys per check, and rows per restoring INSERT. */
 const CHUNK = 200;
 
+/** What an entry says when one Undo, on the script's last change, covers it too. */
+export const UNDO_TOGETHER = 'Undo on the last change of this script puts all of it back.';
+
+/** What an audit entry says about undo: a link to what was saved, or why nothing was. */
+export interface UndoNote {
+    link: string | null;
+    reason: string | null;
+}
+
 export type Encoded = null | number | string | boolean | { $blob: string } | { $bigint: string };
 
-export type UndoKind = 'delete' | 'update' | 'insert' | 'create' | 'drop';
+export type UndoKind = 'delete' | 'update' | 'insert' | 'create' | 'drop' | 'change';
 
 /** What a CREATE or DROP record is about. */
 export type UndoObject = 'table' | 'index' | 'view';
@@ -56,11 +62,13 @@ export interface UndoRecord {
     assigned?: string[];
     after?: Encoded[][];
     /**
-     * SQLite INSERT: the new rows' rowids are greater than `after` and at most
-     * `upTo`. Without it, an INSERT record holds the new rows themselves in
-     * `rows`, keyed by `key` (a Postgres INSERT, which returned them).
+     * A SQLite INSERT of more than UNDO_MAX_ROWS rows: the new rowids are
+     * greater than `after` and at most `upTo`. Otherwise an INSERT record holds
+     * the new rows themselves in `rows`, keyed by `key`.
      */
     rowids?: { after: number; upTo: number };
+    /** CREATE INDEX and DROP INDEX on MySQL: the table the index is on. */
+    onTable?: string;
     /** CREATE and DROP: the kind of object. `table` holds its name as written. */
     object?: UndoObject;
     /** CREATE and DROP on SQLite: the bare name, to look it up in sqlite_master. */
@@ -75,9 +83,13 @@ export interface UndoRecord {
      * so a trigger does not fire on them.
      */
     definition?: string[];
+    /** kind 'change': what it did to every table it touched, and to the schema. See undoChange.ts. */
+    change?: Change;
     capturedAt: string;
     /** Set by the app once undone, so it cannot be undone twice. */
     undoneAt?: string;
+    /** The transaction it ran in was rolled back, so there is nothing to undo. */
+    rolledBackAt?: string;
 }
 
 // --- values -------------------------------------------------------------------
@@ -151,15 +163,16 @@ export function parseUndo(text: string): UndoRecord | null {
     if (!raw || typeof raw !== 'object') return null;
     const r = raw as Record<string, unknown>;
     if (r.version !== UNDO_VERSION || typeof r.id !== 'string' || typeof r.table !== 'string') return null;
-    if (!['delete', 'update', 'insert', 'create', 'drop'].includes(r.kind as string)) return null;
-    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres') return null;
+    if (!['delete', 'update', 'insert', 'create', 'drop', 'change'].includes(r.kind as string)) return null;
+    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres' && r.dialect !== 'mysql') return null;
     if (!Array.isArray(r.key) || !Array.isArray(r.columns) || !Array.isArray(r.rows)) return null;
     return raw as UndoRecord;
 }
 
 // --- planning -------------------------------------------------------------------
 
-const ident = (name: string) => (name === 'rowid' ? 'rowid' : quoteIdent(name, 'column'));
+/** A column name as SQL for the record's database. SQLite's rowid stays bare. */
+const identFor = (dialect: SqlDialect) => (name: string) => (name === 'rowid' && dialect === 'sqlite' ? 'rowid' : quoteIdent(name, 'column', dialect));
 
 /** Where the saved rows' keys are in `columns`. */
 function keyIndexes(record: UndoRecord): number[] {
@@ -169,10 +182,13 @@ function keyIndexes(record: UndoRecord): number[] {
 /** `k IN (…)`, or `(k1, k2) IN (VALUES (…), …)` for a composite key. */
 function keyFilter(record: UndoRecord, keys: unknown[][]): string {
     const lit = (v: unknown) => sqlLiteral(v, record.dialect);
+    const ident = identFor(record.dialect);
     if (record.key.length === 1) {
         return `${ident(record.key[0])} IN (${keys.map((k) => lit(k[0])).join(', ')})`;
     }
     const tuples = keys.map((k) => `(${k.map(lit).join(', ')})`).join(', ');
+    // MySQL has no VALUES list in that position; a list of row values works there.
+    if (record.dialect === 'mysql') return `(${record.key.map(ident).join(', ')}) IN (${tuples})`;
     return `(${record.key.map(ident).join(', ')}) IN (VALUES ${tuples})`;
 }
 
@@ -187,7 +203,7 @@ export function currentStateQueries(record: UndoRecord): string[] {
     const at = keyIndexes(record);
     if (at.some((i) => i < 0)) return [];
     const rest = record.kind === 'update' ? (record.assigned ?? []) : record.kind === 'insert' ? record.columns : [];
-    const select = [...record.key, ...rest].map(ident).join(', ');
+    const select = [...record.key, ...rest].map(identFor(record.dialect)).join(', ');
     const queries: string[] = [];
     for (let i = 0; i < record.rows.length; i += CHUNK) {
         const keys = record.rows.slice(i, i + CHUNK).map((row) => at.map((k) => decodeValue(row[k])));
@@ -196,7 +212,37 @@ export function currentStateQueries(record: UndoRecord): string[] {
     return queries;
 }
 
+/** Reads for a `change` record; their results go to `planChangeUndo`, in order. */
+export const changeQueries = (record: UndoRecord) => stateQueries(record.change ?? { tables: [] }, record.dialect);
+
+export const planChangeUndo = (record: UndoRecord, results: unknown[][][]): UndoPlan =>
+    planChange(record.change ?? { tables: [] }, record.dialect, changeQueries(record), results);
+
+/** Ask the database what `changeQueries` wants to know, and plan. */
+export async function planChangeFrom(record: UndoRecord, read: (sql: string) => Promise<{ rows: unknown[][] }>): Promise<UndoPlan> {
+    const results: unknown[][][] = [];
+    for (const { sql, kind } of changeQueries(record)) {
+        try {
+            results.push((await read(sql)).rows);
+        } catch (error) {
+            // What it looked at is gone or has another shape: no answer is the same as a different one.
+            if (kind === 'guard') results.push([['gone']]);
+            else throw new Error(`The table is not as it was: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+    return planChangeUndo(record, results);
+}
+
+/** The record that undoes an undo: what `plan` is about to do, the other way round. */
+export function redoRecord(record: UndoRecord, plan: UndoPlan, id: string, sql: string): UndoRecord | null {
+    if (record.kind !== 'change' || !plan.applied || plan.applied.schema || !plan.applied.tables.length) return null;
+    return { ...record, id, sql, change: inverse(plan.applied), capturedAt: new Date().toISOString(), undoneAt: undefined };
+}
+
 export interface UndoPlan {
+    /** kind 'change': what is undone, and how many rows of which table. */
+    applied?: Change;
+    counts?: { table: string; back: number; reset: number; out: number }[];
     statements: string[];
     /** Rows that will be put back (an estimate for INSERT); 1 for a CREATE or DROP. */
     restore: number;
@@ -231,6 +277,7 @@ export function planUndo(record: UndoRecord, current: unknown[][]): UndoPlan {
     const at = keyIndexes(record);
     const width = record.key.length;
     const lit = (v: unknown) => sqlLiteral(v, record.dialect);
+    const ident = identFor(record.dialect);
     const now = new Map(current.map((row) => [keyText(row.slice(0, width)), row.slice(width)]));
 
     if (record.kind === 'insert') {
@@ -306,10 +353,16 @@ export function schemaStateQueries(record: UndoRecord): { exists: string; rows: 
     const lit = (v: unknown) => sqlLiteral(v, record.dialect);
     const object = record.object ?? 'table';
     const master = record.schema ? `${quoteIdent(record.schema, 'column')}.sqlite_master` : 'sqlite_master';
+    const lookup = record.lookup ?? record.table;
+    const inSchema = record.schema ? `TABLE_SCHEMA = ${lit(record.schema)}` : 'TABLE_SCHEMA = DATABASE()';
     const exists =
         record.dialect === 'postgres'
             ? `SELECT to_regclass(${lit(record.table)}) IS NOT NULL`
-            : `SELECT COUNT(*) FROM ${master} WHERE type = ${lit(object)} AND name = ${lit(record.lookup ?? record.table)} COLLATE NOCASE`;
+            : record.dialect === 'mysql'
+              ? object === 'index'
+                  ? `SELECT COUNT(*) FROM information_schema.STATISTICS WHERE ${inSchema} AND TABLE_NAME = ${lit(record.onTable ?? '')} AND INDEX_NAME = ${lit(lookup)}`
+                  : `SELECT COUNT(*) FROM information_schema.TABLES WHERE ${inSchema} AND TABLE_NAME = ${lit(lookup)} AND TABLE_TYPE ${object === 'view' ? "= 'VIEW'" : "<> 'VIEW'"}`
+              : `SELECT COUNT(*) FROM ${master} WHERE type = ${lit(object)} AND name = ${lit(lookup)} COLLATE NOCASE`;
     const rows = record.kind === 'create' && object === 'table' ? `SELECT COUNT(*) FROM ${record.table}` : null;
     return { exists, rows };
 }
@@ -333,7 +386,9 @@ export function planSchemaUndo(record: UndoRecord, state: SchemaState): UndoPlan
                 `${record.table} holds ${now} now, not the ${expected.toLocaleString('en-US')} it had just after it was made, so dropping it would lose newer rows.`,
             );
         }
-        return { statements: [`DROP ${OBJECT_WORD[object]} ${record.table}`], restore: 1, skipped: 0 };
+        // MySQL drops an index from its table.
+        const on = record.dialect === 'mysql' && object === 'index' && record.onTable ? ` ON ${record.onTable}` : '';
+        return { statements: [`DROP ${OBJECT_WORD[object]} ${record.table}${on}`], restore: 1, skipped: 0 };
     }
 
     if (record.kind === 'drop') {
@@ -343,7 +398,7 @@ export function planSchemaUndo(record: UndoRecord, state: SchemaState): UndoPlan
         const statements = [definition[0]];
         if (object === 'table' && record.rows.length > 0) {
             const lit = (v: unknown) => sqlLiteral(v, record.dialect);
-            const columns = record.columns.map(ident).join(', ');
+            const columns = record.columns.map(identFor(record.dialect)).join(', ');
             for (let i = 0; i < record.rows.length; i += CHUNK) {
                 const values = record.rows
                     .slice(i, i + CHUNK)
@@ -357,4 +412,51 @@ export function planSchemaUndo(record: UndoRecord, state: SchemaState): UndoPlan
     }
 
     return none('Only a CREATE or DROP record is planned here.');
+}
+
+export interface UndoStep {
+    statements: string[];
+    /** All of it or none of it. */
+    transaction: boolean;
+}
+
+/**
+ * How to run a plan. One transaction, except to rebuild a dropped table on
+ * MySQL, where each CREATE commits on its own: the table, then its rows
+ * together, then each trigger. If a later step fails, `cleanup` takes the
+ * half-built table away again, so the undo can be tried once more.
+ */
+export function undoSteps(record: UndoRecord, plan: UndoPlan): { steps: UndoStep[]; cleanup: string | null } {
+    if (plan.statements.length === 0) return { steps: [], cleanup: null };
+    if (record.kind === 'change' && record.dialect === 'mysql' && record.change?.schema) {
+        // DDL commits by itself, so one at a time; the rows between go in together.
+        const steps: UndoStep[] = [];
+        for (const sql of plan.statements) {
+            const transaction = /^(INSERT|UPDATE|DELETE)\b/.test(sql);
+            const last = steps[steps.length - 1];
+            if (transaction && last?.transaction) last.statements.push(sql);
+            else steps.push({ statements: [sql], transaction });
+        }
+        return { steps, cleanup: null };
+    }
+    if (record.kind === 'change' && record.change?.schema?.foreignKeysOff) {
+        // Takes effect only outside a transaction.
+        return {
+            steps: [
+                { statements: ['PRAGMA foreign_keys = OFF'], transaction: false },
+                { statements: plan.statements, transaction: true },
+            ],
+            cleanup: 'PRAGMA foreign_keys = ON',
+        };
+    }
+    if (record.dialect !== 'mysql' || record.kind !== 'drop' || plan.statements.length === 1) {
+        return { steps: [{ statements: plan.statements, transaction: true }], cleanup: null };
+    }
+    const triggers = Math.max(0, (record.definition?.length ?? 1) - 1);
+    const [create, ...rest] = plan.statements;
+    const rows = rest.slice(0, rest.length - triggers);
+    const steps: UndoStep[] = [{ statements: [create], transaction: false }];
+    if (rows.length) steps.push({ statements: rows, transaction: true });
+    for (const sql of rest.slice(rest.length - triggers)) steps.push({ statements: [sql], transaction: false });
+    return { steps, cleanup: `DROP TABLE ${record.table}` };
 }

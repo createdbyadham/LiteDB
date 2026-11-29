@@ -308,12 +308,12 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       <Table2 className="w-3.5 h-3.5" />
       <span>
         {tables.length} {tables.length === 1 ? 'table' : 'tables'}
-        {conn.dialect === 'postgres' && conn.schemaFilter === 'all' && schemas.length > 1 ? ` in ${schemas.length} schemas` : ''}
+        {conn.dialect !== 'sqlite' && conn.schemaFilter === 'all' && schemas.length > 1 ? ` in ${schemas.length} ${conn.dialect === 'mysql' ? 'databases' : 'schemas'}` : ''}
       </span>
     </div>
   );
 
-  const schemaPicker = conn.dialect === 'postgres' && schemas.length > 1 && (
+  const schemaPicker = conn.dialect !== 'sqlite' && schemas.length > 1 && (
     <Select value={conn.schemaFilter} onValueChange={(value) => setSchemaFilter(conn.id, value)}>
       <SelectTrigger className="h-8 text-xs" aria-label="Schema">
         <Layers className="mr-1.5 h-3.5 w-3.5 text-muted-foreground" />
@@ -351,7 +351,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
         <header className="h-12 border-b bg-background flex items-center justify-between px-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <h1 className="text-sm font-semibold">{title[activeTab]}</h1>
-            {conn.dialect === 'postgres' && (
+            {conn.dialect !== 'sqlite' && (
               <Badge variant="outline" className="text-xs font-normal max-w-[320px] truncate" title={conn.detail}>
                 <Server className="w-3 h-3 mr-1 shrink-0" />
                 <span className="truncate">{conn.detail}</span>

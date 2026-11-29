@@ -7,6 +7,7 @@ import DatabaseView from "./components/DatabaseView";
 import ConnectionsView from '@/components/Connections/ConnectionsView';
 import TitleBar from '@/components/TitleBar';
 import { AgentApprovalDialog } from '@/components/AgentApprovalDialog';
+import { UndoHost } from '@/components/UndoHost';
 import { CommandPalette } from '@/components/CommandPalette';
 import { useEffect } from 'react';
 import { check } from '@tauri-apps/plugin-updater';
@@ -81,6 +82,7 @@ const App = () => {
             </div>
             <CommandPalette />
             <AgentApprovalDialog />
+            <UndoHost />
           </HashRouter>
           <Toaster />
         </TooltipProvider>

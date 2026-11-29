@@ -8,6 +8,15 @@
 //
 // Kept free of browser and Node imports so both hosts can use it unchanged.
 
+/**
+ * Identity for a MySQL or MariaDB server and database. As for Postgres, the
+ * password and the username stay out of it: policies and audit history follow
+ * the database, whoever connects.
+ */
+export function mysqlConnectionId(host: string, port: number | string, database: string): string {
+    return `mysql:${host.trim().toLowerCase()}:${port}/${database.trim()}`;
+}
+
 /** Identity for a loaded SQLite file. In-memory databases share one key. */
 export function sqliteConnectionId(filePath?: string | null): string {
     return filePath ? `sqlite:${filePath}` : 'sqlite:in-memory';

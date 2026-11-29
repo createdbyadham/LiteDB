@@ -10,27 +10,14 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { Bot, RefreshCw, ShieldX, Undo2, User } from 'lucide-react';
-import {
-    AlertDialog,
-    AlertDialogAction,
-    AlertDialogCancel,
-    AlertDialogContent,
-    AlertDialogDescription,
-    AlertDialogFooter,
-    AlertDialogHeader,
-    AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { agentName } from '@/components/Mascot/narrate';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useToast } from '@/hooks/use-toast';
-import { auditLogLocation, readAudit, type AuditDecision, type AuditEntry } from '@/lib/auditLog';
-import { useActiveConnection } from '@/lib/db/connections';
-import { loadUndo, planUndoFor, runUndo } from '@/lib/db/undo';
-import { mascot } from '@/lib/mascot';
+import { AUDIT_RECORDED, auditLogLocation, readAudit, type AuditDecision, type AuditEntry } from '@/lib/auditLog';
+import { requestUndo, UNDO_DONE } from '@/lib/undoEvents';
 import type { StatementKind } from '@/lib/sqlClassifier';
-import type { UndoPlan, UndoRecord } from '@/lib/undoWrite';
+import { UNDO_TOGETHER } from '@/lib/undoWrite';
 
 const KIND_STYLE: Record<StatementKind, string> = {
     read: 'bg-muted text-muted-foreground',
@@ -57,28 +44,6 @@ const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
  */
 const shortConnection = (connection: string) => connection.replace(/^(sqlite:).*[\\/]/, '$1');
 
-/** What Undo will do, in the words of the change it reverses. */
-function undoSummary(record: UndoRecord, plan: UndoPlan): string {
-    const object = record.object ?? 'table';
-    if (record.kind === 'create') {
-        const held = object === 'table' && record.expectRows ? ` It still holds the ${rows(record.expectRows)} it had when it was made.` : '';
-        return `Drops the ${object} ${record.table} this statement made.${held}`;
-    }
-    if (record.kind === 'drop') {
-        const extras = (record.definition?.length ?? 0) > 1 ? ', with its indexes and triggers' : '';
-        const back = object === 'table' ? ` and puts back its ${rows(record.rows.length)}` : '';
-        return `Makes the ${object} ${record.table} again${extras}${back}.`;
-    }
-    const what =
-        record.kind === 'delete'
-            ? `Puts back ${rows(plan.restore)} deleted from ${record.table}.`
-            : record.kind === 'update'
-              ? `Sets ${rows(plan.restore)} in ${record.table} back to the values they had.`
-              : `Deletes the ${rows(plan.restore)} it added to ${record.table}.`;
-    const left = plan.skipped ? ` ${rows(plan.skipped)} changed after the write and stay as they are.` : '';
-    return `${what}${left} Rows changed by cascades or triggers are not undone.`;
-}
-
 function formatTimestamp(iso: string): string {
     const parsed = new Date(iso);
     return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
@@ -100,17 +65,18 @@ function shortTimestamp(iso: string): string {
 export function AuditLogView() {
     const [entries, setEntries] = useState<AuditEntry[]>([]);
     const [isLoading, setIsLoading] = useState(true);
-    const conn = useActiveConnection();
-    const { toast } = useToast();
-    const [undoing, setUndoing] = useState<{ entry: AuditEntry; record: UndoRecord; plan: UndoPlan } | null>(null);
-    const [busy, setBusy] = useState(false);
     /** Undone here, or found already undone. */
     const [undone, setUndone] = useState<Set<string>>(() => new Set());
 
     const refresh = useCallback(async () => {
         setIsLoading(true);
         try {
-            setEntries(await readAudit());
+            const read = await readAudit();
+            setEntries(read);
+            // An undo is an entry too, and names the one it undid.
+            const ids = new Set(read.flatMap((e) => e.sql.split('/* undo of ')[1]?.split(/[: ]/)[0] ?? []));
+            const done = read.flatMap((e) => (e.undo && ids.has(e.id) ? [e.undo] : []));
+            setUndone((s) => new Set([...s, ...done]));
         } finally {
             setIsLoading(false);
         }
@@ -118,65 +84,17 @@ export function AuditLogView() {
 
     useEffect(() => {
         void refresh();
+        // What runs while the panel is open shows up in it.
+        const recorded = () => void refresh();
+        window.addEventListener(AUDIT_RECORDED, recorded);
+        return () => window.removeEventListener(AUDIT_RECORDED, recorded);
     }, [refresh]);
 
-    const offerUndo = async (entry: AuditEntry) => {
-        const link = entry.undo;
-        if (!link || busy) return;
-        setBusy(true);
-        try {
-            const record = await loadUndo(link);
-            if (!record) {
-                toast({ title: 'Cannot undo', description: 'What was saved for this change is gone.', variant: 'destructive' });
-                return;
-            }
-            if (record.undoneAt) {
-                setUndone((s) => new Set(s).add(link));
-                toast({ title: 'Already undone', description: `Undone ${formatTimestamp(record.undoneAt)}.` });
-                return;
-            }
-            if (!conn || conn.id !== record.connectionId) {
-                toast({ title: 'Open that database first', description: `This change was made to ${entry.connection}.` });
-                return;
-            }
-            const plan = await planUndoFor(conn, record);
-            if (plan.restore === 0) {
-                toast({
-                    title: 'Nothing to put back',
-                    description: plan.reason ?? 'Every row changed after the write, so undoing it would overwrite newer work.',
-                });
-                return;
-            }
-            setUndoing({ entry, record, plan });
-        } catch (error) {
-            toast({ title: 'Cannot undo', description: error instanceof Error ? error.message : String(error), variant: 'destructive' });
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const confirmUndo = async () => {
-        const link = undoing?.entry.undo;
-        if (!undoing || !conn || !link) return;
-        const { entry, record, plan } = undoing;
-        setUndoing(null);
-        setBusy(true);
-        try {
-            await runUndo(conn, link, record, plan, entry.id);
-            setUndone((s) => new Set(s).add(link));
-            mascot.gesture('rewind');
-            toast({ title: 'Undone', description: undoSummary(record, plan).split('. ')[0] });
-            await refresh();
-        } catch (error) {
-            toast({
-                title: 'Undo failed, nothing changed',
-                description: error instanceof Error ? error.message : String(error),
-                variant: 'destructive',
-            });
-        } finally {
-            setBusy(false);
-        }
-    };
+    useEffect(() => {
+        const done = (event: Event) => setUndone((s) => new Set(s).add((event as CustomEvent<string>).detail));
+        window.addEventListener(UNDO_DONE, done);
+        return () => window.removeEventListener(UNDO_DONE, done);
+    }, []);
 
     return (
         <div className="flex flex-col gap-3 h-full">
@@ -295,15 +213,15 @@ export function AuditLogView() {
                                     ) : null}
                                     {entry.durationMs !== null && <span>{entry.durationMs} ms</span>}
                                     {entry.outcome === 'error' && (
-                                        <span className="text-destructive flex items-center gap-1">
-                                            <ShieldX className="h-3 w-3" />
-                                            {entry.error ?? 'failed'}
+                                        <span className="min-w-0 !shrink text-destructive flex items-center gap-1" title={entry.error ?? undefined}>
+                                            <ShieldX className="h-3 w-3 shrink-0" />
+                                            <span className="truncate">{entry.error ?? 'failed'}</span>
                                         </span>
                                     )}
                                     {entry.outcome === 'not-run' && <span>did not run</span>}
                                     {!entry.undo && entry.noUndo && entry.outcome === 'ok' && (
                                         <span className="ml-auto cursor-help text-muted-foreground/70" title={entry.noUndo}>
-                                            can't undo
+                                            {entry.noUndo === UNDO_TOGETHER ? 'undone with the last' : "can't undo"}
                                         </span>
                                     )}
                                     {entry.undo && entry.outcome === 'ok' &&
@@ -314,8 +232,7 @@ export function AuditLogView() {
                                                 variant="outline"
                                                 size="sm"
                                                 className="ml-auto h-6 gap-1 px-2 text-[11px]"
-                                                disabled={busy}
-                                                onClick={() => void offerUndo(entry)}
+                                                onClick={() => requestUndo(entry)}
                                             >
                                                 <Undo2 className="h-3 w-3" /> Undo
                                             </Button>
@@ -327,23 +244,6 @@ export function AuditLogView() {
                 </ScrollArea>
             )}
 
-            <AlertDialog open={undoing !== null} onOpenChange={(open) => !open && setUndoing(null)}>
-                <AlertDialogContent>
-                    <AlertDialogHeader>
-                        <AlertDialogTitle>Undo this change?</AlertDialogTitle>
-                        <AlertDialogDescription>{undoing ? undoSummary(undoing.record, undoing.plan) : ''}</AlertDialogDescription>
-                    </AlertDialogHeader>
-                    {undoing && (
-                        <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/50 px-2 py-1.5 font-mono text-[11px]">
-                            {undoing.record.sql}
-                        </pre>
-                    )}
-                    <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction onClick={() => void confirmUndo()}>Undo</AlertDialogAction>
-                    </AlertDialogFooter>
-                </AlertDialogContent>
-            </AlertDialog>
         </div>
     );
 }

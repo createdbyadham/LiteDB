@@ -20,7 +20,7 @@ import { ConfigError, type ServerConfig } from './config';
 import { LiveSession } from './session';
 import { registerTools, SERVER_INSTRUCTIONS } from './tools/register';
 
-const VERSION = '0.1.7';
+const VERSION = '0.2.0';
 
 /** stdout carries the protocol. Everything human-readable goes to stderr. */
 function log(message: string): void {

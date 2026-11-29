@@ -29,9 +29,9 @@ import { cn } from '@/lib/utils';
 import icon from '/titlebaricon2.png';
 import { tauriService } from '@/lib/tauri';
 import { pgSslHint, pgSupabaseDirectHint } from '@/lib/pgSslHint';
-import { formatPostgresUrl, looksLikePostgresUrl } from '@/lib/db/pgUrl';
+import { formatMySqlUrl, formatPostgresUrl, looksLikeMySqlUrl, looksLikePostgresUrl } from '@/lib/db/pgUrl';
 import { inTauri, type PgConnectConfig } from '@/lib/db/native';
-import { activateConnection, openPostgres, openSqliteFile, useConnections } from '@/lib/db/connections';
+import { activateConnection, openMySql, openPostgres, openSqliteFile, useConnections } from '@/lib/db/connections';
 import { isDataFile } from '@/lib/db/dataFiles';
 import {
   colorSwatch,
@@ -45,7 +45,7 @@ import {
   type SavedConnection,
 } from '@/lib/db/savedConnections';
 import { takePendingCommand, useAppCommand } from '@/lib/commands';
-import { ConnectionDialog } from './ConnectionDialog';
+import { ConnectionDialog, type ServerEngine } from './ConnectionDialog';
 
 function relativeTime(iso: string | null): string {
   if (!iso) return 'never opened';
@@ -68,7 +68,7 @@ const ConnectionsView = () => {
   const { connections: open } = useConnections();
   const [saved, setSaved] = useState<SavedConnection[]>(() => listSavedConnections());
   const [query, setQuery] = useState('');
-  const [dialog, setDialog] = useState<{ initial: SavedConnection | null; url: string | null } | null>(null);
+  const [dialog, setDialog] = useState<{ initial: SavedConnection | null; url: string | null; engine?: ServerEngine } | null>(null);
   const [connecting, setConnecting] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<SavedConnection | null>(null);
@@ -104,10 +104,11 @@ const ConnectionsView = () => {
 
   const connectPostgres = useCallback(
     async (entry: SavedConnection, password: string | null, sshSecret: string | null) => {
+      const mysql = entry.kind === 'mysql';
       const config: PgConnectConfig = {
         host: entry.host!,
-        port: entry.port ?? 5432,
-        database: entry.database!,
+        port: entry.port ?? (mysql ? 3306 : 5432),
+        database: entry.database ?? '',
         username: entry.username ?? '',
         password: password ?? '',
         sslMode: entry.sslMode ?? 'disable',
@@ -126,7 +127,7 @@ const ConnectionsView = () => {
       };
       setConnecting(entry.id);
       try {
-        const conn = await openPostgres(config, {
+        const conn = await (mysql ? openMySql : openPostgres)(config, {
           profileId: entry.id,
           name: entry.name,
           color: entry.color,
@@ -136,9 +137,9 @@ const ConnectionsView = () => {
         navigate('/database');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const hint =
-          pgSslHint(message, (entry.sslMode ?? 'disable') !== 'disable') ??
-          pgSupabaseDirectHint(entry.host ?? '', message);
+        const hint = mysql
+          ? null
+          : (pgSslHint(message, (entry.sslMode ?? 'disable') !== 'disable') ?? pgSupabaseDirectHint(entry.host ?? '', message));
         toast({
           title: `Could not connect to ${entry.name}`,
           description: hint ? `${hint} (${message})` : message,
@@ -182,6 +183,7 @@ const ConnectionsView = () => {
     const pending = takePendingCommand();
     if (!pending) return;
     if (pending.type === 'newPostgres') setDialog({ initial: null, url: null });
+    if (pending.type === 'newMySql') setDialog({ initial: null, url: null, engine: 'mysql' });
     if (pending.type === 'connectSaved') {
       const entry = listSavedConnections().find((c) => c.id === pending.id);
       if (entry) void connectSaved(entry);
@@ -191,6 +193,7 @@ const ConnectionsView = () => {
 
   useAppCommand((command) => {
     if (command.type === 'newPostgres') setDialog({ initial: null, url: null });
+    if (command.type === 'newMySql') setDialog({ initial: null, url: null, engine: 'mysql' });
     if (command.type === 'connectSaved') {
       const entry = saved.find((c) => c.id === command.id);
       if (entry) void connectSaved(entry);
@@ -223,14 +226,14 @@ const ConnectionsView = () => {
     };
   }, [openFile]);
 
-  // Paste a postgres:// URL anywhere (outside a text field) to start a connection.
+  // Paste a postgres:// or mysql:// URL anywhere (outside a text field) to start a connection.
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target.tagName))) return;
       if (document.querySelector('[role="dialog"]')) return;
       const text = event.clipboardData?.getData('text') ?? '';
-      if (looksLikePostgresUrl(text)) {
+      if (looksLikePostgresUrl(text) || looksLikeMySqlUrl(text)) {
         event.preventDefault();
         setDialog({ initial: null, url: text });
       }
@@ -255,11 +258,11 @@ const ConnectionsView = () => {
   };
 
   const copyUrl = async (entry: SavedConnection) => {
-    if (entry.kind !== 'postgres') return;
-    const url = formatPostgresUrl({
+    if (entry.kind === 'sqlite') return;
+    const url = (entry.kind === 'mysql' ? formatMySqlUrl : formatPostgresUrl)({
       host: entry.host!,
-      port: entry.port ?? 5432,
-      database: entry.database!,
+      port: entry.port ?? (entry.kind === 'mysql' ? 3306 : 5432),
+      database: entry.database ?? '',
       username: entry.username ?? '',
       sslMode: entry.sslMode,
     });
@@ -284,12 +287,12 @@ const ConnectionsView = () => {
           <div className="flex-1">
             <h1 className="text-lg font-semibold">Connections</h1>
             <p className="text-sm text-muted-foreground">
-              Open a file or drop one here, or connect to PostgreSQL. Your data stays on this machine.
+              Open a file or drop one here, or connect to PostgreSQL or MySQL. Your data stays on this machine.
             </p>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-8">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-8">
           <button
             type="button"
             onClick={browse}
@@ -323,6 +326,17 @@ const ConnectionsView = () => {
               <span className="block text-xs text-muted-foreground">or paste a postgres:// URL</span>
             </span>
           </button>
+          <button
+            type="button"
+            onClick={() => setDialog({ initial: null, url: null, engine: 'mysql' })}
+            className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
+          >
+            <span className="rounded-lg bg-secondary p-2"><Server className="h-4 w-4" /></span>
+            <span>
+              <span className="block text-sm font-medium">Connect to MySQL</span>
+              <span className="block text-xs text-muted-foreground">or MariaDB, or paste a mysql:// URL</span>
+            </span>
+          </button>
         </div>
 
         {empty ? (
@@ -348,7 +362,7 @@ const ConnectionsView = () => {
               {filtered.map((entry) => {
                 const swatch = colorSwatch(entry.color);
                 const isOpen = open.some((c) => c.profileId === entry.id);
-                const Icon = entry.kind === 'postgres' ? Server : entry.path && isDataFile(entry.path) ? FileSpreadsheet : HardDrive;
+                const Icon = entry.kind !== 'sqlite' ? Server : entry.path && isDataFile(entry.path) ? FileSpreadsheet : HardDrive;
                 const busy = connecting === entry.id || connecting === entry.path;
                 return (
                   <li key={entry.id} className="group relative flex items-center gap-3 px-4 py-3 hover:bg-muted/40 transition-colors">
@@ -384,8 +398,8 @@ const ConnectionsView = () => {
                       <DropdownMenuContent align="end" className="w-44">
                         <DropdownMenuItem onClick={() => void connectSaved(entry)}>{isOpen ? 'Switch to it' : 'Connect'}</DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setDialog({ initial: entry, url: null })}>Edit…</DropdownMenuItem>
-                        {entry.kind === 'postgres' && <DropdownMenuItem onClick={() => void duplicate(entry)}>Duplicate</DropdownMenuItem>}
-                        {entry.kind === 'postgres' && <DropdownMenuItem onClick={() => void copyUrl(entry)}>Copy URL</DropdownMenuItem>}
+                        {entry.kind !== 'sqlite' && <DropdownMenuItem onClick={() => void duplicate(entry)}>Duplicate</DropdownMenuItem>}
+                        {entry.kind !== 'sqlite' && <DropdownMenuItem onClick={() => void copyUrl(entry)}>Copy URL</DropdownMenuItem>}
                         <DropdownMenuSeparator />
                         <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setConfirmDelete(entry)}>
                           Remove
@@ -399,7 +413,7 @@ const ConnectionsView = () => {
             </ul>
             <div className="flex justify-end">
               <Button variant="ghost" size="sm" className="text-xs" onClick={() => setDialog({ initial: null, url: null })}>
-                <Plus className="mr-1 h-3.5 w-3.5" /> New Postgres connection
+                <Plus className="mr-1 h-3.5 w-3.5" /> New server connection
               </Button>
             </div>
           </div>
@@ -411,6 +425,7 @@ const ConnectionsView = () => {
         onOpenChange={(next) => !next && setDialog(null)}
         initial={dialog?.initial ?? null}
         prefillUrl={dialog?.url ?? null}
+        initialEngine={dialog?.engine}
         onConnected={() => navigate('/database')}
       />
 

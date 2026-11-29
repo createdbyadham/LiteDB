@@ -22,6 +22,7 @@ import {
     type AuditOutcome,
 } from '../../src/lib/auditLog';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
+import { UNDO_TOGETHER, type UndoNote } from '../../src/lib/undoWrite';
 import type { ToolConfig } from './toolConfig';
 
 /**
@@ -44,9 +45,18 @@ export interface DecisionRecord {
     actualRows?: number | null;
     durationMs?: number | null;
     /** The Undo file for this write, relative to the audit folder. */
-    undo?: string | null;
+    undo?: UndoNote | null;
     /** Ran without approval, under this connection's row limit for agents. */
     directLimit?: number | null;
+}
+
+/** One record covers everything a call ran: its link goes on the last change. */
+function undoFields(entry: DecisionRecord, statement: StatementClassification): { undo?: string; noUndo?: string } {
+    if (!entry.undo || statement.kind === 'read' || statement.kind === 'session') return {};
+    const { link, reason } = entry.undo;
+    if (!link) return reason ? { noUndo: reason } : {};
+    const writes = entry.statements.filter((s) => s.kind !== 'read' && s.kind !== 'session');
+    return writes[writes.length - 1] === statement ? { undo: link } : { noUndo: UNDO_TOGETHER };
 }
 
 /**
@@ -86,7 +96,7 @@ export async function record(scope: AuditScope, entry: DecisionRecord): Promise<
             // The host's own name for itself (clientInfo.name). Unlike a model
             // name this is something the protocol does tell us.
             client: scope.client ?? null,
-            ...(entry.undo ? { undo: entry.undo } : {}),
+            ...undoFields(entry, statement),
             ...(entry.directLimit ? { directLimit: entry.directLimit } : {}),
         };
         await recordAudit(row);

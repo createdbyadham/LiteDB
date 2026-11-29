@@ -62,7 +62,7 @@ export interface RunResponse {
 
 export interface OpenInfo {
     id: string;
-    engine: 'sqlite' | 'postgres';
+    engine: 'sqlite' | 'postgres' | 'mysql' | 'mariadb';
     serverVersion: string;
     readOnly: boolean;
     /** Where an agent should connect: the SSH tunnel's local end when there is one. */
@@ -159,6 +159,13 @@ export async function dbOpenFile(id: string, path: string): Promise<OpenInfo> {
 
 export async function dbOpenPostgres(id: string, config: PgConnectConfig): Promise<OpenInfo> {
     return invoke<OpenInfo>('db_open_postgres', { id, config });
+}
+
+/** MySQL or MariaDB: the same fields as Postgres; the database may be left empty. */
+export type MySqlConnectConfig = PgConnectConfig;
+
+export async function dbOpenMySql(id: string, config: MySqlConnectConfig): Promise<OpenInfo> {
+    return invoke<OpenInfo>('db_open_mysql', { id, config });
 }
 
 export async function dbClose(id: string): Promise<void> {

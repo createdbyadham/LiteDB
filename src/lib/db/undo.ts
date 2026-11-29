@@ -6,14 +6,18 @@ import {
     currentStateQueries,
     existsAnswer,
     parseUndo,
+    planChangeFrom,
     planSchemaUndo,
     planUndo,
+    redoRecord,
     schemaStateQueries,
     serializeUndo,
+    undoSteps,
     type UndoPlan,
     type UndoRecord,
 } from '@/lib/undoWrite';
 import { auditGridWrite } from './audit';
+import { saveUndoRecord } from './undoCapture';
 import { refreshConnectionTables, type OpenConnection } from './connections';
 
 /** Undo links are relative to the audit log's folder. */
@@ -35,6 +39,9 @@ export async function loadUndo(link: string): Promise<UndoRecord | null> {
 
 /** What undoing would do, against the database as it is now. */
 export async function planUndoFor(conn: OpenConnection, record: UndoRecord): Promise<UndoPlan> {
+    if (record.kind === 'change') {
+        return planChangeFrom(record, (sql) => conn.client.query(sql));
+    }
     if (record.kind === 'create' || record.kind === 'drop') {
         const queries = schemaStateQueries(record);
         const exists = existsAnswer((await conn.client.query(queries.exists)).rows[0]?.[0]);
@@ -49,7 +56,7 @@ export async function planUndoFor(conn: OpenConnection, record: UndoRecord): Pro
 }
 
 /**
- * Run the plan in one transaction, through the connection's safety mode, log
+ * Run the plan in one transaction (see `undoSteps` for MySQL), through the connection's safety mode, log
  * it, and mark the file so the same write cannot be undone twice.
  */
 export async function runUndo(
@@ -59,12 +66,30 @@ export async function runUndo(
     plan: UndoPlan,
     entryId: string,
 ): Promise<void> {
-    const response = await conn.client.execute(plan.statements, { transaction: true });
-    if (response.errors.length > 0) throw new Error(response.errors[0].message);
-    const schema = record.kind === 'create' || record.kind === 'drop';
-    auditGridWrite(conn, [`${plan.statements[0]} /* undo of ${entryId}${schema ? '' : `: ${plan.restore} rows`} */`], {
-        ok: true,
-        rows: schema ? undefined : plan.restore,
+    const { steps, cleanup } = undoSteps(record, plan);
+    const always = record.kind === 'change';
+    // A connection whose foreign keys were off already is left that way.
+    const restore = always && cleanup && Number((await conn.client.query('PRAGMA foreign_keys')).rows[0]?.[0]) === 1 ? cleanup : null;
+    try {
+        for (const [i, step] of steps.entries()) {
+            const response = await conn.client.execute(step.statements, { transaction: step.transaction });
+            if (response.errors.length === 0) continue;
+            // Only a table this undo has just made is taken away again.
+            if (!always && cleanup && i > 0) await conn.client.execute([cleanup], {}).catch(() => undefined);
+            const message = response.errors[0].message;
+            throw new Error(record.dialect === 'mysql' && always && i > 0 && !step.transaction ? `It stopped after ${i} of ${steps.length} steps, because MySQL commits each one: ${message}` : message);
+        }
+    } finally {
+        if (restore) await conn.client.execute([restore], {}).catch(() => undefined);
+    }
+    const schema = record.kind === 'create' || record.kind === 'drop' || !!record.change?.schema;
+    // The undo is a change too: undoing it does the change again.
+    const own = plan.statements.find((s) => !/^(PRAGMA|ALTER TABLE .* DISABLE TRIGGER USER$|DROP TRIGGER)/.test(s)) ?? plan.statements[0];
+    const sql = `${own} /* undo of ${entryId}${schema ? '' : `: ${plan.restore} rows`} */`;
+    const redo = redoRecord(record, plan, crypto.randomUUID(), sql);
+    const redoLink = redo ? await saveUndoRecord(redo).catch(() => null) : null;
+    auditGridWrite(conn, [sql], { ok: true, rows: schema ? undefined : plan.restore }, {
+        notesFor: (statements) => new Map(statements.map((s) => [s, { link: redoLink, reason: redoLink ? null : "Run the change itself again to redo it." }])),
     });
     // A table made or dropped changes the sidebar too.
     if (schema) await refreshConnectionTables(conn.id).catch(() => undefined);

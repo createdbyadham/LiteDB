@@ -202,7 +202,7 @@ export function CommandPalette() {
                     activateConnection(c.id);
                     navigate('/database');
                   })}>
-                    {colorSwatch(c.color) ? <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: colorSwatch(c.color)! }} /> : c.dialect === 'postgres' ? <Server /> : <HardDrive />}
+                    {colorSwatch(c.color) ? <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: colorSwatch(c.color)! }} /> : c.dialect !== 'sqlite' ? <Server /> : <HardDrive />}
                     <span className="truncate">Switch to {c.name}</span>
                     <CommandShortcut>open</CommandShortcut>
                   </CommandItem>
@@ -211,7 +211,7 @@ export function CommandPalette() {
                 .filter((s) => !connections.some((c) => c.profileId === s.id))
                 .map((s) => (
                   <CommandItem key={s.id} value={`connect ${s.name} ${describeSaved(s)}`} onSelect={() => connectSaved(s.id)}>
-                    {colorSwatch(s.color) ? <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: colorSwatch(s.color)! }} /> : s.kind === 'postgres' ? <Server /> : s.path && isDataFile(s.path) ? <FileSpreadsheet /> : <HardDrive />}
+                    {colorSwatch(s.color) ? <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: colorSwatch(s.color)! }} /> : s.kind !== 'sqlite' ? <Server /> : s.path && isDataFile(s.path) ? <FileSpreadsheet /> : <HardDrive />}
                     <span className="truncate">{s.name}</span>
                     <span className="truncate text-xs text-muted-foreground">{describeSaved(s)}</span>
                   </CommandItem>
@@ -224,6 +224,15 @@ export function CommandPalette() {
                 }
               })}>
                 <Server /> New Postgres connection…
+              </CommandItem>
+              <CommandItem value="new mysql mariadb connection" onSelect={() => run(() => {
+                if (location.pathname === '/') emitAppCommand({ type: 'newMySql' });
+                else {
+                  setPendingCommand({ type: 'newMySql' });
+                  navigate('/');
+                }
+              })}>
+                <Server /> New MySQL connection…
               </CommandItem>
               <CommandItem value="open file sqlite csv excel json spreadsheet" onSelect={() => openFile(false)}>
                 <FolderOpen /> Open file…

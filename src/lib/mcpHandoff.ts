@@ -150,6 +150,12 @@ export function parseHandoff(contents: string): McpHandoff {
     }
     const raw = parsed as Record<string, unknown>;
     const dialect = raw.dialect;
+    if (dialect === 'mysql') {
+        throw new HandoffError(
+            'LiteDB has a MySQL database open. Agents reach it through the app: set the MCP command to LiteDB --mcp ' +
+                '(Settings → Agents copies it), or give litedb-mcp LITEDB_DATABASE_URL=mysql://… of its own.',
+        );
+    }
     if (dialect !== 'sqlite' && dialect !== 'postgres') {
         throw new HandoffError('The LiteDB handoff file has no dialect. Reconnect in the app.');
     }

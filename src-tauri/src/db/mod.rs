@@ -7,9 +7,11 @@
 //!
 //! Postgres keeps a small pool for the grid and metadata, plus one dedicated
 //! session per connection for the SQL editor, so a `BEGIN` typed in the editor
-//! stays on the connection that will see the `COMMIT`.
+//! stays on the connection that will see the `COMMIT`. MySQL and MariaDB work
+//! the same way (mysql.rs).
 
 pub mod datafile;
+pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 pub mod ssh;
@@ -138,6 +140,7 @@ pub struct OpenInfo {
 pub enum Connection {
     Sqlite(sqlite::SqliteConn),
     Postgres(Box<postgres::PgConn>),
+    MySql(Box<mysql::MyConn>),
 }
 
 /// What `db_cancel` needs to stop a run.
@@ -158,6 +161,12 @@ pub enum Canceller {
     /// it drop the connection; the server is not signalled.
     PostgresDetach {
         notify: Arc<tokio::sync::Notify>,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// MySQL: `KILL QUERY` on the connection running it, from another.
+    MySql {
+        pool: sqlx::MySqlPool,
+        id: u64,
         cancelled: Arc<AtomicBool>,
     },
 }
@@ -226,6 +235,15 @@ impl DbState {
                 postgres::cancel_backend(&pool, pid).await?;
                 Ok(true)
             }
+            Some(Canceller::MySql {
+                pool,
+                id,
+                cancelled,
+            }) => {
+                cancelled.store(true, Ordering::SeqCst);
+                mysql::kill_query(&pool, id).await?;
+                Ok(true)
+            }
             Some(Canceller::PostgresDetach { notify, cancelled }) => {
                 // No server process is signalled. The run is selecting on this
                 // notify, including a statement that has not produced a row.
@@ -246,8 +264,10 @@ impl DbState {
 }
 
 async fn close_connection(conn: Arc<Connection>) {
-    if let Connection::Postgres(pg) = conn.as_ref() {
-        pg.close().await;
+    match conn.as_ref() {
+        Connection::Postgres(pg) => pg.close().await,
+        Connection::MySql(my) => my.close().await,
+        Connection::Sqlite(_) => {}
     }
     // SQLite closes when the last Arc drops; a query still running holds one.
 }
@@ -384,6 +404,27 @@ pub async fn db_open_postgres(
 }
 
 #[tauri::command]
+pub async fn db_open_mysql(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    id: String,
+    config: mysql::MySqlConnectConfig,
+) -> Result<OpenInfo, String> {
+    let known_hosts = app
+        .path()
+        .app_local_data_dir()
+        .map(|d| d.join("known_hosts"))
+        .map_err(|e| e.to_string())?;
+    let (conn, info) = mysql::MyConn::open(config, known_hosts).await?;
+    let info = OpenInfo {
+        id: id.clone(),
+        ..info
+    };
+    state.insert(id, Connection::MySql(Box::new(conn))).await;
+    Ok(info)
+}
+
+#[tauri::command]
 pub async fn db_close(state: State<'_, DbState>, id: String) -> Result<(), String> {
     let removed = state.connections.write().await.remove(&id);
     if let Some(conn) = removed {
@@ -434,6 +475,13 @@ pub async fn db_run(
             state.unregister(&options.query_id);
             outcome?
         }
+        Connection::MySql(my) => {
+            let outcome = my
+                .run(&state, &statements, &options, cancelled.clone())
+                .await;
+            state.unregister(&options.query_id);
+            outcome?
+        }
     };
     response.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(response)
@@ -452,6 +500,6 @@ pub async fn db_data_version(state: State<'_, DbState>, id: String) -> Result<Op
     let conn = state.get(&id).await?;
     match conn.as_ref() {
         Connection::Sqlite(sqlite) => Ok(sqlite.data_version()),
-        Connection::Postgres(_) => Ok(None),
+        Connection::Postgres(_) | Connection::MySql(_) => Ok(None),
     }
 }

@@ -23,6 +23,7 @@
 // desktop app must apply identical rules, and persistence lives in
 // queryGate.ts.
 
+import type { SqlDialect } from './schemaTypes';
 import {
     classifyScript,
     effectiveKind,
@@ -126,8 +127,10 @@ export function evaluateScript(
     provenance: Provenance,
     /** The connection can never be written (a CSV or Excel file's copy), so no mode change helps. */
     locked = false,
+    /** The connection's dialect, which decides how the script is read. */
+    dialect?: SqlDialect,
 ): GateDecision {
-    const { statements, kind, worst } = classifyScript(script);
+    const { statements, kind, worst } = classifyScript(script, dialect);
     // YOLO opts out of the floor. Every other policy applies it to generated
     // SQL: raising a connection to `unrestricted` speeds up your own work
     // without handing that latitude to the model.

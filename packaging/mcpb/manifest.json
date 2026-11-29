@@ -1,0 +1,52 @@
+{
+  "manifest_version": "0.3",
+  "name": "litedb",
+  "display_name": "LiteDB",
+  "version": "0.2.0",
+  "description": "Query and change a SQLite, PostgreSQL or MySQL database, with every write previewed and held for approval.",
+  "long_description": "Gives Claude a database through LiteDB's write-safety layer. A write never runs on the first call: it comes back with the exact row count and a single-use token. With the LiteDB app open, the write waits in its window until you click Approve.\n\nLeave both connection settings empty to follow the database open in the LiteDB app, or set one to use a database without the app.",
+  "author": { "name": "Adham Ehab", "url": "https://github.com/createdbyadham" },
+  "repository": { "type": "git", "url": "https://github.com/createdbyadham/LiteDB" },
+  "homepage": "https://github.com/createdbyadham/LiteDB",
+  "documentation": "https://github.com/createdbyadham/LiteDB/blob/main/docs/mcp.md",
+  "support": "https://github.com/createdbyadham/LiteDB/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": ["sqlite", "postgresql", "mysql", "mariadb", "database", "sql"],
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.cjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.cjs"],
+      "env": {
+        "LITEDB_SQLITE_PATH": "${user_config.sqlite_path}",
+        "LITEDB_DATABASE_URL": "${user_config.database_url}",
+        "LITEDB_POLICY": "${user_config.policy}"
+      }
+    }
+  },
+  "user_config": {
+    "sqlite_path": {
+      "type": "file",
+      "title": "SQLite file",
+      "description": "Leave empty to follow the database open in LiteDB.",
+      "required": false
+    },
+    "database_url": {
+      "type": "string",
+      "title": "PostgreSQL or MySQL URL",
+      "description": "postgres://, mysql:// or mariadb://. Leave empty to follow LiteDB, or when a SQLite file is set.",
+      "sensitive": true,
+      "required": false
+    },
+    "policy": {
+      "type": "string",
+      "title": "Safety mode",
+      "description": "read-only, guarded or unrestricted, for a database set above. Writes ask in every mode but read-only, which refuses them.",
+      "required": false
+    }
+  },
+  "tools_generated": true,
+  "compatibility": { "platforms": ["darwin", "win32", "linux"], "runtimes": { "node": ">=22.5.0" } }
+}

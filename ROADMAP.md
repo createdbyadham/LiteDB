@@ -11,6 +11,7 @@ order changes: if something here matters to you, say so there.
 - **Undo for every change**, from the audit log: agents' writes, your own
   statements and grid edits, imports, and created or dropped tables.
 - **Inline suggestions** in the SQL editor, from a local or hosted model.
+- **MySQL and MariaDB**, through the same safety layer, approval and Undo.
 - **MCP without Node.** The app is the server: agents start `LiteDB --mcp`,
   so *Add to Claude Desktop* points at a file that is guaranteed to exist, and
   approval is a call inside the app instead of a file handshake.
@@ -18,13 +19,14 @@ order changes: if something here matters to you, say so there.
 ## Next
 
 - **List the server** in the MCP Registry, Glama, Smithery and
-  awesome-mcp-servers, and ship a Claude Desktop extension (`.mcpb`).
+  awesome-mcp-servers, and attach the Claude Desktop extension to releases.
+  Both are built (`mcp/server.json`, `npm run mcp:mcpb`).
 - **A public leaderboard: the best local model for Text-to-SQL.** The
-  benchmark in [`evals/`](./evals) is rerunnable and has a held-out split.
-  Publish rankings by GPU memory ("best for 8 GB"), rerun them when a big open
-  model ships, and let Settings → AI recommend a model from them.
-- **MySQL and MariaDB.** Two dialects is the gap people hit first; MySQL is
-  the third, through the same safety layer, approval and Undo.
+  benchmark in [`evals/`](./evals) is rerunnable and has a held-out split, and
+  `npm run eval:leaderboard` ranks models by GPU memory ("best for 8 GB"). Next:
+  score the models people run, rerun when a big open model ships, and let
+  Settings → AI recommend one.
+- **MySQL in the benchmark.** Its cases run on SQLite and Postgres today.
 
 ## Later
 

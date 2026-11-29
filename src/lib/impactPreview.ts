@@ -17,6 +17,7 @@
 
 import type { StatementClassification } from './sqlClassifier';
 import { canPreviewExactly } from './sqlPolicy';
+import { canValidate } from './sqlValidator';
 import { guardReadOnly } from './sqlGuard';
 import type { SqlDialect } from './schemaTypes';
 import { ROW_PROBE_LIMIT } from './schemaSamples';
@@ -83,6 +84,7 @@ export function buildTableCountQuery(statement: StatementClassification): string
  * the one thing this must not do is add it for better numbers.
  */
 export function buildExplainQuery(sql: string, dialect: SqlDialect): string {
+    if (dialect === 'mysql') return `EXPLAIN ${sql}`;
     return dialect === 'postgres'
         ? `EXPLAIN (FORMAT JSON) ${sql}`
         : `EXPLAIN QUERY PLAN ${sql}`;
@@ -106,6 +108,24 @@ function toCount(value: unknown): number | null {
         return Number.isFinite(parsed) ? parsed : null;
     }
     return null;
+}
+
+/**
+ * MySQL's and MariaDB's EXPLAIN table: a row per table read. The estimate is
+ * the first table's, the one the write changes or the join starts from.
+ */
+export function readMySqlPlan(rows: unknown[][] | Record<string, unknown>[] | null): { rows: number | null; text: string | null } {
+    if (!rows || rows.length === 0) return { rows: null, text: null };
+    const lines = rows.map((row) => {
+        if (!Array.isArray(row)) return { table: row.table, type: row.type, key: row.key, rows: row.rows };
+        // MySQL has twelve columns; MariaDB leaves out partitions and filtered.
+        const at = row.length >= 12 ? 1 : 0;
+        return { table: row[2], type: row[3 + at], key: row[5 + at], rows: row[8 + at] };
+    });
+    const text = lines
+        .map((l) => `${l.table ?? '(no table)'}: ${l.type ?? 'no access'}${l.key ? `, index ${l.key}` : ''}${l.rows == null ? '' : `, about ${l.rows} rows`}`)
+        .join('\n');
+    return { rows: toCount(lines[0].rows ?? undefined), text };
 }
 
 interface PlanNode {
@@ -243,6 +263,10 @@ export async function previewStatement(
         estimate.exactRows = estimate.tableRows;
     }
 
+    // MySQL and Postgres explain no DDL and no BEGIN: asking returns a syntax
+    // error, shown beside a statement that has nothing wrong with it.
+    if (!canValidate(statement, dialect)) return estimate;
+
     try {
         const explainSql = buildExplainQuery(statement.sql, dialect);
         // EXPLAIN of a write reads as a write verb to the guard, so this call
@@ -252,6 +276,10 @@ export async function previewStatement(
         const rows = await run(explainSql);
         if (dialect === 'postgres') {
             const { rows: planRows, text } = readPostgresPlan(firstCell(rows));
+            estimate.estimatedRows = planRows;
+            estimate.plan = text;
+        } else if (dialect === 'mysql') {
+            const { rows: planRows, text } = readMySqlPlan(rows);
             estimate.estimatedRows = planRows;
             estimate.plan = text;
         } else {

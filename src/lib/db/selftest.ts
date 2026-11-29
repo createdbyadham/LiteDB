@@ -35,7 +35,7 @@ import {
     type UndoRecord,
 } from '../undoWrite';
 import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
-import { runScriptWithUndo } from './runWithUndo';
+import { runScriptWithUndo, statementOutcomes } from './runWithUndo';
 import type { RunOptions, RunResponse } from './native';
 import type { UndoCollector } from './undoCapture';
 import {
@@ -832,6 +832,7 @@ async function runnerChecks(): Promise<void> {
         },
     };
     const collector = {
+        async transactionEnded() {},
         setInTransaction(inTransaction: boolean) {
             events.push(`in transaction: ${inTransaction}`);
         },
@@ -872,6 +873,17 @@ async function runnerChecks(): Promise<void> {
     check('captures read inside the transaction it opened', events[0] === 'in transaction: true');
     equal('the rows an INSERT returned for Undo show as a count', [ok.results[2].statement, ok.results[2].returnsRows, ok.results[2].rowsAffected, ok.results[2].rows], [2, false, 2, []]);
 
+    {
+        const two = ['UPDATE t SET a = 1 WHERE id = 1', 'UPDATE t SET b = 1 WHERE id = 2', 'CREATE TABLE n (id INT)'].map((sql) => classifyStatement(sql));
+        const did = (statement: number, rowsAffected: number) => ({ statement, columns: [], columnTypes: [], rows: [], returnsRows: false, rowsAffected, truncated: false, elapsedMs: 0 });
+        const bad = { statement: 1, message: 'no such column', code: null, cancelled: false, position: null };
+        const kept = statementOutcomes(two, { results: [did(0, 1), did(2, 0)], errors: [bad], rolledBack: false });
+        equal('a statement that ran stays done when a later one fails', kept.map((o) => o.outcome), ['ok', 'error', 'ok']);
+        equal('each has its own row count, and a CREATE none', kept.map((o) => o.rows), [1, null, null]);
+        const back = statementOutcomes(two, { results: [did(0, 1)], errors: [bad], rolledBack: true });
+        equal('rolled back, none of them stuck', back.map((o) => o.outcome), ['error', 'error', 'not-run']);
+    }
+
     failOn = 'SELECT';
     const rolled = await run(true);
     equal('a failure rolls the whole script back', calls.slice(-2), ['SELECT * FROM t [1000]', 'ROLLBACK [1000]']);
@@ -891,8 +903,88 @@ async function runnerChecks(): Promise<void> {
     check('inside a transaction you opened, no BEGIN or COMMIT of its own', calls[0].startsWith('UPDATE') && !calls.some((c) => c.startsWith('COMMIT')));
 }
 
+/**
+ * The MySQL grid client's catalog and writes against a real server, when one
+ * is named: EVAL_MYSQL_URL=mysql://root:pw@127.0.0.1:3306/db npm run test:unit.
+ * Its SQL runs through mysql2 here instead of the app's Rust engine.
+ */
+async function mysqlClientChecks(): Promise<void> {
+    process.stdout.write('\nMySQL grid client\n');
+    const url = process.env.EVAL_MYSQL_URL;
+    if (!url) {
+        process.stdout.write('  skip set EVAL_MYSQL_URL to run these against a server\n');
+        return;
+    }
+    const mysql = await import('mysql2/promise');
+    const conn = await mysql.createConnection({ uri: url, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
+    await conn.query("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+    const { MySqlClient } = await import('./mysqlClient');
+    class Live extends MySqlClient {
+        async run(statements: string[], options: RunOptions = {}): Promise<RunResponse> {
+            const results = [];
+            if (options.transaction) await conn.query('START TRANSACTION');
+            try {
+                for (let i = 0; i < statements.length; i++) {
+                    const [rows, fields] = await conn.query({ sql: statements[i], rowsAsArray: true });
+                    const isRows = Array.isArray(rows);
+                    results.push({
+                        statement: i,
+                        columns: isRows ? (fields ?? []).map((f) => f.name) : [],
+                        columnTypes: [],
+                        rows: isRows ? (rows as unknown[][]) : [],
+                        returnsRows: isRows,
+                        rowsAffected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0),
+                        truncated: false,
+                        elapsedMs: 0,
+                    });
+                }
+                if (options.transaction) await conn.query('COMMIT');
+                return { results, errors: [], rolledBack: false, inTransaction: false, elapsedMs: 0 };
+            } catch (error) {
+                if (options.transaction) await conn.query('ROLLBACK');
+                return { results, errors: [{ statement: results.length, message: String(error), code: null, cancelled: false, position: null }], rolledBack: !!options.transaction, inTransaction: false, elapsedMs: 0 };
+            }
+        }
+    }
+    const client = new Live('mysql-live', 'mysql-live');
+    const GRID = '`litedb grid`';
+    try {
+        await conn.query(`DROP TABLE IF EXISTS litedb_lines, ${GRID}`);
+        await conn.query(`CREATE TABLE ${GRID} (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), price DECIMAL(8,2) DEFAULT 1.00, born DATE)`);
+        await conn.query(`CREATE TABLE litedb_lines (id INT PRIMARY KEY, grid_id INT, FOREIGN KEY (grid_id) REFERENCES ${GRID}(id))`);
+        await client.init();
+        await client.refreshTables();
+        check('tables in the connection database keep bare names', client.tables.some((t) => t.name === 'litedb grid') && client.tables.some((t) => t.name === 'litedb_lines'));
+        const columns = await client.getColumns('litedb grid');
+        check('an auto-increment key is generated and the primary key', columns[0].pk === 1 && columns[0].generated === true);
+        check('column types and defaults come through', columns[2].type === 'decimal(8,2)' && columns[2].defaultValue === '1.00');
+        const fks = await client.getForeignKeys('litedb_lines');
+        check('foreign keys are read', fks.length === 1 && fks[0].table === 'litedb grid' && fks[0].to === 'id');
+        const refs = await client.getReferencingKeys('litedb grid');
+        check('and what refers to a table', refs.length === 1 && refs[0].table === 'litedb_lines');
+        await client.insertRow('litedb grid', { name: "O'Brien \\ co", born: '2001-02-03' });
+        await client.insertRow('litedb grid', { name: 'second' });
+        const page = await client.queryTable('litedb grid', { limit: 50, offset: 0, search: "O'Brien", sortColumn: 'id', sortDirection: 'asc' });
+        check('the grid finds a row by a search with a quote', page.total === 1 && page.rows[0].name === "O'Brien \\ co", JSON.stringify(page.rows[0]));
+        const row = page.rows[0];
+        await client.updateRow('litedb grid', row, { ...row, price: '9.50' });
+        const after = await client.queryTable('litedb grid', { limit: 50, offset: 0, filters: [{ column: 'price', op: '=', value: '9.50' }] });
+        check('an edit lands on its row, by key', after.total === 1 && after.rows[0].id === row.id);
+        await client.deleteRows('litedb grid', [after.rows[0]]);
+        const left = await client.queryTable('litedb grid', { limit: 50, offset: 0 });
+        check('a delete removes that row only', left.total === 1 && left.rows[0].name === 'second');
+        check('names are quoted with backticks', client.qualified('litedb grid') === GRID);
+    } catch (error) {
+        check('the MySQL grid client checks ran to the end', false, String(error));
+    } finally {
+        await conn.query(`DROP TABLE IF EXISTS litedb_lines, ${GRID}`).catch(() => undefined);
+        await conn.end();
+    }
+}
+
 void suggesterChecks()
     .then(runnerChecks)
+    .then(mysqlClientChecks)
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);

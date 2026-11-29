@@ -258,6 +258,11 @@ export interface DecisionRecord {
     prompt?: string | null;
     /** The connection it ran on, when that is not the active one. */
     connection?: { label: string; dialect: SqlDialect };
+    /** Per statement, where statements of one script fared differently. Wins over the fields above. */
+    perStatement?: Map<
+        StatementClassification,
+        { outcome: AuditOutcome; error: string | null; actualRows: number | null; estimatedRows: number | null }
+    >;
     /** Per statement: the saved undo record's link, or why it cannot be undone. */
     undo?: Map<StatementClassification, { link: string | null; reason: string | null }>;
 }
@@ -294,6 +299,12 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
     for (const statement of record.statements) {
         const id = newAuditId();
         rememberOwn(id);
+        const own = record.perStatement?.get(statement) ?? {
+            outcome: record.outcome,
+            error: record.error ?? null,
+            actualRows: record.actualRows ?? null,
+            estimatedRows: record.estimatedRows ?? null,
+        };
         const entry: AuditEntry = {
             id,
             at,
@@ -306,16 +317,16 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
             table: statement.table,
             policy: record.policy,
             decision: record.decision,
-            outcome: record.outcome,
-            error: record.error ?? null,
-            estimatedRows: record.estimatedRows ?? null,
-            actualRows: record.actualRows ?? null,
+            outcome: own.outcome,
+            error: own.error,
+            estimatedRows: own.estimatedRows,
+            actualRows: own.actualRows,
             durationMs: record.durationMs ?? null,
             model: record.model ?? null,
             prompt: record.prompt ?? null,
         };
         // Only a change that stuck can be undone.
-        const undo = record.outcome === 'ok' ? record.undo?.get(statement) : undefined;
+        const undo = own.outcome === 'ok' ? record.undo?.get(statement) : undefined;
         if (undo?.link) entry.undo = undo.link;
         else if (undo?.reason) entry.noUndo = undo.reason;
         await recordAudit(entry);

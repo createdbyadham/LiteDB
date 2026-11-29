@@ -86,6 +86,8 @@ export interface ApprovalRequest {
     destructive: boolean;
     /** Destroys data with no predicate: Approve waits for `confirmPhrase` to be typed. */
     requireTypedConfirmation: boolean;
+    /** Why Undo will not be able to put it back, when it will not. */
+    noUndo?: string | null;
     confirmPhrase: string;
     statements: ApprovalStatement[];
 }
@@ -140,7 +142,7 @@ export function parseRequest(text: string): ApprovalRequest | null {
     if (r.version !== REQUEST_VERSION) return null;
     if (!isString(r.token) || !isString(r.createdAt) || !isString(r.expiresAt)) return null;
     if (!isString(r.connection) || !isString(r.connectionId)) return null;
-    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres') return null;
+    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres' && r.dialect !== 'mysql') return null;
     if (!Array.isArray(r.statements) || r.statements.length === 0) return null;
     const statements: ApprovalStatement[] = [];
     for (const value of r.statements) {
@@ -174,6 +176,7 @@ export function parseRequest(text: string): ApprovalRequest | null {
         reason: isString(r.reason) ? r.reason : '',
         destructive: r.destructive === true,
         requireTypedConfirmation: r.requireTypedConfirmation === true,
+        ...(isString(r.noUndo) ? { noUndo: r.noUndo } : {}),
         confirmPhrase: isString(r.confirmPhrase) && r.confirmPhrase ? r.confirmPhrase : 'RUN',
         statements,
     };
@@ -239,7 +242,7 @@ function splitOnCommas(tokens: SqlToken[], from: number, to: number, depth: numb
  */
 function updateQuery(statement: StatementClassification, take: number): DiffQuery | null {
     const { sql } = statement;
-    const tokens = tokenize(sql);
+    const tokens = tokenize(sql, statement.dialect);
     const setAt = tokens.findIndex((t) => isWord(t, 'SET'));
     if (setAt < 2) return null;
     let start = 1;
@@ -278,7 +281,7 @@ function updateQuery(statement: StatementClassification, take: number): DiffQuer
 /** `INSERT INTO t (a, b) VALUES …` or `… SELECT …`: the rows it would add, from its source. */
 function insertQuery(statement: StatementClassification, take: number): DiffQuery | null {
     const { sql } = statement;
-    const tokens = tokenize(sql);
+    const tokens = tokenize(sql, statement.dialect);
     const intoAt = tokens.findIndex((t) => isWord(t, 'INTO'));
     if (intoAt < 0) return null;
     let sourceAt = -1;

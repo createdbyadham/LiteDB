@@ -29,8 +29,8 @@ import { previewImpact, type ImpactEstimate, type PreviewRunner } from '@/lib/im
 import { activePolicy, auditableStatements, isYolo, recordDecision, ReadOnlyConnectionError } from '@/lib/queryGate';
 import { canValidate, validateScript } from '@/lib/sqlValidator';
 import { classifyStatement, losesData, type StatementClassification } from '@/lib/sqlClassifier';
-import { UndoCollector } from '@/lib/db/undoCapture';
-import { runScriptWithUndo, UNDO_MAX_STATEMENTS } from '@/lib/db/runWithUndo';
+import { UndoCollector, undoRefusal } from '@/lib/db/undoCapture';
+import { runScriptWithUndo, UNDO_MAX_STATEMENTS, countsRows, statementOutcomes, type StatementOutcome } from '@/lib/db/runWithUndo';
 import type { AuditDecision, AuditOutcome } from '@/lib/auditLog';
 import { placeAfterStatement, statementAt, statementRanges, type StatementRange } from '@/lib/sqlCursor';
 import { completionName } from '@/lib/types';
@@ -41,6 +41,7 @@ import { shortcutLabel, useAppCommand } from '@/lib/commands';
 import { dbCancel, newQueryId, type RunError, type StatementResult } from '@/lib/db/native';
 import { setInTransaction, visibleTables, type OpenConnection } from '@/lib/db/connections';
 import { PgClient } from '@/lib/db/pgClient';
+import { MySqlClient } from '@/lib/db/mysqlClient';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import { useInlineSuggestionsSetting } from '@/hooks/useInlineSuggestionsSetting';
 import { ApprovalDialog } from './ApprovalDialog';
@@ -233,6 +234,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const [pendingRanges, setPendingRanges] = useState<StatementRange[] | null>(null);
   const [previews, setPreviews] = useState<ImpactEstimate[]>([]);
   const [isPreviewing, setIsPreviewing] = useState(false);
+  const [noUndo, setNoUndo] = useState<string | null>(null);
   const previewGen = useRef(0);
   const lastRanges = useRef<StatementRange[] | null>(null);
 
@@ -293,7 +295,9 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     };
   }, [client, conn.tables]);
 
-  const pg = client instanceof PgClient ? client : null;
+  // Servers with schemas: Postgres's, and MySQL's databases.
+  const pg = client instanceof PgClient || client instanceof MySqlClient ? client : null;
+  const defaultSchemaName = pg?.defaultSchema ?? '';
   const schema: SQLNamespace = useMemo(() => {
     // lang-sql inserts a completion object as its label, unquoted, so a column
     // that needs quotes (Postgres `createdAt`, SQLite `Unit Price`) says so.
@@ -309,7 +313,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     // Postgres: schema → table → columns, so `auth.` completes auth's tables.
     const ns: Record<string, Record<string, ReturnType<typeof completion>[]>> = {};
     for (const table of conn.tables) {
-      const schemaName = table.schema ?? pg.defaultSchema;
+      const schemaName = table.schema ?? defaultSchemaName;
       ns[schemaName] ??= {};
       ns[schemaName][table.table ?? table.name] = (columnsByTable.get(table.name) ?? []).map(completion);
     }
@@ -322,7 +326,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       dialect,
       defaultSchema: pg ? pg.defaultSchema : null,
       tables: conn.tables.map((table) => ({
-        schema: pg ? (table.schema ?? pg.defaultSchema) : null,
+        schema: pg ? (table.schema ?? defaultSchemaName) : null,
         table: table.table ?? table.name,
         columns: columnsByTable.get(table.name) ?? [],
       })),
@@ -333,7 +337,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   // --- helpers ----------------------------------------------------------------------
 
   /** Reads for the impact preview and the validator. Never raises a toast. */
-  const previewRunner: PreviewRunner = useCallback(async (sql) => (await client.query(sql)).rows, [client]);
+  // Read-only whatever the text says: this runs before anyone has approved it.
+  const previewRunner: PreviewRunner = useCallback(async (sql) => (await client.query(sql, { readOnly: true })).rows, [client]);
 
   /**
    * Compile generated SQL against the live database and report the first
@@ -343,7 +348,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const validateGeneratedSql = useCallback(
     async (sql: string): Promise<string | null> => {
       try {
-        const failed = await validateScript(sql, dialect, async (q) => client.query(q));
+        const failed = await validateScript(sql, dialect, async (q) => client.query(q, { readOnly: true }));
         return failed ? failed.error : null;
       } catch (error) {
         console.error('SQL validation failed:', error);
@@ -374,8 +379,10 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     writes: boolean[],
     ranges: StatementRange[] | null,
     undo?: UndoCollector,
-  ): Promise<{ success: boolean; errors: string[]; rowsAffected: number; failedStatement: number | null }> => {
+  ): Promise<{ success: boolean; errors: string[]; failedStatement: number | null; outcomes: StatementOutcome[] }> => {
     const statements = classified.map((s) => s.sql);
+    // A CREATE or a BEGIN changes no rows, so a count of them would only say 0.
+    const counted = classified.map(countsRows);
     const queryId = newQueryId();
     const startedAt = Date.now();
     setRunning({ queryId, startedAt });
@@ -428,10 +435,10 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         elapsedMs: response.elapsedMs,
         rolledBack: response.rolledBack,
         limit: rowLimit,
-        writes,
+        writes: counted,
       };
       setOutcome(result);
-      const rowsAffected = response.results.reduce((n, r) => (writes[r.statement] ? n + r.rowsAffected : n), 0);
+      const rowsAffected = response.results.reduce((n, r) => (counted[r.statement] ? n + r.rowsAffected : n), 0);
       const success = response.errors.length === 0;
       const lastSet = [...response.results].reverse().find((r) => r.returnsRows);
       addHistory({
@@ -440,7 +447,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         sql: statements.join(';\n'),
         durationMs: response.elapsedMs,
         ok: success,
-        rows: lastSet ? lastSet.rows.length : writes.some(Boolean) ? rowsAffected : null,
+        rows: lastSet ? lastSet.rows.length : counted.some(Boolean) ? rowsAffected : null,
         error: response.errors[0]?.message,
       });
       if (!success) markError(response.errors[0], ranges);
@@ -457,14 +464,14 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       } else mascot.setMood('happy', 1200);
       if (success && writes.some(Boolean)) {
         toast({
-          title: rowsAffected === 0 ? 'No rows changed' : 'Done',
-          description: rowsAffected === 0 ? 'The statement ran, but nothing matched.' : `${rowsAffected.toLocaleString()} ${rowsAffected === 1 ? 'row' : 'rows'} changed.`,
+          title: counted.some(Boolean) && rowsAffected === 0 ? 'No rows changed' : 'Done',
+          description: !counted.some(Boolean) ? (statements.length === 1 ? 'The statement ran.' : 'The script ran.') : rowsAffected === 0 ? 'The statement ran, but nothing matched.' : `${rowsAffected.toLocaleString()} ${rowsAffected === 1 ? 'row' : 'rows'} changed.`,
         });
       }
       return {
         success,
         errors: response.errors.map((e) => e.message),
-        rowsAffected,
+        outcomes: statementOutcomes(classified, response),
         failedStatement: success ? null : response.errors[0].statement,
       };
     } catch (error) {
@@ -485,7 +492,12 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       } else {
         mascot.setMood('error', 1600);
       }
-      return { success: false, errors: [message], rowsAffected: 0, failedStatement: 0 };
+      return {
+        success: false,
+        errors: [message],
+        failedStatement: 0,
+        outcomes: classified.map(() => ({ outcome: 'error', error: message, rows: null })),
+      };
     } finally {
       clearTimeout(slow);
       mascot.setWaiting(false);
@@ -517,7 +529,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     }
 
     // Anything that changed the database invalidates what the rest of the app shows.
-    if (result.success && decision.kind !== 'read' && refreshTables) await Promise.resolve(refreshTables());
+    const stuck = result.outcomes.some((o, i) => writes[i] && o.outcome === 'ok');
+    if (stuck && refreshTables) await Promise.resolve(refreshTables());
 
     void recordDecision({
       statements: auditableStatements(decision.statements, origin.provenance, decision.appliedPolicy),
@@ -527,7 +540,18 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       policy: decision.appliedPolicy,
       error: result.errors.join('; ') || null,
       estimatedRows: impact.reduce<number | null>((total, p) => (p.exactRows === null ? total : (total ?? 0) + p.exactRows), null),
-      actualRows: result.success && decision.kind !== 'read' ? result.rowsAffected : null,
+      perStatement: new Map(
+        decision.statements.map((s, i) => [
+          s,
+          {
+            outcome: result.outcomes[i].outcome,
+            error: result.outcomes[i].error,
+            actualRows: result.outcomes[i].rows,
+            // Not for a DROP or CREATE: it has no row count to compare with.
+            estimatedRows: countsRows(s) ? (impact.find((p) => p.statement === s)?.exactRows ?? null) : null,
+          },
+        ]),
+      ),
       durationMs: Math.round(performance.now() - started),
       prompt: origin.prompt,
       model: authorModel(origin),
@@ -546,7 +570,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       toast({ title: 'Nothing to run', description: 'Write a statement first.' });
       return;
     }
-    const decision = evaluateScript(script, activePolicy(), origin.provenance, conn.dataFile);
+    const decision = evaluateScript(script, activePolicy(), origin.provenance, conn.dataFile, dialect);
     if (decision.statements.length === 0) {
       toast({ title: 'Nothing to run', description: 'No SQL statements found.' });
       return;
@@ -554,7 +578,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     const ranges =
       baseOffset === null
         ? null
-        : statementRanges(script).map((r) => ({ from: r.from + baseOffset, to: r.to + baseOffset, sql: r.sql }));
+        : statementRanges(script, dialect).map((r) => ({ from: r.from + baseOffset, to: r.to + baseOffset, sql: r.sql }));
     lastRanges.current = ranges;
 
     if (decision.action === 'block') {
@@ -597,10 +621,12 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     setPendingOrigin(origin);
     setPendingRanges(ranges);
     setIsPreviewing(true);
+    setNoUndo(null);
     try {
-      const next = await previewImpact(decision.statements, dialect, previewRunner);
+      const [next, refusal] = await Promise.all([previewImpact(decision.statements, dialect, previewRunner), undoRefusal(conn, decision.statements).catch(() => null)]);
       if (gen !== previewGen.current) return;
       setPreviews(next);
+      setNoUndo(refusal);
     } catch (error) {
       console.error('Impact preview failed:', error);
     } finally {
@@ -635,7 +661,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       return;
     }
     const doc = editor.getValue();
-    const range = statementAt(doc, editor.getCursor());
+    const range = statementAt(doc, editor.getCursor(), dialect);
     if (!range) {
       toast({ title: 'Nothing to run', description: 'Write a statement first.' });
       return;
@@ -707,7 +733,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const placeGenerated = (query: string, prompt: string) => {
     const editor = editorRef.current;
     if (!editor) return;
-    const place = placeAfterStatement(editor.getValue(), editor.getSelection().to, query);
+    const place = placeAfterStatement(editor.getValue(), editor.getSelection().to, query, dialect);
     editor.replaceRange(place.from, place.to, place.insert);
     const from = place.start;
     editor.select(from, from + query.length);
@@ -834,8 +860,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     sweat.current.timer = setTimeout(() => {
       const editor = editorRef.current;
       const { policy: mode, active: shown } = sweat.current;
-      const statement = editor && shown && mode !== 'read-only' ? statementAt(editor.getValue(), editor.getCursor()) : null;
-      mascot.setSweating(!!statement?.sql.trim() && losesData(classifyStatement(statement.sql)));
+      const statement = editor && shown && mode !== 'read-only' ? statementAt(editor.getValue(), editor.getCursor(), dialect) : null;
+      mascot.setSweating(!!statement?.sql.trim() && losesData(classifyStatement(statement.sql, dialect)));
     }, 600);
   }, []);
   useEffect(() => {
@@ -866,23 +892,31 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     const editor = editorRef.current;
     if (!editor) return;
     const selection = editor.getSelection();
-    const sql = selection.text.trim() || statementAt(editor.getValue(), editor.getCursor())?.sql || '';
+    const sql = selection.text.trim() || statementAt(editor.getValue(), editor.getCursor(), dialect)?.sql || '';
     if (!sql) {
       toast({ title: 'Nothing to explain', description: 'Put the cursor in a statement, or select one.' });
+      return;
+    }
+    // EXPLAIN in front of two statements explains the first and runs the second.
+    if (statementRanges(sql, dialect).length > 1) {
+      toast({ title: 'Select one statement', description: 'Explain takes one statement at a time.' });
       return;
     }
     setPanel(null);
     setExplainState({ sql, plan: null, text: null, error: null, loading: true });
     let plan: string | null = null;
     // Plain EXPLAIN describes a statement without running it. Never ANALYZE.
-    const statement = classifyStatement(sql);
+    const statement = classifyStatement(sql, dialect);
     if (canValidate(statement, dialect)) {
       try {
-        const result = await client.query(dialect === 'postgres' ? `EXPLAIN ${sql.replace(/;\s*$/, '')}` : `EXPLAIN QUERY PLAN ${sql.replace(/;\s*$/, '')}`);
+        const body = sql.replace(/;\s*$/, '');
+        const result = await client.query(dialect === 'sqlite' ? `EXPLAIN QUERY PLAN ${body}` : `EXPLAIN ${body}`, { readOnly: true });
         plan =
           dialect === 'postgres'
             ? result.rows.map((r) => String(r[0] ?? '')).join('\n')
-            : result.rows.map((r) => String(r[r.length - 1] ?? '')).join('\n');
+            : dialect === 'mysql'
+              ? result.rows.map((r) => result.columns.map((c, i) => `${c}: ${r[i] ?? 'NULL'}`).join(', ')).join('\n')
+              : result.rows.map((r) => String(r[r.length - 1] ?? '')).join('\n');
       } catch {
         plan = null;
       }
@@ -986,6 +1020,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         decision={pendingDecision}
         previews={previews}
         isPreviewing={isPreviewing}
+        noUndo={noUndo}
         isRunning={running !== null}
         onApprove={() => void handleApprove()}
         onCancel={handleDecline}
@@ -1154,7 +1189,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               }}
               dialect={dialect}
               schema={schema}
-              defaultSchema={pg?.defaultSchema}
+              defaultSchema={pg?.defaultSchema ?? undefined}
               catalog={catalog}
               placeholder={
                 tablesForPlaceholder

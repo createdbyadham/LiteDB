@@ -17,12 +17,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { decisionFileName, parseRequest, requestFileName, serializeDecision } from '../../src/lib/agentApproval';
 import {
-    currentStateQueries,
-    existsAnswer,
+    planChangeFrom,
+    changeQueries,
+    planChangeUndo,
+    redoRecord,
+    UNDO_TOGETHER,
     parseUndo,
-    planSchemaUndo,
-    planUndo,
-    schemaStateQueries,
+    undoSteps,
     type UndoRecord,
 } from '../../src/lib/undoWrite';
 import { classifyStatement } from '../../src/lib/sqlClassifier';
@@ -119,6 +120,13 @@ function configFor(harness: Harness, policy: ServerConfig['policy']): ServerConf
 }
 
 /** Count rows on a connection of our own, so no tool is asked to grade itself. */
+/** Rows as arrays, as the app's engine returns them: a name selected twice stays two values. */
+function arrays(handle: DatabaseSync, sql: string): unknown[][] {
+    const statement = handle.prepare(sql);
+    statement.setReturnArrays(true);
+    return statement.all() as unknown as unknown[][];
+}
+
 function countRows(harness: Harness, table: string, predicate = '1=1'): number {
     const db = new DatabaseSync(harness.dbPath, { readOnly: true });
     try {
@@ -145,6 +153,35 @@ function threw(work: () => unknown): Error | null {
         return null;
     } catch (error) {
         return error instanceof Error ? error : new Error(String(error));
+    }
+}
+
+/** What a change record asks the database, answered. */
+function stateOf(path: string, record: UndoRecord): unknown[][][] {
+    const handle = new DatabaseSync(path);
+    try {
+        return changeQueries(record).map((q) => arrays(handle, q.sql));
+    } finally {
+        handle.close();
+    }
+}
+
+/** What the app's Undo does: look at what is there now, plan, run the plan. */
+function applyUndo(path: string, record: UndoRecord | null) {
+    if (!record) return null;
+    const plan = planChangeUndo(record, stateOf(path, record));
+    const handle = new DatabaseSync(path);
+    try {
+        const { steps, cleanup } = undoSteps(record, plan);
+        for (const step of steps) {
+            if (step.transaction) handle.exec('BEGIN');
+            for (const sql of step.statements) handle.exec(sql);
+            if (step.transaction) handle.exec('COMMIT');
+        }
+        if (cleanup) handle.exec(cleanup);
+        return plan;
+    } finally {
+        handle.close();
     }
 }
 
@@ -731,36 +768,15 @@ async function main(): Promise<void> {
             const link = auditEntries(harness).filter((e) => e.decision === 'approved').pop()?.undo;
             return link ? parseUndo(readFileSync(join(dirname(harness.auditPath), link), 'utf8')) : null;
         };
-        // What the app does: read what is there now, plan, run the plan.
-        const undoIt = () => {
-            const record = lastUndo();
-            if (!record) return null;
-            const own = new DatabaseSync(harness.dbPath);
-            try {
-                const current = currentStateQueries(record).flatMap(
-                    (sql) => own.prepare(sql).all().map((row) => Object.values(row as Record<string, unknown>)),
-                );
-                const plan = planUndo(record, current);
-                for (const sql of plan.statements) own.exec(sql);
-                return plan;
-            } finally {
-                own.close();
-            }
-        };
+        const undoIt = () => applyUndo(harness.dbPath, lastUndo());
 
         await approve("DELETE FROM orders WHERE status = 'shipped'");
         const deleted = lastUndo();
-        check('a DELETE saves the rows it removed', deleted?.kind === 'delete' && deleted.rows.length === 2);
-        check('keyed by the primary key', deleted?.key.join() === 'id');
+        check('a DELETE saves the rows it removed', deleted?.kind === 'change' && deleted.change?.tables.find((t) => t.name === '"orders"')?.removed.length === 2);
         const restored = undoIt();
         check('undo puts them back', restored?.restore === 2 && countRows(harness, 'orders', "status = 'shipped'") === 2);
 
         await approve("UPDATE orders SET status = 'refunded' WHERE customer_id = 1");
-        const updated = lastUndo();
-        check(
-            'an UPDATE saves the old values and the new',
-            updated?.kind === 'update' && updated.assigned?.join() === 'status' && updated.after?.every((v) => v[0] === 'refunded') === true,
-        );
         // Someone changes one of the rows again before the undo.
         const other = new DatabaseSync(harness.dbPath);
         other.exec("UPDATE orders SET status = 'disputed' WHERE id = 2");
@@ -776,16 +792,22 @@ async function main(): Promise<void> {
 
         const before = countRows(harness, 'customers');
         await approve("INSERT INTO customers (email, country) VALUES ('new@example.com', 'FR'), ('two@example.com', 'FR')");
-        const inserted = lastUndo();
-        check('a SQLite INSERT notes the new rowids', inserted?.kind === 'insert' && inserted.rowids?.upTo === (inserted.rowids?.after ?? 0) + 2);
         undoIt();
         check('undo removes the rows it added', countRows(harness, 'customers') === before);
 
-        await approve("UPDATE orders SET total = total + 1 WHERE id = 1; UPDATE orders SET total = total + 1 WHERE id = 2");
-        check(
-            'a script is not saved for undo: its statements depend on each other',
-            auditEntries(harness).filter((e) => e.decision === 'approved').slice(-2).every((e) => !e.undo),
-        );
+        const total = countRows(harness, 'orders', 'total = 5');
+        await approve('UPDATE orders SET total = 5 WHERE id = 1; DELETE FROM orders WHERE id = 1; UPDATE orders SET total = 5 WHERE id = 2');
+        const script = auditEntries(harness).filter((e) => e.decision === 'approved').slice(-3);
+        check("an agent's script has one Undo, on its last change", script.every((e, i) => (i === 2 ? !!e.undo : e.noUndo === UNDO_TOGETHER)));
+        undoIt();
+        check('and it takes the whole script back', countRows(harness, 'orders', 'total = 5') === total && countRows(harness, 'orders', 'id = 1') === 1);
+
+        const pragma = await approve('CREATE TEMP TABLE scratch (a)');
+        check('what cannot be undone says why in the log', !pragma.isError && /temporary/.test(auditEntries(harness).pop()?.noUndo ?? ''), pragma.text);
+        await approve("UPDATE orders SET status = 'x' WHERE id = 1");
+        const held = lastUndo();
+        await approve("DELETE FROM orders WHERE id = 1");
+        check('a row deleted since is not brought back by an older undo', applyUndo(harness.dbPath, held)?.restore === 0 && countRows(harness, 'orders', 'id = 1') === 0);
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
@@ -807,106 +829,104 @@ async function main(): Promise<void> {
             return `undo/${record.id}.json`;
         };
         const change = async (sql: string) => {
-            const { undo, reason } = await prepareUndoFor(db, classifyStatement(sql), config.connectionId, keep);
+            const { undo, reason } = await prepareUndoFor(db, classifyStatement(sql, 'sqlite'), config.connectionId, keep);
             await db.write(sql);
             const link = undo ? await undo.save() : null;
-            return { record: link ? records[records.length - 1] : null, reason };
+            return { record: link ? records[records.length - 1] : null, reason: reason ?? undo?.reason?.() ?? null };
         };
         const own = () => new DatabaseSync(harness.dbPath);
-        const first = (handle: DatabaseSync, sql: string) => Object.values(handle.prepare(sql).get() as Record<string, unknown>)[0];
-        /** What the Audit panel does: look at what is there now, plan, run the plan. */
-        const undoIt = (record: UndoRecord | null) => {
-            if (!record) return null;
+        const exec = (sql: string) => {
+            const handle = own();
+            handle.exec(sql);
+            handle.close();
+        };
+        /** Everything in the file: its definitions and every row. */
+        const picture = () => {
             const handle = own();
             try {
-                let plan;
-                if (record.kind === 'create' || record.kind === 'drop') {
-                    const queries = schemaStateQueries(record);
-                    const exists = existsAnswer(first(handle, queries.exists));
-                    const rows = exists && queries.rows ? Number(first(handle, queries.rows)) : null;
-                    plan = planSchemaUndo(record, { exists, rows });
-                } else {
-                    const current = currentStateQueries(record).flatMap((sql) =>
-                        handle.prepare(sql).all().map((row) => Object.values(row as Record<string, unknown>)),
-                    );
-                    plan = planUndo(record, current);
-                }
-                for (const sql of plan.statements) handle.exec(sql);
-                return plan;
+                const objects = arrays(handle, "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name");
+                return JSON.stringify([objects, objects.filter((o) => o[0] === 'table').map((o) => arrays(handle, `SELECT * FROM "${String(o[1])}" ORDER BY 1`))]);
             } finally {
                 handle.close();
             }
         };
-        const has = (type: string, name: string) => {
-            const handle = own();
-            try {
-                return Number(first(handle, `SELECT COUNT(*) FROM sqlite_master WHERE type = '${type}' AND name = '${name}'`)) > 0;
-            } finally {
-                handle.close();
-            }
-        };
+        const undoIt = (record: UndoRecord | null) => applyUndo(harness.dbPath, record);
+        exec(`
+            CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT UNIQUE, up TEXT AS (upper(name)) STORED);
+            CREATE TABLE child (id INTEGER PRIMARY KEY, parent INT REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);
+            CREATE TABLE stock (id INTEGER PRIMARY KEY, n INT);
+            CREATE TABLE sale (id INTEGER PRIMARY KEY);
+            CREATE TRIGGER sold AFTER INSERT ON sale BEGIN UPDATE stock SET n = n - 1; END;
+            CREATE TRIGGER returned AFTER DELETE ON sale BEGIN UPDATE stock SET n = n + 1; END;
+            CREATE TABLE bare (a, b);
+            CREATE TABLE wr (k TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE INDEX bare_a ON bare (a);
+            CREATE VIEW shipped AS SELECT * FROM orders WHERE status = 'shipped';
+            INSERT INTO parent (id, name) VALUES (1, 'a'), (2, 'b');
+            INSERT INTO child VALUES (1, 1), (2, 1), (3, 2);
+            INSERT INTO stock VALUES (1, 10);
+            INSERT INTO sale VALUES (1);
+            INSERT INTO bare VALUES (1, x'00ff'), (1, x'00ff'), (2.5, NULL), ('it''s', 7);
+            INSERT INTO wr VALUES ('k');
+        `);
+        for (const sql of [
+            `UPDATE "main"."orders" SET status = 'held' WHERE id = 4`,
+            'DELETE FROM parent WHERE id = 1',
+            'UPDATE parent SET id = 9 WHERE id = 1',
+            'INSERT INTO sale VALUES (2)',
+            'DELETE FROM sale',
+            "INSERT INTO parent (id, name) VALUES (1, 'q') ON CONFLICT(id) DO UPDATE SET name = 'q'",
+            "INSERT OR REPLACE INTO parent (id, name) VALUES (5, 'a')",
+            'REPLACE INTO stock VALUES (1, 99)',
+            'WITH x AS (SELECT 1) UPDATE stock SET n = 0',
+            'DELETE FROM bare',
+            "INSERT INTO wr VALUES ('m')",
+            'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)',
+            'CREATE TABLE copied AS SELECT * FROM stock',
+            'CREATE INDEX customers_country_idx ON customers (country)',
+            'CREATE TRIGGER t2 AFTER DELETE ON stock BEGIN SELECT 1; END',
+            'ALTER TABLE customers ADD COLUMN phone TEXT',
+            'ALTER TABLE wr RENAME TO wr2',
+            'DROP TABLE bare',
+            'DROP TABLE parent',
+            'DROP VIEW shipped',
+            'DROP INDEX bare_a',
+            'DROP TRIGGER sold',
+        ]) {
+            const before = picture();
+            const { record, reason } = await change(sql);
+            const changed = picture() !== before;
+            undoIt(record);
+            const after = picture();
+            check(`undone: ${sql}`, changed && record !== null && after.replace(/\\"/g, '') === before.replace(/\\"/g, ''), reason ?? '');
+        }
 
-        const quoted = await change(`UPDATE "main"."orders" SET status = 'held' WHERE id = 4`);
-        check('a quoted, schema-qualified UPDATE is saved, as the grid writes them', quoted.record?.kind === 'update' && quoted.record.key.join() === 'id');
-        undoIt(quoted.record);
-        check('and undone', countRows(harness, 'orders', "id = 4 AND status = 'cancelled'") === 1);
+        const updated = await change("UPDATE stock SET n = 1 WHERE id = 1");
+        const plan = planChangeUndo(updated.record as UndoRecord, stateOf(harness.dbPath, updated.record as UndoRecord));
+        const redo = redoRecord(updated.record as UndoRecord, plan, 'r', 'undo');
+        undoIt(updated.record);
+        undoIt(redo);
+        check('an undo can be undone', countRows(harness, 'stock', 'n = 1') === 1);
 
         const made = await change('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
-        check('CREATE TABLE saves the name and that it was empty', made.record?.kind === 'create' && made.record.expectRows === 0);
-        undoIt(made.record);
-        check('undo drops it', !has('table', 'notes'));
+        exec("INSERT INTO notes (body) VALUES ('kept')");
+        const refused = undoIt(made.record);
+        check('a created table that gained rows is not dropped', refused?.restore === 0 && countRows(harness, 'notes') === 1);
 
-        const again = await change('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
-        const writer = own();
-        writer.exec("INSERT INTO notes (body) VALUES ('kept')");
-        writer.close();
-        const refused = undoIt(again.record);
-        check('a created table that gained rows is not dropped', refused?.restore === 0 && /holds 1 row now/.test(refused.reason ?? '') && has('table', 'notes'));
+        const added = await change("INSERT INTO parent (id, name) VALUES (7, 'new')");
+        exec('INSERT INTO child VALUES (70, 7)');
+        const kept = undoIt(added.record);
+        check('undoing an INSERT does not cascade into newer rows', kept?.restore === 0 && countRows(harness, 'child', 'id = 70') === 1 && /depend/.test(kept?.reason ?? ''));
 
-        const index = await change('CREATE INDEX customers_country_idx ON customers (country)');
-        undoIt(index.record);
-        check('CREATE INDEX is undone by dropping it', index.record?.object === 'index' && !has('index', 'customers_country_idx'));
-
-        const setup = own();
-        setup.exec(`
-            DROP TABLE notes;
-            CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
-            CREATE INDEX notes_body ON notes (body);
-            CREATE TABLE note_log (note_id INTEGER);
-            CREATE TRIGGER notes_logged AFTER INSERT ON notes BEGIN INSERT INTO note_log VALUES (new.id); END;
-            INSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b');
-            CREATE VIEW shipped AS SELECT * FROM orders WHERE status = 'shipped';
-        `);
-        setup.close();
-
-        const dropped = await change('DROP TABLE notes');
-        check(
-            'DROP TABLE saves its definition, index, trigger and rows',
-            dropped.record?.kind === 'drop' && dropped.record.definition?.length === 3 && dropped.record.rows.length === 2,
-        );
-        undoIt(dropped.record);
-        check(
-            'undo makes it again with its rows, index and trigger',
-            countRows(harness, 'notes') === 2 && has('index', 'notes_body') && has('trigger', 'notes_logged'),
-        );
-        check("the trigger does not fire on the rows coming back", countRows(harness, 'note_log') === 2);
-
-        const view = await change('DROP VIEW shipped');
-        undoIt(view.record);
-        check('DROP VIEW is undone from its definition', has('view', 'shipped') && countRows(harness, 'shipped') === 2);
-
-        const droppedIndex = await change('DROP INDEX orders_status_idx');
-        undoIt(droppedIndex.record);
-        check('DROP INDEX is undone from its definition', has('index', 'orders_status_idx'));
+        exec('CREATE TABLE big (id INTEGER PRIMARY KEY, v INT); WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM g WHERE i < 6000) INSERT INTO big SELECT i, 0 FROM g');
+        const few = await change('UPDATE big SET v = 1 WHERE id IN (3, 5000)');
+        undoIt(few.record);
+        check('a few rows of a large table', countRows(harness, 'big', 'v = 1') === 0 && few.record?.change?.tables[0].changed.length === 2);
+        const many = await change('UPDATE big SET v = 2');
+        check('more rows than a copy is kept of says so', many.record === null && /5,000/.test(many.reason ?? ''), many.reason ?? '');
 
         const nothing = await change('DROP TABLE IF EXISTS no_such_table');
         check('a DROP IF EXISTS that dropped nothing has nothing to undo', nothing.record === null && nothing.reason === null);
-
-        const altered = await change('ALTER TABLE customers ADD COLUMN phone TEXT');
-        check('ALTER says why it cannot be undone', altered.record === null && /ALTER/.test(altered.reason ?? ''));
-
-        const upsert = await change("INSERT INTO customers (id, email) VALUES (1, 'x@example.com') ON CONFLICT(id) DO UPDATE SET email = excluded.email");
-        check('an upsert says why it cannot be undone', upsert.record === null && /upsert/.test(upsert.reason ?? ''));
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
@@ -1345,9 +1365,155 @@ async function main(): Promise<void> {
         'the vector summary must not swallow JSON stored as text',
     );
 
+    await mysqlChecks();
+
     process.stdout.write('\n');
     process.stdout.write(failures === 0 ? 'self-test passed\n' : `self-test FAILED (${failures})\n`);
     process.exitCode = failures === 0 ? 0 : 1;
+}
+
+/**
+ * The same guarantees against a real MySQL or MariaDB server, when one is
+ * named: `EVAL_MYSQL_URL=mysql://root:pw@127.0.0.1:3306/db npm run mcp:selftest`.
+ */
+async function mysqlChecks(): Promise<void> {
+    const url = process.env.EVAL_MYSQL_URL;
+    process.stdout.write('\nMySQL\n');
+    if (!url) {
+        process.stdout.write('  skip set EVAL_MYSQL_URL to run these against a server\n');
+        return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'litedb-mysql-'));
+    const auditPath = join(dir, 'audit', 'sql-audit.jsonl');
+    const config = { ...loadConfig({ LITEDB_DATABASE_URL: url, LITEDB_POLICY: 'guarded', LITEDB_AUDIT_PATH: auditPath }) };
+    check('a mysql:// URL is MySQL, named without its password', config.dialect === 'mysql' && config.connectionId.startsWith('mysql:') && !config.connectionId.includes(':litedb@'));
+    installAudit(auditPath);
+    const db = await openDatabase(config);
+    const admin = await openDatabase({ ...config, policy: 'unrestricted' });
+    const ctx = nodeToolContext(db, config);
+    const tokenIn = (text: string) => /token: ([0-9a-f-]{36})/.exec(text)?.[1] ?? '';
+    const count = async (sql: string) => Number((await admin.read(sql)).rows[0]?.[0]);
+    const undoLast = async () => {
+        const link = parseLog(readFileSync(auditPath, 'utf8')).filter((e) => e.decision === 'approved').pop()?.undo;
+        const record = link ? parseUndo(readFileSync(join(dirname(auditPath), link), 'utf8')) : null;
+        if (!record) return null;
+        const plan = await planChangeFrom(record, (sql) => admin.read(sql));
+        for (const step of undoSteps(record, plan).steps) {
+            if (step.transaction) await admin.writeAll(step.statements);
+            else for (const sql of step.statements) await admin.write(sql);
+        }
+        return plan;
+    };
+
+    try {
+        for (const sql of [
+            'DROP TABLE IF EXISTS litedb_orders',
+            'DROP TABLE IF EXISTS `litedb customers`',
+            'CREATE TABLE `litedb customers` (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(100) NOT NULL, note TEXT)',
+            'CREATE TABLE litedb_orders (id INT AUTO_INCREMENT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2), INDEX litedb_status (status))',
+            "INSERT INTO `litedb customers` (email, note) VALUES ('ada@example.com', 'C:\\\\data'), ('grace@example.com', NULL)",
+            "INSERT INTO litedb_orders (customer_id, status, total) VALUES (1, 'shipped', 19.99), (1, 'pending', 5.00), (2, 'shipped', 42.50)",
+        ]) {
+            await admin.write(sql);
+        }
+
+        const tables = await db.tableNames();
+        check('tables are listed by bare name in the connection database', tables.includes('litedb_orders') && tables.includes('litedb customers'));
+        const columns = await db.columns('litedb_orders');
+        check('columns and the primary key come from information_schema', columns.find((c) => c.name === 'id')?.isPrimaryKey === true && columns.some((c) => c.type.startsWith('decimal')));
+        check('indexes are read', (await db.indexes('litedb_orders')).some((i) => i.name === 'litedb_status'));
+
+        const readOnly = await openDatabase({ ...config, policy: 'read-only' });
+        const refused = await readOnly.write("UPDATE litedb_orders SET status = 'x'").then(() => null, (e: unknown) => e);
+        await readOnly.close();
+        check(
+            'a read-only server refuses writes',
+            refused instanceof ReadOnlyServerError && (await count("SELECT COUNT(*) FROM litedb_orders WHERE status = 'x'")) === 0,
+        );
+        const sneak = await db.read('CREATE TABLE litedb_escape (id INT)').then(() => true).catch(() => false);
+        check('DDL through read() is refused, though MySQL would commit it on its own', !sneak && (await count("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'litedb_escape'")) === 0);
+
+        const preview = await runQuery(ctx, "DELETE FROM litedb_orders WHERE status = 'shipped'");
+        check('a write is previewed, not run', tokenIn(preview.text) !== '' && (await count("SELECT COUNT(*) FROM litedb_orders WHERE status = 'shipped'")) === 2);
+        check('the preview counts the rows exactly', /2 of/.test(preview.text) || /\b2\b/.test(preview.text));
+        await runApproved(ctx, tokenIn(preview.text));
+        check('approved, it runs', (await count("SELECT COUNT(*) FROM litedb_orders WHERE status = 'shipped'")) === 0);
+        const restored = await undoLast();
+        check('Undo puts the deleted rows back', restored?.restore === 2 && (await count("SELECT COUNT(*) FROM litedb_orders WHERE status = 'shipped'")) === 2);
+
+        await runApproved(ctx, tokenIn((await runQuery(ctx, "UPDATE `litedb customers` SET note = 'D:\\\\new' WHERE id = 1")).text));
+        await undoLast();
+        const note = String((await admin.read('SELECT note FROM `litedb customers` WHERE id = 1')).rows[0]?.[0]);
+        check('Undo of an UPDATE on a quoted table restores a backslash exactly', note === 'C:\\data', note);
+
+        const before = await count('SELECT COUNT(*) FROM `litedb customers`');
+        await runApproved(ctx, tokenIn((await runQuery(ctx, "INSERT INTO `litedb customers` (email) VALUES ('x@example.com'), ('y@example.com')")).text));
+        const inserted = parseLog(readFileSync(auditPath, 'utf8')).filter((e) => e.decision === 'approved').pop();
+        check('a MySQL INSERT is saved with its rows, found by auto-increment key', Boolean(inserted?.undo));
+        await undoLast();
+        check('Undo removes the rows it added', (await count('SELECT COUNT(*) FROM `litedb customers`')) === before);
+
+        const approve = async (sql: string) => runApproved(ctx, tokenIn((await runQuery(ctx, sql)).text));
+        await approve("INSERT INTO `litedb customers` (id, email) VALUES (900, 'a'), (901, 'b')");
+        await admin.write("UPDATE `litedb customers` SET email = 'edited since' WHERE id = 900");
+        const keepEdited = await undoLast();
+        check('undo leaves an inserted row that was edited since', keepEdited?.restore === 1 && keepEdited.skipped === 1);
+        await admin.write('DELETE FROM `litedb customers` WHERE id = 900');
+        const everything = async () => JSON.stringify([await admin.columns('litedb_orders'), (await admin.read('SELECT * FROM litedb_orders ORDER BY id')).rows, (await admin.read('SELECT * FROM `litedb customers` ORDER BY id')).rows]);
+        for (const sql of [
+            "INSERT IGNORE INTO `litedb customers` (id, email) VALUES (1, 'i'), (950, 'j')",
+            'UPDATE litedb_orders o JOIN `litedb customers` c ON c.id = o.customer_id SET o.total = 1, c.note = NULL WHERE c.id = 1',
+            'INSERT INTO litedb_orders (status) SELECT email FROM `litedb customers`',
+            "REPLACE INTO `litedb customers` (id, email) VALUES (1, 'r')",
+            "INSERT INTO `litedb customers` (id, email) VALUES (1, 'z') ON DUPLICATE KEY UPDATE email = VALUES(email)",
+            'TRUNCATE TABLE litedb_orders',
+            "UPDATE litedb_orders SET total = 3; DELETE FROM litedb_orders WHERE id = 1",
+            'ALTER TABLE litedb_orders DROP COLUMN total',
+            'ALTER TABLE litedb_orders MODIFY status VARCHAR(50) NOT NULL',
+            'ALTER TABLE litedb_orders RENAME COLUMN status TO state',
+        ]) {
+            const before = await everything();
+            await approve(sql);
+            const changed = (await everything()) !== before;
+            await undoLast();
+            check(`undone: ${sql}`, changed && (await everything()) === before);
+        }
+        await admin.write("DELETE FROM `litedb customers` WHERE id > 2");
+
+        const mixed = await admin.writeAll(["UPDATE litedb_orders SET total = 0", 'CREATE TABLE litedb_mixed (id INT)']).then(() => null, (e: unknown) => e);
+        check('a transaction with DDL in it is refused before anything runs', mixed instanceof Error && (await count('SELECT COUNT(*) FROM litedb_orders WHERE total = 0')) === 0);
+
+        await admin.write('CREATE TABLE litedb_gen (id INT PRIMARY KEY, n INT, twice INT GENERATED ALWAYS AS (n * 2) STORED)');
+        await admin.write('INSERT INTO litedb_gen (id, n) VALUES (1, 21)');
+        await runApproved(ctx, tokenIn((await runQuery(ctx, 'DELETE FROM litedb_gen WHERE id = 1')).text));
+        await undoLast();
+        check('a row with a generated column comes back', (await count('SELECT twice FROM litedb_gen WHERE id = 1')) === 42);
+
+        for (const hidden of ["SELECT 1 # it's\n; DELETE FROM litedb_orders", 'SELECT 1 /*! ; DELETE FROM litedb_orders */', 'WITH x AS (SELECT 1) DELETE FROM litedb_orders', "SELECT 1 INTO OUTFILE '/tmp/litedb'", 'ANALYZE DELETE FROM litedb_orders']) {
+            const r = await runQuery(ctx, hidden);
+            check(`held for approval: ${JSON.stringify(hidden)}`, /APPROVAL REQUIRED/.test(r.text));
+        }
+        const estimate = await runQuery(ctx, 'UPDATE litedb_orders SET total = 1');
+        check('an UPDATE with no WHERE has a row estimate or a table size', /\d+ rows?|\d+ of/.test(estimate.text), estimate.text);
+
+        await runApproved(ctx, tokenIn((await runQuery(ctx, 'DROP INDEX litedb_status ON litedb_orders')).text));
+        await undoLast();
+        check('DROP INDEX is undone from information_schema', (await db.indexes('litedb_orders')).some((i) => i.name === 'litedb_status'));
+
+        await runApproved(ctx, tokenIn((await runQuery(ctx, 'DROP TABLE litedb_orders')).text));
+        const back = await undoLast();
+        check('DROP TABLE is undone from SHOW CREATE TABLE, with its rows', back?.restore === 1 && (await count('SELECT COUNT(*) FROM litedb_orders')) === 3);
+        check('and its index', (await db.indexes('litedb_orders')).some((i) => i.name === 'litedb_status'));
+    } catch (error) {
+        check('the MySQL checks ran to the end', false, error instanceof Error ? error.message : String(error));
+    } finally {
+        await admin.write('DROP TABLE IF EXISTS litedb_gen').catch(() => undefined);
+        await admin.write('DROP TABLE IF EXISTS litedb_orders').catch(() => undefined);
+        await admin.write('DROP TABLE IF EXISTS `litedb customers`').catch(() => undefined);
+        await db.close().catch(() => undefined);
+        await admin.close().catch(() => undefined);
+        rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 main().catch((error: unknown) => {

@@ -7,16 +7,17 @@ import { recordDecision } from '@/lib/queryGate';
 import { policyFor } from '@/lib/queryGate';
 import { classifyStatement } from '@/lib/sqlClassifier';
 import type { OpenConnection } from './connections';
-import type { UndoCollector } from './undoCapture';
+import type { UndoNote } from '@/lib/undoWrite';
+import type { StatementClassification } from '@/lib/sqlClassifier';
 
 export function auditGridWrite(
     conn: OpenConnection,
     statements: string[],
     outcome: { ok: true; rows?: number } | { ok: false; error: string },
-    undo?: UndoCollector,
+    undo?: { notesFor(statements: StatementClassification[]): Map<StatementClassification, UndoNote> },
 ): void {
     if (statements.length === 0) return;
-    const classified = statements.map((sql) => classifyStatement(sql));
+    const classified = statements.map((sql) => classifyStatement(sql, conn.dialect));
     void recordDecision({
         statements: classified,
         decision: 'allowed',

@@ -66,7 +66,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
                 d.columns,
                 d.rows.map((r) => d.columns.map((c) => r[c])),
                 'insert',
-                { dialect: conn.dialect, table: conn.client.qualified(d.name), quotedColumns: d.columns.map((c) => quoteIdent(c, 'column')) },
+                { dialect: conn.dialect, table: conn.client.qualified(d.name), quotedColumns: d.columns.map((c) => quoteIdent(c, 'column', conn.dialect)) },
               ),
         )
         .join('\n\n') + '\n';

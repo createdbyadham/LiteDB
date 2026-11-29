@@ -6,7 +6,7 @@
 // read-only guard in sqlGuard.ts cannot: what category the statement falls in,
 // *why*, and what it targets.
 //
-// Three traps drive most of the code here. All of them fail open, they make a
+// These traps drive most of the code here. All of them fail open, they make a
 // dangerous statement look safe, so each is handled explicitly:
 //
 //   1. `EXPLAIN ANALYZE DELETE FROM t` actually deletes. In Postgres, ANALYZE
@@ -17,11 +17,24 @@
 //   3. `UPDATE t SET x = (SELECT y FROM z WHERE q)` has no WHERE of its own,
 //      the only WHERE belongs to the subquery. It rewrites every row. A
 //      substring search for "where" calls this bounded; it is not.
+//   4. `WITH x AS (SELECT 1) DELETE FROM t` also leads with WITH, and deletes
+//      at the top level.
+//   5. The engines disagree on where strings and comments end (see
+//      sqlTokenizer.ts), so a classification is made for one dialect. Where
+//      MySQL's sql_mode could change the reading, the worst reading counts.
 //
 // Kept free of browser, Tauri and network imports so the eval harness can
 // exercise it directly.
 
-import { splitStatements, tokenize, type SqlToken } from './sqlTokenizer';
+import type { SqlDialect } from './schemaTypes';
+import {
+    EXECUTABLE_COMMENT,
+    OTHER_MYSQL_READINGS,
+    splitStatements,
+    tokenize,
+    type Reading,
+    type SqlToken,
+} from './sqlTokenizer';
 
 export type StatementKind =
     /** Returns rows, changes nothing. */
@@ -77,6 +90,8 @@ export interface StatementClassification {
     predicate: string | null;
     /** Plain-language justification, shown to the user in the approval dialog. */
     reason: string;
+    /** The dialect it was read as, for whatever reads its tokens again. */
+    dialect?: SqlDialect;
 }
 
 /** Verbs that can begin a statement, used to find the target of an EXPLAIN. */
@@ -98,6 +113,11 @@ const PREDICATE_TERMINATORS = new Set([
 
 /** Noise between a verb and its target: DELETE FROM ONLY "public"."t". */
 const TARGET_SKIP = new Set(['FROM', 'INTO', 'TABLE', 'ONLY', 'IF', 'EXISTS', 'NOT']);
+
+/** More of it in MySQL: UPDATE LOW_PRIORITY IGNORE t. */
+const MYSQL_TARGET_SKIP = new Set([
+    'IGNORE', 'LOW_PRIORITY', 'HIGH_PRIORITY', 'DELAYED', 'QUICK', 'TEMPORARY',
+]);
 
 /** Object keywords after DROP, used only to describe what is being removed. */
 const DROP_OBJECTS = new Set([
@@ -135,11 +155,38 @@ const DROP_LOSES_ROWS = new Set(['TABLE', 'SCHEMA', 'DATABASE']);
 export function losesData(statement: StatementClassification): boolean {
     if (!statement.unbounded) return false;
     if (statement.verb !== 'DROP') return true;
-    const words = tokenize(statement.sql)
+    const words = tokenize(statement.sql, statement.dialect)
         .filter((t) => t.kind === 'word' && t.depth === 0)
         .map((t) => t.value);
     // DROP TABLE, or DROP TEMPORARY TABLE where that is spelled out.
     return words.includes('CASCADE') || words.slice(1, 3).some((w) => DROP_LOSES_ROWS.has(w));
+}
+
+/** MySQL commits what is open before and after these, whatever transaction they are in. */
+const MYSQL_COMMITS = new Set([
+    'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'LOCK', 'UNLOCK', 'GRANT', 'REVOKE',
+    'ANALYZE', 'OPTIMIZE', 'REPAIR',
+]);
+
+/**
+ * Why MySQL cannot run these as all or nothing, or null when it can. A single
+ * statement always can.
+ */
+export function mysqlNotAtomic(sqls: string[]): { statement: number; message: string } | null {
+    if (sqls.length < 2) return null;
+    for (const [statement, sql] of sqls.entries()) {
+        const first = tokenize(sql, 'mysql')[0];
+        if (first?.kind === 'word' && MYSQL_COMMITS.has(first.value)) {
+            return {
+                statement,
+                message: `MySQL commits at ${first.value}, so these statements cannot run as all or nothing. Nothing ran. Run them one at a time, or with Transaction off.`,
+            };
+        }
+        if (first?.kind === 'punct' && first.value === EXECUTABLE_COMMENT) {
+            return { statement, message: 'A /*! comment may commit, so these statements cannot run as all or nothing. Nothing ran.' };
+        }
+    }
+    return null;
 }
 
 /** "a", "a and b", "a, b and c". */
@@ -176,11 +223,16 @@ function extractPredicate(sql: string, tokens: SqlToken[]): string | null {
  * named `Orders` into `ORDERS`, which the row-count preview would then quote
  * into a name that does not exist.
  */
-function extractTarget(sql: string, tokens: SqlToken[], verbIndex: number): string | null {
+function extractTarget(sql: string, tokens: SqlToken[], verbIndex: number, dialect?: SqlDialect): string | null {
     let i = verbIndex + 1;
     while (i < tokens.length) {
         const token = tokens[i];
-        if (token.kind === 'word' && (TARGET_SKIP.has(token.value) || DROP_OBJECTS.has(token.value))) {
+        if (
+            token.kind === 'word' &&
+            (TARGET_SKIP.has(token.value) ||
+                DROP_OBJECTS.has(token.value) ||
+                (dialect === 'mysql' && MYSQL_TARGET_SKIP.has(token.value)))
+        ) {
             i++;
             continue;
         }
@@ -220,13 +272,61 @@ function sliceEnclosingGroup(sql: string, tokens: SqlToken[], index: number): st
  * local to `sql`. Scripts are short and this runs once per execution, not per
  * row.
  */
-export function classifyStatement(sql: string, recursionDepth = 0): StatementClassification {
+export function classifyStatement(sql: string, dialect?: SqlDialect): StatementClassification {
+    const first = { ...classifyReading(sql, { dialect }, 0), dialect };
+    if (dialect !== 'mysql' || !sql.includes('\\')) return first;
+    // A backslash next to a quote means one thing or another by the server's
+    // sql_mode, which can change under the session. The worst reading counts.
+    for (const reading of OTHER_MYSQL_READINGS) {
+        const split = splitStatements(sql, reading);
+        const others = split.map((s) => classifyReading(s.sql, reading, 0));
+        const worse = others.some((o) => KIND_SEVERITY[o.kind] > KIND_SEVERITY[first.kind]);
+        const unbounded = !first.unbounded && others.some((o) => o.unbounded);
+        // A second statement in a string we would send as one is never expected.
+        const hidden = split.length > 1 && first.kind !== 'read';
+        if (worse || unbounded || hidden) {
+            return {
+                ...first,
+                kind: 'unknown',
+                unbounded: true,
+                predicate: null,
+                reason: 'a backslash in a quoted string can end it early on this server, changing what runs',
+            };
+        }
+    }
+    return first;
+}
+
+/** Verbs whose statement starts at `at`, not `FOR UPDATE` or `REPLACE(...)`. */
+function modifiesAt(tokens: SqlToken[], at: number): boolean {
+    const t = tokens[at];
+    if (t.kind !== 'word' || !MODIFYING_VERBS.has(t.value)) return false;
+    const previous = tokens[at - 1];
+    const next = tokens[at + 1];
+    if (t.value === 'REPLACE' && next?.kind === 'punct' && next.value === '(') return false;
+    // FOR UPDATE, FOR NO KEY UPDATE.
+    return !(t.value === 'UPDATE' && previous?.kind === 'word' && ['FOR', 'KEY'].includes(previous.value));
+}
+
+function classifyReading(sql: string, reading: Reading, recursionDepth: number): StatementClassification {
+    const { dialect } = reading;
     const trimmed = sql.trim().replace(/;\s*$/, '').trim();
-    const tokens = tokenize(trimmed);
-    const base = { sql: trimmed, table: null, unbounded: false, predicate: null };
+    const tokens = tokenize(trimmed, reading);
+    const base = { sql: trimmed, table: null, unbounded: false, predicate: null, dialect };
 
     if (!trimmed || tokens.length === 0) {
         return { ...base, kind: 'unknown', verb: '', reason: 'empty statement' };
+    }
+
+    // MySQL runs what is inside /*! ... */, some of it only on some versions.
+    if (tokens.some((t) => t.kind === 'punct' && t.value === EXECUTABLE_COMMENT)) {
+        return {
+            ...base,
+            kind: 'unknown',
+            verb: tokens[0].kind === 'word' ? tokens[0].value : '',
+            unbounded: true,
+            reason: 'MySQL runs what is inside a /*! comment, which LiteDB does not read',
+        };
     }
 
     // A statement whose first token is a quoted identifier, a literal or
@@ -242,29 +342,58 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
         };
     }
 
-    const predicate = extractPredicate(trimmed, tokens);
-    const hasTopLevelWhere = topLevelWhereIndex(tokens) !== -1;
+    // Without a dialect `#` may be MySQL's comment or Postgres's operator. A WHERE that a `#` may hide
+    // is not trusted: `DELETE FROM t # WHERE id = 1` deletes every row on MySQL.
+    const whereAt = topLevelWhereIndex(tokens);
+    const hashHidesWhere =
+        whereAt !== -1 &&
+        tokens.some((t) => {
+            // A `#` after WHERE only shortens the predicate, and the row count
+            // runs on the server, which reads the same comment.
+            if (dialect || t.kind !== 'punct' || t.value !== '#' || t.start > tokens[whereAt].start) return false;
+            const lineEnd = trimmed.indexOf('\n', t.start);
+            return lineEnd === -1 || lineEnd > tokens[whereAt].start;
+        });
+    const predicate = hashHidesWhere ? null : extractPredicate(trimmed, tokens);
+    const hasTopLevelWhere = whereAt !== -1 && !hashHidesWhere;
 
     switch (verb) {
         // `TABLE t` is the Postgres shorthand for `SELECT * FROM t`.
         case 'SELECT':
         case 'VALUES':
-        case 'SHOW':
+        case 'TABLE': {
+            // SELECT ... INTO makes a table in Postgres and can write a file on
+            // the server in MySQL, which a read-only transaction allows.
+            // SELECT INTO can also sit in a parenthesised part, so depth is ignored.
+            const into = dialect === 'sqlite' ? undefined : tokens.find((t, i) => t.kind === 'word' && t.value === 'INTO' && i > 0);
+            if (into) {
+                return { ...base, kind: 'unknown', verb, reason: `${verb} ... INTO writes what it reads somewhere else` };
+            }
+            return { ...base, kind: 'read', verb, predicate, reason: 'reads rows, changes nothing' };
+        }
+
         case 'DESCRIBE':
         case 'DESC':
-        case 'TABLE':
+            // MySQL's other spellings of EXPLAIN.
+            return classifyExplain(trimmed, tokens, reading, recursionDepth);
+
+        case 'SHOW':
             return { ...base, kind: 'read', verb, predicate, reason: 'reads rows, changes nothing' };
 
         case 'EXPLAIN':
-            return classifyExplain(trimmed, tokens, recursionDepth);
+            return classifyExplain(trimmed, tokens, reading, recursionDepth);
 
         case 'ANALYZE':
+            // MariaDB's ANALYZE <statement> runs the statement.
+            if (dialect === 'mysql' && !tokens.some((t, i) => i <= 2 && t.kind === 'word' && t.value === 'TABLE')) {
+                return classifyExplain(trimmed, tokens, reading, recursionDepth);
+            }
             // Bare ANALYZE collects planner statistics. It writes catalog data
             // but no user rows.
             return { ...base, kind: 'ddl', verb, reason: 'refreshes planner statistics' };
 
         case 'WITH':
-            return classifyCte(trimmed, tokens, predicate, recursionDepth);
+            return classifyCte(trimmed, tokens, predicate, reading, recursionDepth);
 
         case 'PRAGMA': {
             const assigns = tokens.some((t) => t.kind === 'punct' && t.value === '=');
@@ -277,7 +406,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
         case 'REPLACE':
         case 'COPY':
         case 'MERGE': {
-            const table = extractTarget(trimmed, tokens, 0);
+            const table = extractTarget(trimmed, tokens, 0, dialect);
             return {
                 ...base,
                 kind: 'write',
@@ -290,7 +419,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
 
         case 'UPDATE':
         case 'DELETE': {
-            const table = extractTarget(trimmed, tokens, 0);
+            const table = extractTarget(trimmed, tokens, 0, dialect);
             const target = table ?? 'the table';
             const action = verb === 'UPDATE' ? 'rewrites' : 'removes';
             if (!hasTopLevelWhere) {
@@ -314,7 +443,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
         }
 
         case 'TRUNCATE': {
-            const table = extractTarget(trimmed, tokens, 0);
+            const table = extractTarget(trimmed, tokens, 0, dialect);
             return {
                 ...base,
                 kind: 'destructive',
@@ -329,7 +458,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
             const object = tokens
                 .find((t) => t.kind === 'word' && DROP_OBJECTS.has(t.value))
                 ?.value.toLowerCase();
-            const table = extractTarget(trimmed, tokens, 0);
+            const table = extractTarget(trimmed, tokens, 0, dialect);
             return {
                 ...base,
                 kind: 'destructive',
@@ -341,7 +470,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
         }
 
         case 'ALTER': {
-            const table = extractTarget(trimmed, tokens, 0);
+            const table = extractTarget(trimmed, tokens, 0, dialect);
             // ALTER TABLE t DROP [COLUMN] c destroys that column's data. A
             // DROP that removes a constraint, a default, NOT NULL, a generated
             // column's expression or an identity loses nothing: every row and
@@ -393,7 +522,7 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
                 ...base,
                 kind: 'ddl',
                 verb,
-                table: extractTarget(trimmed, tokens, 0),
+                table: extractTarget(trimmed, tokens, 0, dialect),
                 reason: 'changes schema or permissions without removing rows',
             };
 
@@ -435,13 +564,14 @@ export function classifyStatement(sql: string, recursionDepth = 0): StatementCla
 function classifyExplain(
     sql: string,
     tokens: SqlToken[],
+    reading: Reading,
     recursionDepth: number,
 ): StatementClassification {
-    const base = { sql, table: null, unbounded: false, predicate: null };
+    const base = { sql, table: null, unbounded: false, predicate: null, dialect: reading.dialect };
     const planOnly: StatementClassification = {
         ...base,
         kind: 'read',
-        verb: 'EXPLAIN',
+        verb: tokens[0].value,
         reason: 'shows the query plan without running it',
     };
 
@@ -453,7 +583,7 @@ function classifyExplain(
     );
     if (innerAt === -1) return planOnly;
 
-    const inner = classifyStatement(sql.slice(tokens[innerAt].start), recursionDepth + 1);
+    const inner = classifyReading(sql.slice(tokens[innerAt].start), reading, recursionDepth + 1);
     return {
         ...inner,
         sql,
@@ -475,25 +605,43 @@ function classifyCte(
     sql: string,
     tokens: SqlToken[],
     predicate: string | null,
+    reading: Reading,
     recursionDepth: number,
 ): StatementClassification {
-    const base = { sql, table: null, unbounded: false, predicate };
+    const base = { sql, table: null, unbounded: false, predicate, dialect: reading.dialect };
 
     if (recursionDepth > 4) {
         return { ...base, kind: 'unknown', verb: 'WITH', reason: 'CTE nested too deeply to classify' };
     }
 
-    const modifyingAt = tokens.findIndex(
-        (t) => t.kind === 'word' && t.depth > 0 && MODIFYING_VERBS.has(t.value),
-    );
+    // The statement after the CTEs, when it is the one that writes.
+    const main = tokens.findIndex((t, i) => i > 0 && t.depth === 0 && modifiesAt(tokens, i));
+    const modifyingAt = tokens.findIndex((t, i) => t.depth > 0 && modifiesAt(tokens, i));
+    if (main !== -1) {
+        const body = classifyReading(sql.slice(tokens[main].start), reading, recursionDepth + 1);
+        // A CTE that writes as well may be the worse of the two.
+        const inCte =
+            modifyingAt === -1
+                ? null
+                : classifyReading(sliceEnclosingGroup(sql, tokens, modifyingAt), reading, recursionDepth + 1);
+        const worst = inCte && KIND_SEVERITY[inCte.kind] > KIND_SEVERITY[body.kind] ? inCte : body;
+        // The predicate reads the CTEs, so it cannot be counted on its own.
+        return { ...worst, sql, verb: 'WITH', predicate: null, reason: `WITH, then: ${worst.reason}` };
+    }
     if (modifyingAt === -1) {
+        const into =
+            reading.dialect !== 'sqlite' && tokens.some((t) => t.kind === 'word' && t.value === 'INTO');
+        if (into) {
+            return { ...base, kind: 'unknown', verb: 'WITH', reason: 'SELECT ... INTO writes what it reads somewhere else' };
+        }
         return { ...base, kind: 'read', verb: 'WITH', reason: 'reads rows, changes nothing' };
     }
 
-    const branch = classifyStatement(
-        sliceEnclosingGroup(sql, tokens, modifyingAt),
-        recursionDepth + 1,
-    );
+    // Several CTEs may write; the worst of them speaks for the statement.
+    const branch = tokens
+        .flatMap((t, i) => (t.depth > 0 && modifiesAt(tokens, i) ? [i] : []))
+        .map((i) => classifyReading(sliceEnclosingGroup(sql, tokens, i), reading, recursionDepth + 1))
+        .reduce((a, b) => (KIND_SEVERITY[b.kind] > KIND_SEVERITY[a.kind] ? b : a));
     return {
         ...branch,
         sql,
@@ -511,8 +659,28 @@ export interface ScriptClassification {
 }
 
 /** Classify every statement in a script and report the worst of them. */
-export function classifyScript(script: string): ScriptClassification {
-    const statements = splitStatements(script).map((s) => classifyStatement(s.sql));
+export function classifyScript(script: string, dialect?: SqlDialect): ScriptClassification {
+    let statements = splitStatements(script, { dialect }).map((s) => classifyStatement(s.sql, dialect));
+
+    // A string that ends elsewhere under another sql_mode can join or split
+    // statements, so the whole script is read again each way.
+    if (dialect === 'mysql' && script.includes('\\')) {
+        const worstOf = (list: StatementClassification[]) => Math.max(-1, ...list.map((s) => KIND_SEVERITY[s.kind]));
+        const here = worstOf(statements);
+        const ambiguous = OTHER_MYSQL_READINGS.some((reading) => {
+            const other = splitStatements(script, reading).map((s) => classifyReading(s.sql, reading, 0));
+            return worstOf(other) > here || (other.some((s) => s.unbounded) && !statements.some((s) => s.unbounded));
+        });
+        if (ambiguous) {
+            statements = statements.map((s) => ({
+                ...s,
+                kind: 'unknown',
+                unbounded: true,
+                predicate: null,
+                reason: 'a backslash in a quoted string can end it early on this server, changing what runs',
+            }));
+        }
+    }
 
     let worst: StatementClassification | null = null;
     for (const statement of statements) {

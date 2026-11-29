@@ -11,7 +11,9 @@
 // Postgres runs on the app's pool, never on the editor's session, with every
 // read in a READ ONLY transaction that is rolled back (src-tauri/src/db).
 
+import { mysqlNotAtomic } from '@/lib/sqlClassifier';
 import {
+    MySqlCatalog,
     PostgresCatalog,
     ReadOnlyServerError,
     SqliteCatalog,
@@ -192,5 +194,47 @@ export class AppPostgresDatabase extends PostgresCatalog {
     async release(): Promise<void> {}
 
     /** The connection is the app's; closing it is the app's to do. */
+    async close(): Promise<void> {}
+}
+
+/**
+ * MySQL or MariaDB, on the app's pool like Postgres. Reads run with `readOnly`,
+ * which Rust turns into transaction_read_only plus a READ ONLY transaction
+ * that is rolled back, so neither a row change nor DDL gets through.
+ */
+export class AppMySqlDatabase extends MySqlCatalog {
+    constructor(
+        private readonly id: string,
+        private readonly writable: boolean,
+    ) {
+        super();
+    }
+
+    private check(): void {
+        if (!this.writable) throw new ReadOnlyServerError('handoff');
+        this.tables = null;
+    }
+
+    async read(sql: string): Promise<QueryResult> {
+        return perStatement(await dbRun(this.id, [sql], READ), 1)[0];
+    }
+
+    async write(sql: string): Promise<QueryResult> {
+        this.check();
+        return perStatement(await dbRun(this.id, [sql], WRITE), 1)[0];
+    }
+
+    async writeAll(sqls: string[], options: WriteAllOptions = {}): Promise<QueryResult[]> {
+        this.check();
+        const refused = mysqlNotAtomic(sqls);
+        if (refused) throw new Error(refused.message);
+        const run = { ...WRITE, transaction: true, maxChanges: options.maxChanges };
+        return perStatement(await dbRun(this.id, sqls, run), sqls.length, options.maxChanges);
+    }
+
+    async flushWrites(): Promise<void> {}
+
+    async release(): Promise<void> {}
+
     async close(): Promise<void> {}
 }

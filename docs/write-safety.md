@@ -143,42 +143,65 @@ bundle.
 
 ## Undo
 
-Every change can be undone from the audit log, whoever made it: an agent, Text
-to SQL, a statement you typed, an edit, insert or delete in the grid, an
-import, or a new table. Just before a change runs, LiteDB saves what it is
-about to change next to the log, and **Undo** on the entry puts it back.
+Every change goes through the same Undo, whoever made it: a statement you
+typed, Star's Text to SQL, an agent over MCP, an edit, insert or delete in the
+grid, an import, or a new table. **Undo** is on the message right after the
+change and on its entry in the Audit tab.
 
-| Change | What is saved | What Undo does |
-| --- | --- | --- |
-| `UPDATE`, `DELETE`, Postgres `TRUNCATE` | The rows it touches (up to 5,000), by primary key or SQLite's rowid. For an UPDATE, also the values it writes. | Puts the old rows and values back. |
-| `INSERT` | SQLite: the new rows' rowids. Postgres: the new rows, returned by the statement. | Deletes the rows it added. |
-| `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW` | The name. | Drops it. A table only while it holds the rows it had just after it was made. |
-| `DROP INDEX`, `DROP VIEW` | The definition. | Makes it again. |
-| `DROP TABLE` on SQLite | The definition, its indexes and triggers, and its rows (up to 5,000). | Makes it again with its rows. The triggers are made after the rows are back, so they do not fire on them. |
-| An import | The rows it added. | Deletes them. Undo on the import's `CREATE TABLE` entry then drops the empty table. |
+It works by comparison. LiteDB looks at every table the change could touch
+just before it and just after it, and keeps the difference. It follows the
+foreign keys that cascade and the tables that triggers name, so an upsert, a
+write inside `WITH`, a script, a cascade and a trigger's side effects are
+undone together. For a change of rows both looks run inside the write's own
+transaction (on Postgres at `REPEATABLE READ` when that transaction is
+LiteDB's own), so someone else's commit in between is not taken for yours. If
+Postgres refuses because someone changed the same row, the write is tried
+again. Every value is saved as the SQL the database itself writes for it, so a
+microsecond, an array or a 30-digit decimal comes back exactly.
 
-In a script, each statement is saved just before it runs, because the rows the
-second statement changes are the rows as the first one left them. A script in
-Transaction mode that fails keeps nothing, since nothing it did stayed.
+| Change | What Undo does |
+| --- | --- |
+| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `MERGE`, upserts, `REPLACE`, `WITH` | Puts every table it touched back, cascades and triggers included. |
+| A script an agent runs | One Undo, on its last change, for all of it. |
+| `CREATE` of a table, index, view, trigger, function, procedure, sequence, type or schema | Drops it. A table only while it holds exactly the rows it had. |
+| `DROP` of those, with `CASCADE` or not | Makes it again with its rows, constraints, indexes and triggers, and what `CASCADE` took along. |
+| `ALTER TABLE`, `CREATE OR REPLACE`, renames | Reverses it, and puts back the values of a dropped or converted column. |
+| An import | Takes its rows out again. |
+| An undo of rows | Does the change again. |
 
-Undo never overwrites newer work. A deleted row whose key has been reused, an
-updated or inserted row someone has changed since, a created table that has
-gained rows, or a dropped name that is in use again, is left alone. The dialog
-says how much it will put back before you confirm, and the undo is itself an
-entry in the log, run through the connection's safety mode.
+Undo never overwrites newer work. A row changed since is left alone, a key used
+again is left alone, and an inserted row that newer rows depend on is not
+deleted from under them. A schema change is undone only if what it changed is
+still as it left it. The dialog says what will be put back before you confirm.
+A change inside a transaction you have open can be undone once you commit it;
+if you roll it back there is nothing left to undo, and it says so.
 
-What it does not cover. The audit entry says which applies: hover **can't undo**.
+What it does not cover. The approval dialog says so **before** you run it, and
+the audit entry says why under **can't undo**:
 
-- A change of more than 5,000 rows, or a dropped SQLite table that held more.
-- `ALTER TABLE`, `GRANT` and `REVOKE`, `CREATE OR REPLACE`, and objects other
-  than tables, views and indexes.
-- `DROP TABLE` on Postgres, which does not give back a table's full
-  definition. Export the table first if you may need it.
-- A Postgres table without a primary key, an INSERT into a SQLite `WITHOUT
-  ROWID` table, a Postgres INSERT fed by a SELECT, upserts and `REPLACE`.
-- A write inside `WITH`, and anything with `CASCADE`.
-- Rows changed by cascades and triggers: only the table the statement named is
-  put back.
+- A change of more than 5,000 rows, or a drop or conversion of a table or
+  column in a table that holds more. A few rows of a table of any size are
+  fine when the statement says which ones: a `WHERE` on that table, listed
+  keys, or new auto-increment keys. A trigger that writes to a table of more
+  than 5,000 rows, and a `DO` or `CALL` in a database that has one, are not.
+- `GRANT`, `REVOKE`, `COMMENT`, row security policies, roles, databases,
+  extensions and domains, a new value in a Postgres enum, moving a table to
+  another schema, a changed generated or identity column, partitioned tables
+  that are dropped, virtual tables, temporary objects, and `PRAGMA`. A table
+  dropped and made again on Postgres does not get its permissions back.
+- On MySQL, another database than the open one. MySQL commits each `CREATE`,
+  `ALTER` and `DROP` by itself, so undoing one takes several steps, and a
+  failure part way is reported as such.
+- What a function writes when a `SELECT` calls it, or through dynamic SQL in a
+  trigger, since the tables are not named where LiteDB can see them. Triggers
+  are switched off while rows go back on SQLite and Postgres (which takes
+  owning the table). MySQL has no way to, so a log its trigger writes gains
+  entries.
 - An editor script of more than 200 statements, which runs in one go.
-- An agent's script of several statements, and an agent's Postgres INSERT,
-  which run exactly as approved and so are not rewritten to return their rows.
+- For a write LiteDB brackets with two looks outside its own transaction (DDL,
+  and a transaction you opened yourself), another program's change to the same
+  table at that moment is taken for part of it. The dialog lists the rows.
+
+A table too large to look at whole, where the statement does not say which rows
+it writes, falls back to saving the rows it names; the dialog then says that
+cascades and triggers are not covered.

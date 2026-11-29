@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { APPROVALS_DIR } from '../../src/lib/agentApproval';
-import { postgresConnectionId, sqliteConnectionId } from '../../src/lib/connectionId';
+import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '../../src/lib/connectionId';
 import {
     HANDOFF_FILENAME,
     HandoffError,
@@ -118,7 +118,7 @@ export function defaultHandoffPath(env: NodeJS.ProcessEnv = process.env): string
 export const NO_DATABASE_MESSAGE =
     'No database configured. Open a database in the LiteDB app, the agent ' +
     'follows whatever is connected, or set LITEDB_SQLITE_PATH to a .sqlite/.db ' +
-    'file, or LITEDB_DATABASE_URL to a postgres:// connection string.';
+    'file, or LITEDB_DATABASE_URL to a postgres:// or mysql:// connection string.';
 
 export const IN_MEMORY_MESSAGE =
     'LiteDB has an in-memory SQLite database open. MCP talks to the file on ' +
@@ -196,6 +196,16 @@ function describePostgres(url: string): string {
     }
 }
 
+/** Host, port and database from a mysql:// URL, for the connection identity. */
+function describeMySql(url: string): string {
+    try {
+        const parsed = new URL(url);
+        return mysqlConnectionId(parsed.hostname || 'localhost', parsed.port || 3306, decodeURIComponent(parsed.pathname.replace(/^\//, '')));
+    } catch {
+        return 'mysql:unparsed';
+    }
+}
+
 function readHandoffFile(path: string) {
     let contents: string;
     try {
@@ -239,9 +249,11 @@ function fromEnv(
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-    const databaseUrl = env.LITEDB_DATABASE_URL?.trim();
-    const sqlitePath = env.LITEDB_SQLITE_PATH?.trim();
-    const envPolicy = parsePolicy(env.LITEDB_POLICY);
+    // A Claude Desktop extension passes a setting left empty as its placeholder.
+    const given = (value: string | undefined) => (value && /^\$\{user_config\.[^}]*\}$/.test(value.trim()) ? undefined : value);
+    const databaseUrl = given(env.LITEDB_DATABASE_URL)?.trim();
+    const sqlitePath = given(env.LITEDB_SQLITE_PATH)?.trim();
+    const envPolicy = parsePolicy(given(env.LITEDB_POLICY));
 
     if (databaseUrl && sqlitePath) {
         throw new ConfigError(
@@ -259,6 +271,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         approvalWaitMs: parseApprovalWait(env.LITEDB_APPROVAL_WAIT_MS),
     };
 
+    if (databaseUrl && /^(mysql|mariadb):\/\//i.test(databaseUrl)) {
+        const url = databaseUrl.replace(/^mariadb:/i, 'mysql:');
+        return fromEnv('mysql', url, describeMySql(url), shared);
+    }
     if (databaseUrl) {
         return fromEnv('postgres', databaseUrl, describePostgres(databaseUrl), shared);
     }

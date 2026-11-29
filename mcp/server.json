@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.createdbyadham/litedb",
+  "title": "LiteDB",
+  "description": "SQLite, PostgreSQL and MySQL for agents: writes are previewed and held for approval.",
+  "repository": { "url": "https://github.com/createdbyadham/LiteDB", "source": "github", "subfolder": "mcp" },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "litedb-mcp",
+      "version": "0.2.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "LITEDB_SQLITE_PATH", "description": "Path to a SQLite file. Leave both unset to follow the database open in the LiteDB app." },
+        { "name": "LITEDB_DATABASE_URL", "description": "postgres://, mysql:// or mariadb:// connection string.", "isSecret": true },
+        { "name": "LITEDB_POLICY", "description": "read-only (the default for these variables), guarded or unrestricted.", "choices": ["read-only", "guarded", "unrestricted"] }
+      ]
+    }
+  ]
+}

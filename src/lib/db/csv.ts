@@ -121,6 +121,9 @@ export function sqlTypeFor(type: InferredType, dialect: SqlDialect): string {
     if (dialect === 'sqlite') {
         return { integer: 'INTEGER', real: 'REAL', boolean: 'INTEGER', date: 'TEXT', timestamp: 'TEXT', text: 'TEXT' }[type];
     }
+    if (dialect === 'mysql') {
+        return { integer: 'BIGINT', real: 'DOUBLE', boolean: 'BOOLEAN', date: 'DATE', timestamp: 'DATETIME', text: 'TEXT' }[type];
+    }
     return {
         integer: 'bigint',
         real: 'double precision',

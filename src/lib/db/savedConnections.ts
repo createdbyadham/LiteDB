@@ -44,7 +44,7 @@ export interface SavedConnection {
     color: string | null;
     /** Opens read-only by default, with a red title bar while it is on screen. */
     production: boolean;
-    kind: 'sqlite' | 'postgres';
+    kind: 'sqlite' | 'postgres' | 'mysql';
     /** SQLite: the file. */
     path?: string;
     host?: string;

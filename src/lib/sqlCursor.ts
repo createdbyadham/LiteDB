@@ -5,6 +5,7 @@
 //
 // Free of browser and Tauri imports so the self-test can run it.
 
+import type { SqlDialect } from './schemaTypes';
 import { splitStatements } from './sqlTokenizer';
 
 export interface StatementRange {
@@ -15,16 +16,16 @@ export interface StatementRange {
     sql: string;
 }
 
-export function statementRanges(script: string): StatementRange[] {
-    return splitStatements(script).map((s) => ({ from: s.start, to: s.start + s.sql.length, sql: s.sql }));
+export function statementRanges(script: string, dialect?: SqlDialect): StatementRange[] {
+    return splitStatements(script, { dialect }).map((s) => ({ from: s.start, to: s.start + s.sql.length, sql: s.sql }));
 }
 
 /**
  * The statement containing `offset`, or the one just before it when the
  * cursor sits after a `;` or in the blank lines between statements.
  */
-export function statementAt(script: string, offset: number): StatementRange | null {
-    const ranges = statementRanges(script);
+export function statementAt(script: string, offset: number, dialect?: SqlDialect): StatementRange | null {
+    const ranges = statementRanges(script, dialect);
     if (ranges.length === 0) return null;
     let previous: StatementRange | null = null;
     for (const range of ranges) {
@@ -49,9 +50,9 @@ export interface Placement {
  * statement's `;`, as a statement of its own: nothing already there is split
  * or replaced, and a `;` is added wherever two statements would run together.
  */
-export function placeAfterStatement(script: string, offset: number, sql: string): Placement {
+export function placeAfterStatement(script: string, offset: number, sql: string, dialect?: SqlDialect): Placement {
     if (!script.trim()) return { from: 0, to: script.length, insert: sql, start: 0 };
-    const current = statementAt(script, offset);
+    const current = statementAt(script, offset, dialect);
     let at = current ? current.to : script.length;
     let probe = at;
     while (probe < script.length && /\s/.test(script[probe])) probe++;

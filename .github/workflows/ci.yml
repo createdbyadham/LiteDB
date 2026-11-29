@@ -147,8 +147,68 @@ jobs:
       - name: Build the distributable
         run: npm run mcp:build
 
+      # Starts the bundle with no node_modules and calls it.
+      - name: Build the Claude Desktop extension
+        run: npm run mcp:mcpb
+
+      - name: Validate its manifest
+        run: npx --yes @anthropic-ai/mcpb@2.1.2 validate packaging/mcpb/manifest.json
+
+  mysql:
+    name: MySQL (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: 'mysql:8.4', client: mysqladmin }
+          - { image: 'mariadb:10.6', client: mariadb-admin }
+          - { image: 'mariadb:11.4', client: mariadb-admin }
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: litedb
+          MYSQL_DATABASE: litedb
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "${{ matrix.client }} ping -h 127.0.0.1 -plitedb"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      EVAL_MYSQL_URL: mysql://root:litedb@127.0.0.1:3306/litedb
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Agents and Undo against the server
+        run: npm run mcp:selftest
+
+      - name: Grid client against the server
+        run: npm run test:unit
+
   rust:
     runs-on: ubuntu-22.04
+    services:
+      db:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: litedb
+          MYSQL_DATABASE: litedb
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -plitedb"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      EVAL_MYSQL_URL: mysql://root:litedb@127.0.0.1:3306/litedb
     defaults:
       run:
         working-directory: src-tauri

@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import { serializeUndo, UNDO_FOLDER } from '../../src/lib/undoWrite';
 import type { Database } from './catalog';
-import { captureUndo, type PreparedUndo, type UndoWriter } from './undoCapture';
+import { captureUndo, type CaptureResult, type UndoWriter } from './undoCapture';
 
 export type { PreparedUndo } from './undoCapture';
 
@@ -22,9 +22,9 @@ export function fileUndoWriter(auditPath: string): UndoWriter {
 
 export function prepareUndo(
     db: Database,
-    statement: StatementClassification,
+    statements: StatementClassification[],
     connectionId: string,
     auditPath: string,
-): Promise<PreparedUndo | null> {
-    return captureUndo(db, statement, connectionId, fileUndoWriter(auditPath));
+): Promise<CaptureResult> {
+    return captureUndo(db, statements, connectionId, fileUndoWriter(auditPath));
 }

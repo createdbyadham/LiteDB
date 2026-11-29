@@ -64,7 +64,7 @@ interface StatusBarProps {
 function engineLabel(conn: OpenConnection): string {
   if (conn.dataFile) return `${dataFileKind(conn.detail) ?? 'File'}, read-only copy`;
   const version = conn.info.serverVersion.split(' ')[0];
-  const name = conn.dialect === 'postgres' ? 'PostgreSQL' : 'SQLite';
+  const name = conn.dialect === 'postgres' ? 'PostgreSQL' : conn.dialect === 'mysql' ? (conn.info.engine === 'mariadb' ? 'MariaDB' : 'MySQL') : 'SQLite';
   return version ? `${name} ${version}` : name;
 }
 
@@ -112,7 +112,7 @@ const StatusBar = ({ conn, tableCount = 0 }: StatusBarProps) => {
         </div>
         <div className="h-3 w-px bg-border" />
         <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground" title={conn.detail}>
-          {conn.dialect === 'postgres' ? (
+          {conn.dialect !== 'sqlite' ? (
             <Server className="w-3 h-3 shrink-0" />
           ) : conn.dataFile ? (
             <FileSpreadsheet className="w-3 h-3 shrink-0" />
@@ -240,7 +240,7 @@ const StatusBar = ({ conn, tableCount = 0 }: StatusBarProps) => {
                       No approval, no row counts. <code className="font-mono">DROP TABLE</code> and{' '}
                       <code className="font-mono">DELETE</code> without a <code className="font-mono">WHERE</code> just run.
                     </li>
-                    <li>Nothing here can be undone.</li>
+                    <li>Undo in the Audit tab is all that can put a change back, and it does not cover everything.</li>
                   </ul>
                   <p className="text-muted-foreground">
                     The audit log still records everything, and is the only record you will have. Use it on a database you can afford to lose.

@@ -16,7 +16,7 @@
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { ServerConfig } from './config';
-import { PostgresCatalog, ReadOnlyServerError, SqliteCatalog, type Database, type QueryResult } from './catalog';
+import { MySqlCatalog, PostgresCatalog, ReadOnlyServerError, SqliteCatalog, type Database, type QueryResult } from './catalog';
 
 export * from './catalog';
 
@@ -274,6 +274,61 @@ class PostgresDatabase extends PostgresCatalog {
 }
 
 /**
+ * MySQL or MariaDB through mysql2. Reads run with the session's
+ * transaction_read_only on, inside a READ ONLY transaction that is rolled
+ * back: read-only mode refuses DDL as well, which matters because MySQL
+ * commits DDL on its own, outside any transaction. mysql2 sends one statement
+ * per call (multipleStatements is off), so a read cannot carry a write along.
+ */
+class MySqlDatabase extends MySqlCatalog {
+    constructor(
+        private readonly conn: any,
+        private readonly writable: boolean,
+        private readonly source: 'env' | 'handoff' = 'env',
+    ) {
+        super();
+    }
+
+    private shape(result: any, fields: any): QueryResult {
+        if (Array.isArray(result)) {
+            return {
+                columns: ((fields ?? []) as any[]).map((f) => String(f.name)),
+                rows: result as unknown[][],
+                rowsAffected: 0,
+            };
+        }
+        return { columns: [], rows: [], rowsAffected: Number(result?.affectedRows ?? 0) };
+    }
+
+    async read(sql: string): Promise<QueryResult> {
+        await this.conn.query('SET SESSION TRANSACTION READ ONLY');
+        await this.conn.query('START TRANSACTION READ ONLY');
+        try {
+            const [result, fields] = await this.conn.query({ sql, rowsAsArray: true });
+            return this.shape(result, fields);
+        } finally {
+            await this.conn.query('ROLLBACK').catch(() => undefined);
+            await this.conn.query('SET SESSION TRANSACTION READ WRITE').catch(() => undefined);
+        }
+    }
+
+    async write(sql: string): Promise<QueryResult> {
+        if (!this.writable) throw new ReadOnlyServerError(this.source);
+        this.tables = null;
+        const [result, fields] = await this.conn.query({ sql, rowsAsArray: true });
+        return this.shape(result, fields);
+    }
+
+    async flushWrites(): Promise<void> {}
+
+    async release(): Promise<void> {}
+
+    async close(): Promise<void> {
+        await this.conn.end();
+    }
+}
+
+/**
  * A refused connection to `localhost` tries ::1 and 127.0.0.1 and rejects with
  * an AggregateError whose own message is empty, which reached the agent as a
  * blank error. Name the server (never the password) and the real causes.
@@ -308,6 +363,34 @@ export async function openDatabase(config: ServerConfig): Promise<Database> {
 
     if (config.dialect === 'sqlite') {
         return new SqliteDatabase(config.target, writable, config.source);
+    }
+
+    if (config.dialect === 'mysql') {
+        let mysql: any;
+        try {
+            mysql = await import('mysql2/promise');
+        } catch {
+            throw new Error("Connecting to MySQL needs the 'mysql2' package. Run: npm install mysql2");
+        }
+        const createConnection = mysql.createConnection ?? mysql.default?.createConnection;
+        let conn: any;
+        try {
+            conn = await createConnection({
+                uri: config.target,
+                // Values as the app shows them: exact decimals and big integers as
+                // text, dates as the server writes them.
+                supportBigNumbers: true,
+                bigNumberStrings: true,
+                decimalNumbers: false,
+                dateStrings: true,
+                multipleStatements: false,
+            });
+            // Literals written for undo double a backslash, as the app does.
+            await conn.query("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+        } catch (error) {
+            throw new Error(postgresConnectFailure(config.target, error).replace(/Postgres/g, 'MySQL'));
+        }
+        return new MySqlDatabase(conn, writable, config.source);
     }
 
     let pg: any;

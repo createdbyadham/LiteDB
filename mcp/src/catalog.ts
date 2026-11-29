@@ -5,6 +5,7 @@
 // npm server, which runs them through node:sqlite and pg (db.ts), and the
 // desktop app, which serves the same tools over its own connection.
 
+import { mysqlNotAtomic } from '../../src/lib/sqlClassifier';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 
 export interface QueryResult {
@@ -436,5 +437,125 @@ export abstract class PostgresCatalog implements Database {
 
     quote(identifier: string): string {
         return quoteIdent(identifier);
+    }
+}
+
+/** MySQL quotes names with backticks; double quotes are strings there. */
+export function quoteMySqlIdent(identifier: string): string {
+    return `\`${identifier.replace(/`/g, '``')}\``;
+}
+
+/** A MySQL string literal: quotes doubled, backslashes doubled. */
+function mysqlLiteral(text: string): string {
+    return `'${text.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+}
+
+const MYSQL_SYSTEM_SCHEMAS = "('mysql', 'information_schema', 'performance_schema', 'sys')";
+
+/**
+ * MySQL's and MariaDB's catalog, over whatever runs the SQL. Every database
+ * the user can see is listed; one in the connection's own database keeps its
+ * bare name, elsewhere it is `database.table`, as in the app's sidebar.
+ */
+export abstract class MySqlCatalog implements Database {
+    readonly dialect: SqlDialect = 'mysql';
+    protected tables: { names: string[]; at: number } | null = null;
+    protected locations = new Map<string, { schema: string; table: string }>();
+
+    abstract read(sql: string): Promise<QueryResult>;
+    abstract write(sql: string): Promise<QueryResult>;
+    abstract flushWrites(): Promise<void>;
+    abstract release(): Promise<void>;
+    abstract close(): Promise<void>;
+
+    async writeAll(sqls: string[], options?: WriteAllOptions): Promise<QueryResult[]> {
+        const refused = mysqlNotAtomic(sqls);
+        if (refused) throw new Error(refused.message);
+        return inTransaction((sql) => this.write(sql), sqls, options);
+    }
+
+    async tableNames(): Promise<string[]> {
+        const now = Date.now();
+        if (this.tables && now - this.tables.at < TABLE_CACHE_MS) return this.tables.names;
+        const { rows } = await this.read(
+            `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_SCHEMA = DATABASE() AS in_default
+             FROM information_schema.TABLES
+             WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ${MYSQL_SYSTEM_SCHEMAS}
+             ORDER BY in_default DESC, TABLE_SCHEMA, TABLE_NAME`,
+        );
+        this.locations.clear();
+        const names = rows.map((r) => {
+            const schema = String(r[0]);
+            const table = String(r[1]);
+            const name = Number(r[2]) === 1 ? table : `${schema}.${table}`;
+            this.locations.set(name, { schema, table });
+            return name;
+        });
+        this.tables = { names, at: now };
+        return names;
+    }
+
+    async resolveTable(name: string): Promise<string> {
+        return resolveAgainst(name, await this.tableNames());
+    }
+
+    private async where(table: string, schemaColumn = 'TABLE_SCHEMA', tableColumn = 'TABLE_NAME'): Promise<string> {
+        const resolved = await this.resolveTable(table);
+        const loc = this.locations.get(resolved) ?? { schema: '', table: resolved };
+        const schemaTest = loc.schema ? `${schemaColumn} = ${mysqlLiteral(loc.schema)}` : `${schemaColumn} = DATABASE()`;
+        return `${schemaTest} AND ${tableColumn} = ${mysqlLiteral(loc.table)}`;
+    }
+
+    async columns(table: string): Promise<ColumnInfo[]> {
+        const { rows } = await this.read(
+            `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY
+             FROM information_schema.COLUMNS WHERE ${await this.where(table)} ORDER BY ORDINAL_POSITION`,
+        );
+        return rows.map((r) => ({
+            name: String(r[0]),
+            type: String(r[1] ?? ''),
+            isNotNull: r[2] === 'NO',
+            defaultValue: r[3] === null || r[3] === undefined ? null : String(r[3]),
+            isPrimaryKey: r[4] === 'PRI',
+        }));
+    }
+
+    async foreignKeys(table: string): Promise<ForeignKeyInfo[]> {
+        const { rows } = await this.read(
+            `SELECT COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+             FROM information_schema.KEY_COLUMN_USAGE
+             WHERE ${await this.where(table)} AND REFERENCED_TABLE_NAME IS NOT NULL
+             ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION`,
+        );
+        await this.tableNames();
+        return rows.map((r) => {
+            const schema = String(r[1]);
+            const target = String(r[2]);
+            const listed = [...this.locations].find(([, loc]) => loc.schema === schema && loc.table === target)?.[0];
+            return { column: String(r[0]), referencesTable: listed ?? `${schema}.${target}`, referencesColumn: String(r[3]) };
+        });
+    }
+
+    async indexes(table: string): Promise<IndexInfo[]> {
+        const { rows } = await this.read(
+            `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS
+             WHERE ${await this.where(table)} ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
+        );
+        const byName = new Map<string, IndexInfo>();
+        for (const r of rows) {
+            const name = String(r[0]);
+            const index = byName.get(name) ?? { name, unique: Number(r[1]) === 0, columns: [] };
+            index.columns.push(r[2] === null ? '(expression)' : String(r[2]));
+            byName.set(name, index);
+        }
+        return [...byName.values()];
+    }
+
+    async hasPgVector(): Promise<boolean> {
+        return false;
+    }
+
+    quote(identifier: string): string {
+        return quoteMySqlIdent(identifier);
     }
 }
