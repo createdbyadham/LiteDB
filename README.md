@@ -28,18 +28,18 @@ If this would make you trust an agent with your database, a ⭐ helps others fin
 ## Install
 
 - **macOS:** `brew install --cask createdbyadham/tap/litedb`, or download the
-  [Apple silicon](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_aarch64.dmg)
-  or [Intel](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_x64.dmg)
+  [Apple silicon](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_aarch64.dmg)
+  or [Intel](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_x64.dmg)
   .dmg. Signed and notarized by Apple.
 - **Windows:** Scoop (below), `winget install AdhamEhab.LiteDB` once its winget
   listing is approved, or download the
-  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_x64-setup.exe)
-  or [.msi](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_x64_en-US.msi).
+  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_x64-setup.exe)
+  or [.msi](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_x64_en-US.msi).
   The installers are not code-signed yet, so SmartScreen may warn: choose
   **More info**, then **Run anyway**.
-- **Linux:** [AppImage](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_amd64.AppImage),
-  [.deb](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB_2.7.0_amd64.deb)
-  or [.rpm](https://github.com/createdbyadham/LiteDB/releases/download/v2.7.0/LiteDB-2.7.0-1.x86_64.rpm).
+- **Linux:** [AppImage](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_amd64.AppImage),
+  [.deb](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB_2.8.0_amd64.deb)
+  or [.rpm](https://github.com/createdbyadham/LiteDB/releases/download/v2.8.0/LiteDB-2.8.0-1.x86_64.rpm).
 
 ```powershell
 scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket
