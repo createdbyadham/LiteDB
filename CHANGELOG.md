@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-11-29
+
 ### Security
 
 - **A write after `WITH` ran without asking.** `WITH x AS (SELECT 1) DELETE FROM t` was taken for a read on SQLite and Postgres. The editor ran it without approval, on a read-only or production connection too, and so did Text to SQL's output in the modes that run reads. It is now gated by the write it contains, and every writing CTE is looked at, not only the first. Agents' reads were and are also refused by the engine's read-only connection or transaction.
@@ -223,6 +225,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Download badge and release links updated to v2.1.0
 
+[2.8.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.8.0
 [2.7.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.7.0
 [2.6.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.6.2
 [2.6.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.6.1
