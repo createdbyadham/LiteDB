@@ -152,7 +152,7 @@ jobs:
         run: npm run mcp:mcpb
 
       - name: Validate its manifest
-        run: npx --yes @anthropic-ai/mcpb@2.1.2 validate packaging/mcpb/manifest.json
+        run: npx --yes @anthropic-ai/mcpb@2.1.2 validate mcp/dist-mcpb/manifest.json
 
   mysql:
     name: MySQL (${{ matrix.image }})
