@@ -222,6 +222,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       return true;
     } catch (error) {
       reportError('Row not updated', error);
+      // Show what is there now: someone else's value, or the row gone.
+      setDataVersion((v) => v + 1);
       return false;
     }
   };

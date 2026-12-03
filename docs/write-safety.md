@@ -96,6 +96,13 @@ better one: how many rows, out of how many.
   `DELETE` reports "affects every row", not a number the probe never reached.
 - **Everything else gets the planner's estimate**, via `EXPLAIN`, never
   `EXPLAIN ANALYZE`, for the reason above.
+- **What you approve is what runs.** When the rows were counted exactly, the
+  write is held to that count as it runs. If the data changed in between and
+  it would change more rows, it is rolled back, nothing changed, and it asks
+  again with the new count. Fewer rows go through: a row someone else already
+  deleted is not one more change. Nothing is locked while the dialog waits.
+  Inside a transaction you opened yourself, the count is reported and the
+  commit is yours.
 - **Typed confirmation is rationed** to statements that destroy data with no
   predicate bounding them. Requiring it for every write would train the habit
   of typing the word without reading the sentence above it.

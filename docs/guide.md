@@ -62,7 +62,11 @@ read-only asks first. The modes are described in
   JSON or INSERT statements.
 
 Edits in the grid follow the connection's safety mode: in read-only they are
-refused. Every change goes in the audit log, and **Undo** there puts it back
+refused. A row is named by its whole primary key, composite or not. A
+table without one is named by its rowid in SQLite and the row's physical
+address in Postgres; in MySQL it is edited in the SQL editor. Saving writes only the cells you
+changed, and only while they still hold what you saw: if someone else changed
+one since, nothing is saved and the grid shows their value. Every change goes in the audit log, and **Undo** there puts it back
 ([what Undo covers](write-safety.md#undo)).
 
 ## The SQL editor

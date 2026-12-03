@@ -63,6 +63,11 @@ export function rowsToObjects(result: StatementResult): RowData[] {
     });
 }
 
+/** A value read from the database that compares exactly when written back as a literal. */
+export function isComparable(value: unknown): value is string | number | bigint | boolean | null {
+    return value === null || ['string', 'number', 'bigint', 'boolean'].includes(typeof value);
+}
+
 export abstract class DbClient {
     abstract readonly dialect: SqlDialect;
     /** Every table and view, refreshed by `refreshTables`. */
@@ -96,6 +101,16 @@ export abstract class DbClient {
     protected abstract containsExpr(column: string, pattern: string): string;
     /** How a column is selected for display (pgvector needs a cast). */
     protected abstract selectExpr(column: ColumnInfo): string;
+    /**
+     * A condition that holds while a column still has the value the grid read,
+     * or null when that value cannot be compared reliably (a blob, an object).
+     * It may let a change through, never refuse an edit nobody else made.
+     */
+    protected unchangedExpr(column: ColumnInfo, value: unknown): string | null {
+        // SQLite: `IS` is equality that treats two NULLs as equal.
+        if (!isComparable(value)) return null;
+        return `${quoteIdent(column.name, 'column', this.dialect)} IS ${sqlLiteral(value, this.dialect)}`;
+    }
     /** A row count that may be estimated when the table is large. */
     protected async countRows(from: string, where: string): Promise<{ total: number; estimated: boolean }> {
         const result = await this.query(`SELECT COUNT(*) FROM ${from}${where}`);
@@ -303,12 +318,28 @@ export abstract class DbClient {
         );
         if (changed.length === 0) return null;
         const set = changed.map(([column, value]) => `${quoteIdent(column, 'column', this.dialect)} = ${sqlLiteral(value, this.dialect)}`).join(', ');
-        const sql = `UPDATE ${this.qualified(table)} SET ${set} WHERE ${this.keyWhere(keyColumns, oldRow)}`;
+        const where = this.keyWhere(keyColumns, oldRow);
+        // Each edited cell must still hold what it held when the grid read it,
+        // so saving never overwrites a value someone else wrote meanwhile.
+        const columns = await this.getColumns(table);
+        const unchanged = changed
+            .map(([name]) => {
+                const column = columns.find((c) => c.name === name);
+                return column ? this.unchangedExpr(column, oldRow[name]) : null;
+            })
+            .filter((condition): condition is string => condition !== null);
+        const sql = `UPDATE ${this.qualified(table)} SET ${set} WHERE ${[where, ...unchanged].join(' AND ')}`;
         const prepared = await undo?.prepare(sql, { around: true });
         const response = await this.runRowWrites([sql], 1, prepared);
         const affected = response.results[response.results.length - 1]?.rowsAffected ?? 0;
         if (affected === 0) {
             prepared?.dropped();
+            if (unchanged.length > 0 && keyColumns.length > 0) {
+                const still = await this.query(`SELECT 1 FROM ${this.qualified(table)} WHERE ${where}`).catch(() => null);
+                if (still && still.rows.length > 0) {
+                    throw new Error('Not saved: someone else changed this value since you opened it. The grid now shows theirs.');
+                }
+            }
             throw new Error('The row no longer exists. It may have been changed or deleted elsewhere.');
         }
         if (!prepared?.around) await prepared?.saved();

@@ -31,6 +31,7 @@ import { canValidate, validateScript } from '@/lib/sqlValidator';
 import { classifyStatement, losesData, type StatementClassification } from '@/lib/sqlClassifier';
 import { UndoCollector, undoRefusal } from '@/lib/db/undoCapture';
 import { runScriptWithUndo, UNDO_MAX_STATEMENTS, countsRows, statementOutcomes, type StatementOutcome } from '@/lib/db/runWithUndo';
+import { countedRows } from '../../../mcp/src/directWrites';
 import type { AuditDecision, AuditOutcome } from '@/lib/auditLog';
 import { placeAfterStatement, statementAt, statementRanges, type StatementRange } from '@/lib/sqlCursor';
 import { completionName } from '@/lib/types';
@@ -379,6 +380,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     writes: boolean[],
     ranges: StatementRange[] | null,
     undo?: UndoCollector,
+    maxChanges?: (number | null)[],
   ): Promise<{ success: boolean; errors: string[]; failedStatement: number | null; outcomes: StatementOutcome[] }> => {
     const statements = classified.map((s) => s.sql);
     // A CREATE or a BEGIN changes no rows, so a count of them would only say 0.
@@ -410,6 +412,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               base: { session: true, queryId, maxRows: rowLimit ?? undefined },
               stopAtLimit: rowLimit !== null,
               inTransaction: conn.inTransaction,
+              maxChanges,
             },
             undo,
           )
@@ -516,7 +519,9 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     const started = performance.now();
     const writes = decision.statements.map((s) => s.kind !== 'read');
     const undo = new UndoCollector(conn, { session: true, inTransaction: conn.inTransaction });
-    const result = await executeScript(decision.statements, writes, ranges, undo);
+    // What the dialog counted is what may change: more, and the data changed since.
+    const approvedRows = impact.length > 0 ? decision.statements.map((s) => (s.kind === 'read' ? null : countedRows([s], impact))) : undefined;
+    const result = await executeScript(decision.statements, writes, ranges, undo, approvedRows);
     const outcomeKind: AuditOutcome = result.success ? 'ok' : 'error';
 
     if (result.success) {

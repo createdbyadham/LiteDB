@@ -770,6 +770,23 @@ async function main(): Promise<void> {
         };
         const undoIt = () => applyUndo(harness.dbPath, lastUndo());
 
+        {
+            // Approved for 1 row; by the time it runs, a second one matches.
+            const stale = tokenIn((await runQuery(ctx, "UPDATE orders SET total = 99 WHERE status = 'pending'")).text);
+            const other = new DatabaseSync(harness.dbPath);
+            other.exec("INSERT INTO orders (id, customer_id, status, total) VALUES (50, 1, 'pending', 1)");
+            const refused = await runApproved(ctx, stale);
+            check(
+                'an approved write that would now change more rows than approved is rolled back',
+                refused.isError === true && /changed after it was approved/.test(refused.text) && countRows(harness, 'orders', 'total = 99') === 0,
+                refused.text,
+            );
+            other.exec('DELETE FROM orders WHERE id = 50');
+            other.close();
+            const fine = await approve("UPDATE orders SET total = 5.00 WHERE status = 'pending'");
+            check('one that matches what was approved runs', fine.text.startsWith('Executed.'), fine.text);
+        }
+
         await approve("DELETE FROM orders WHERE status = 'shipped'");
         const deleted = lastUndo();
         check('a DELETE saves the rows it removed', deleted?.kind === 'change' && deleted.change?.tables.find((t) => t.name === '"orders"')?.removed.length === 2);

@@ -68,6 +68,28 @@ function askingReason(statement: StatementClassification): string {
     return statement.verb === 'WITH' ? 'a write inside WITH always asks' : `${statement.verb} always asks`;
 }
 
+/**
+ * How many rows these statements change, counted before they run, or null
+ * when any of them cannot be counted exactly (schema changes, a write with no
+ * WHERE, an upsert, an INSERT fed by a SELECT). An approved write is held to
+ * this: if the data changed after the approval and it would change more, it
+ * is rolled back and asks again.
+ */
+export function countedRows(statements: StatementClassification[], estimates: ImpactEstimate[]): number | null {
+    let rows = 0;
+    for (const statement of statements) {
+        if (statement.kind === 'read') continue;
+        if (statement.kind !== 'write' || !COUNTABLE.has(statement.verb) || overwrites(statement.sql, statement.dialect)) return null;
+        const counted =
+            statement.verb === 'INSERT'
+                ? insertedRows(statement.sql, statement.dialect)
+                : (estimates.find((e) => e.statement === statement)?.exactRows ?? null);
+        if (counted === null) return null;
+        rows += counted;
+    }
+    return rows;
+}
+
 /** Whether a write the policy would hold for approval may run now instead, and why not. */
 export function directVerdict(
     decision: GateDecision,

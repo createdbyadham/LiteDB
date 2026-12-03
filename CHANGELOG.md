@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A grid edit could overwrite someone else's change.** Saving a cell wrote your value whatever the cell held by then, so a value another person or an agent wrote after you opened the row was lost. The save now goes through only while each edited cell still holds what you saw. Otherwise nothing is saved, and the grid shows their value. Other columns were already left alone.
+- **An approved write could change more rows than it showed.** The approval counts the rows before you click Approve, but rows added or changed in between were written too. A write whose rows were counted exactly (an UPDATE or DELETE with a WHERE, an INSERT of listed rows) is now held to that count, in the SQL editor and for agents: if it would change more, it is rolled back and asks again. Nothing is locked while the dialog waits.
+- **Descriptions named only SQLite and PostgreSQL** in the package managers, the bug report form and CONTRIBUTING. They now include MySQL and MariaDB.
+
 ## [2.8.0] - 2026-11-29
 
 ### Security

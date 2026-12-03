@@ -37,7 +37,7 @@ import type { AppAnswer } from '../approvalRequest';
 import * as approvals from '../approvals';
 import { record } from '../audit';
 import { TooManyChangesError, type Database, type QueryResult } from '../catalog';
-import { directVerdict, type DirectWrites } from '../directWrites';
+import { countedRows, directVerdict, type DirectWrites } from '../directWrites';
 import { formatCount, pluralRows, renderTable } from '../render';
 import type { ToolConfig } from '../toolConfig';
 import type { UndoNote } from '../../../src/lib/undoWrite';
@@ -501,7 +501,16 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
     const started = Date.now();
 
     try {
-        const { results, undo } = await runCaptured(ctx.db, captured, decision.statements, () => runApprovedStatements(ctx.db, decision.statements));
+        // Held to the rows the approval showed, when they were counted exactly.
+        const approved = countedRows(decision.statements, estimates);
+        const held = approved === null ? undefined : { maxChanges: approved };
+        const { results, undo } = await runCaptured(
+            ctx.db,
+            captured,
+            decision.statements,
+            (sqls) => (held ? ctx.db.writeAll(sqls, held) : runApprovedStatements(ctx.db, decision.statements)),
+            held,
+        );
         const actualRows = results.reduce((sum, r) => sum + r.rowsAffected, 0);
         const note = await flushNote(ctx.db);
 
@@ -541,6 +550,14 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
             estimatedRows: estimated,
             durationMs: Date.now() - started,
         });
+        if (error instanceof TooManyChangesError) {
+            return {
+                text:
+                    `Not run: the data changed after it was approved. ${message} ` +
+                    'Call query again to preview it as it is now and ask for approval again.',
+                isError: true,
+            };
+        }
         return { text: `Execution failed: ${message}`, isError: true };
     }
 }

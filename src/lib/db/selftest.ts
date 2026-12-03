@@ -899,6 +899,25 @@ async function runnerChecks(): Promise<void> {
     cancel = false;
     failOn = null;
 
+    {
+        const capped = (transaction: boolean, inTransaction: boolean, maxChanges: (number | null)[]) => {
+            calls = [];
+            events = [];
+            open = inTransaction;
+            return runScriptWithUndo(client, script, writes, { transaction, base: { session: true, maxRows: 1000 }, stopAtLimit: true, inTransaction, maxChanges }, collector);
+        };
+        const over = await capped(true, false, [0, null, null]);
+        check(
+            'a write that changes more rows than were approved is rolled back',
+            over.rolledBack && over.errors[0]?.code === 'TooManyChanges' && calls[calls.length - 1] === 'ROLLBACK [1000]' && !calls.some((c) => c.startsWith('INSERT')),
+            JSON.stringify({ calls, errors: over.errors }),
+        );
+        const within = await capped(true, false, [1, null, 2]);
+        check('and one that stays within the count commits', within.errors.length === 0 && calls[calls.length - 1] === 'COMMIT [1000]', JSON.stringify(within.errors));
+        const theirs = await capped(false, true, [0, null, null]);
+        check('inside a transaction you opened, you commit it yourself', theirs.errors.length === 0, JSON.stringify(theirs.errors));
+    }
+
     await run(true, true);
     check('inside a transaction you opened, no BEGIN or COMMIT of its own', calls[0].startsWith('UPDATE') && !calls.some((c) => c.startsWith('COMMIT')));
 }
@@ -970,6 +989,20 @@ async function mysqlClientChecks(): Promise<void> {
         await client.updateRow('litedb grid', row, { ...row, price: '9.50' });
         const after = await client.queryTable('litedb grid', { limit: 50, offset: 0, filters: [{ column: 'price', op: '=', value: '9.50' }] });
         check('an edit lands on its row, by key', after.total === 1 && after.rows[0].id === row.id);
+        const seen = after.rows[0];
+        await conn.query(`UPDATE ${GRID} SET name = 'renamed elsewhere' WHERE id = ?`, [seen.id]);
+        await client.updateRow('litedb grid', seen, { ...seen, price: '8.00' });
+        const both = (await conn.query(`SELECT name, price FROM ${GRID} WHERE id = ?`, [seen.id]))[0] as { name: string; price: string }[];
+        check('an edit keeps what someone else changed in another column', both[0].name === 'renamed elsewhere' && both[0].price === '8.00', JSON.stringify(both));
+        await conn.query(`UPDATE ${GRID} SET price = 7.00 WHERE id = ?`, [seen.id]);
+        const clash = await client.updateRow('litedb grid', { ...seen, price: '8.00' }, { ...seen, price: '6.00' }).then(() => 'saved', (e: Error) => e.message);
+        const kept = (await conn.query(`SELECT price FROM ${GRID} WHERE id = ?`, [seen.id]))[0] as { price: string }[];
+        check('an edit of a value someone else changed since is refused, theirs kept', /someone else changed/.test(clash) && kept[0].price === '7.00', clash);
+        const dated = { ...seen, price: '7.00' };
+        await client.updateRow('litedb grid', dated, { ...dated, born: '1999-12-31' });
+        await client.updateRow('litedb grid', { ...dated, born: '1999-12-31' }, { ...dated, born: '2000-01-01' });
+        const born = (await conn.query(`SELECT CAST(born AS CHAR) AS b FROM ${GRID} WHERE id = ?`, [seen.id]))[0] as { b: string }[];
+        check('a date read back as text compares as unchanged', born[0].b === '2000-01-01', JSON.stringify(born));
         await client.deleteRows('litedb grid', [after.rows[0]]);
         const left = await client.queryTable('litedb grid', { limit: 50, offset: 0 });
         check('a delete removes that row only', left.total === 1 && left.rows[0].name === 'second');

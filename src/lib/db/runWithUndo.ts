@@ -30,6 +30,29 @@ export interface ScriptRunOptions {
     stopAtLimit: boolean;
     /** The editor's session already has a transaction open. */
     inTransaction: boolean;
+    /**
+     * Per statement, the most rows it may change: what the approval dialog
+     * counted. More means the data changed since, and it is rolled back.
+     * Not applied inside a transaction you opened, which you commit yourself.
+     */
+    maxChanges?: (number | null)[];
+}
+
+/** Rows a run's results changed; a rewritten INSERT reports them as returned rows. */
+function changedBy(response: RunResponse, rewritten: boolean): number {
+    return response.results.reduce((n, r) => n + Math.max(r.rowsAffected, rewritten ? r.rows.length : 0), 0);
+}
+
+function tooMany(changed: number, limit: number) {
+    return {
+        statement: 0,
+        message:
+            `Rolled back, nothing changed: the data changed after you approved. This would change ${changed} rows, ` +
+            `more than the ${limit} you approved. Run it again to see the new count.`,
+        code: 'TooManyChanges',
+        cancelled: false,
+        position: null,
+    };
 }
 
 /** The rows a rewritten INSERT returned are LiteDB's, for Undo; the editor shows a count. */
@@ -88,6 +111,7 @@ async function pictured(
     extra: RunOptions,
     inTransaction: boolean,
     send: (sqls: string[], extra?: RunOptions) => Promise<RunResponse>,
+    cap: { limit: number; rewritten: boolean } | null = null,
 ): Promise<RunResponse> {
     const whole: RunOptions = { maxRows: UNDO_MAX_ROWS * 2, stopAtLimit: false };
     const look = (first: string[] = []) => send([...first, ...around.queries], whole);
@@ -101,6 +125,9 @@ async function pictured(
         const before = await look(first);
         if (before.errors.length) return { ...(await back(before)), results: [] };
         const response = await send([sql], extra);
+        if (!response.errors.length && cap && changedBy(response, cap.rewritten) > cap.limit) {
+            response.errors.push(tooMany(changedBy(response, cap.rewritten), cap.limit));
+        }
         if (response.errors.length) {
             const again = !inTransaction && attempt < 4 && response.errors.some((e) => isSerializationFailure(e.message));
             const failed = await back(response);
@@ -164,9 +191,24 @@ export async function runScriptWithUndo(
         const extra: RunOptions = prepared?.rewritten
             ? { maxRows: UNDO_MAX_ROWS + 1 }
             : { stopAtLimit: options.stopAtLimit && statements.length === 1 };
-        const response = prepared?.around
-            ? await pictured(prepared.sql, prepared.around, extra, merged.inTransaction, send)
-            : await send([prepared?.sql ?? statements[i].sql], extra);
+        const limit = open ? null : (options.maxChanges?.[i] ?? null);
+        const rewritten = prepared?.rewritten ?? false;
+        let response: RunResponse;
+        if (prepared?.around) {
+            response = await pictured(prepared.sql, prepared.around, extra, merged.inTransaction, send, limit === null ? null : { limit, rewritten });
+        } else if (limit !== null && !merged.inTransaction) {
+            // Its own transaction, rolled back by the engine past the limit.
+            response = await send([prepared?.sql ?? statements[i].sql], { ...extra, transaction: true, maxChanges: limit });
+            for (const error of response.errors) {
+                if (error.code === 'TooManyChanges') error.message += ' The data changed after you approved. Run it again to see the new count.';
+            }
+        } else {
+            response = await send([prepared?.sql ?? statements[i].sql], extra);
+            // Inside the script's own transaction: the error rolls all of it back below.
+            if (limit !== null && response.errors.length === 0 && changedBy(response, rewritten) > limit) {
+                response.errors.push(tooMany(changedBy(response, rewritten), limit));
+            }
+        }
         if (open && !merged.inTransaction) await undo.transactionEnded(/^(ROLLBACK|ABORT)$/.test(statements[i].verb)).catch(() => undefined);
         for (const result of response.results) {
             merged.results.push({ ...(prepared?.rewritten ? asCount(result) : result), statement: i });

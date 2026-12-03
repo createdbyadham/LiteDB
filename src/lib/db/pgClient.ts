@@ -8,8 +8,8 @@
 
 import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, RowData, TableInfo } from '@/lib/types';
-import { DbClient, rowsToObjects } from './client';
-import { quoteString } from './sqlLiteral';
+import { DbClient, isComparable, rowsToObjects } from './client';
+import { quoteString, sqlLiteral } from './sqlLiteral';
 
 export interface VectorColumnInfo {
     tableName: string;
@@ -341,6 +341,19 @@ export class PgClient extends DbClient {
 
     protected containsExpr(column: string, pattern: string): string {
         return `${column}::text ILIKE ${pattern} ESCAPE '\\'`;
+    }
+
+    protected unchangedExpr(info: ColumnInfo, value: unknown): string | null {
+        if (!isComparable(value)) return null;
+        const column = quoteIdent(info.name, 'column');
+        // A real read back as 0.1 equals 0.1 only once the literal is a real too.
+        if (typeof value === 'number' && /^(real|float4)/i.test(info.type)) {
+            return `${column} IS NOT DISTINCT FROM ${sqlLiteral(value, 'postgres')}::real`;
+        }
+        // Text came back in the server's own rendering (timestamps, json,
+        // arrays), so it is compared as text; json has no = at all.
+        const left = typeof value === 'string' ? `${column}::text` : column;
+        return `${left} IS NOT DISTINCT FROM ${sqlLiteral(value, 'postgres')}`;
     }
 
     protected selectExpr(column: ColumnInfo): string {

@@ -7,7 +7,7 @@
 
 import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, TableInfo } from '@/lib/types';
-import { DbClient } from './client';
+import { DbClient, isComparable } from './client';
 import { sqlLiteral } from './sqlLiteral';
 
 const SYSTEM_SCHEMAS = ['mysql', 'information_schema', 'performance_schema', 'sys'];
@@ -205,6 +205,15 @@ export class MySqlClient extends DbClient {
 
     protected containsExpr(column: string, pattern: string): string {
         return `CAST(${column} AS CHAR) LIKE ${pattern} ESCAPE '\\\\'`;
+    }
+
+    protected unchangedExpr(info: ColumnInfo, value: unknown): string | null {
+        if (!isComparable(value)) return null;
+        const column = quoteIdent(info.name, 'column', 'mysql');
+        // A FLOAT read back as 0.1 is not equal to 0.1 in MySQL: leave fractions out.
+        if (typeof value === 'number' && !Number.isInteger(value)) return null;
+        const left = typeof value === 'string' ? `CAST(${column} AS CHAR)` : column;
+        return `${left} <=> ${sqlLiteral(value, 'mysql')}`;
     }
 
     protected selectExpr(column: ColumnInfo): string {
