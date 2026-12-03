@@ -6,7 +6,7 @@ cask "litedb" do
 
   url "https://github.com/createdbyadham/LiteDB/releases/download/v#{version}/LiteDB_#{version}_#{arch}.dmg"
   name "LiteDB"
-  desc "SQLite and PostgreSQL desktop client"
+  desc "SQLite, PostgreSQL and MySQL desktop client"
   homepage "https://github.com/createdbyadham/LiteDB"
 
   livecheck do

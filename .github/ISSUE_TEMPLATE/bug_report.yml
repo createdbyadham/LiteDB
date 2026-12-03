@@ -54,6 +54,8 @@ body:
       options:
         - SQLite
         - PostgreSQL
+        - MySQL
+        - MariaDB
         - Supabase
         - A CSV, Excel or JSON file
         - Not database specific

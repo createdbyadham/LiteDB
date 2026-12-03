@@ -1,7 +1,7 @@
 pkgname=litedb-bin
 pkgver=2.7.0
 pkgrel=1
-pkgdesc="SQLite and PostgreSQL desktop client"
+pkgdesc="SQLite, PostgreSQL and MySQL desktop client"
 arch=('x86_64')
 url="https://github.com/createdbyadham/LiteDB"
 license=('MIT')
