@@ -682,6 +682,11 @@ export function classifyScript(script: string, dialect?: SqlDialect): ScriptClas
         }
     }
 
+    return summarizeStatements(statements);
+}
+
+/** Statements already classified one by one, with the worst of them. */
+export function summarizeStatements(statements: StatementClassification[]): ScriptClassification {
     let worst: StatementClassification | null = null;
     for (const statement of statements) {
         if (worst === null || KIND_SEVERITY[statement.kind] > KIND_SEVERITY[worst.kind]) {

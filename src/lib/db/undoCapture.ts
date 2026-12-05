@@ -129,6 +129,20 @@ export async function undoRefusal(conn: OpenConnection, statements: StatementCla
     return null;
 }
 
+/**
+ * Why statements that run as one (the structure editor's) could not be
+ * undone together, before they run. Null when they can be.
+ */
+export async function unitUndoRefusal(conn: OpenConnection, statements: StatementClassification[]): Promise<string | null> {
+    if (!inTauri() || statements.length === 0) return null;
+    const write = async () => '';
+    const { undo, reason } = await prepareUndoFor(sourceFor(conn, { readOnly: true }), statements, conn.id, write, { around: true }).catch(() => ({
+        undo: null,
+        reason: null,
+    }));
+    return undo ? (undo.partial ?? null) : reason;
+}
+
 /** Records of changes inside a transaction the user has open, per connection. */
 const uncommitted = new Map<string, string[]>();
 

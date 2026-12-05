@@ -36,6 +36,8 @@ export interface ColumnInfo {
      * SQLite's INTEGER PRIMARY KEY, or a generated column.
      */
     generated?: boolean;
+    /** Computed from other columns (GENERATED ALWAYS AS): never written, not even when copying the table. */
+    computed?: boolean;
 }
 
 /** Every primary-key column, in key order. SQLite numbers them 1..n; pg marks each 1. */
@@ -96,6 +98,8 @@ export function escapeLike(text: string): string {
 
 export interface ForeignKeyInfo {
     id: number;
+    /** The constraint's name, where the engine names it (not SQLite). */
+    name?: string;
     seq: number;
     table: string;
     from: string;
@@ -119,6 +123,13 @@ export interface IndexInfo {
     name: string;
     unique: boolean;
     columns: string[];
+    /**
+     * What made it: CREATE INDEX, or a PRIMARY KEY or UNIQUE constraint, which
+     * own their index (it goes when the constraint goes). Absent means index.
+     */
+    origin?: 'index' | 'unique' | 'primary';
+    /** Postgres: the constraint that owns it, when that name differs. */
+    constraint?: string;
 }
 
 export interface RowData {

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Navigate } from 'react-router-dom';
 import TableEditor from '@/components/TableEditor';
+import StructureEditor, { type SavedTable } from '@/components/StructureEditor';
 import SqlEditor from '@/components/SqlEditor';
 import SchemaVisualizer, { SchemaVisualizerRef } from '@/components/SchemaVisualizer';
 import AppLayout from '@/components/AppLayout';
@@ -12,14 +13,16 @@ import { tauriService } from '@/lib/tauri';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Box, Download, Eye, Layers, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
+import { Box, Download, Eye, Layers, Plus, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { ExportDialog } from '@/components/ExportDialog';
 import { ImportDialog } from '@/components/ImportDialog';
 import { Star } from '@/components/Mascot/Star';
 import { mascot, useMascot } from '@/lib/mascot';
 import { SemanticSearch, VectorInspector, SimilarRowsModal, MockDataGenerator } from '@/components/VectorAdmin';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
+  getOpenConnection,
   refreshConnectionTables,
   schemasWithTables,
   setSchemaFilter,
@@ -36,9 +39,26 @@ import { useAppCommand } from '@/lib/commands';
 const DEFAULT_QUERY: TableQuery = { limit: 100, offset: 0, search: '', sortColumn: null, sortDirection: 'asc', filters: [] };
 
 type Tab = 'browse' | 'schema' | 'query' | 'vectors' | 'mock';
+/** The table editor shows a table's rows, or its columns, indexes and keys. */
+type Mode = 'data' | 'structure';
 
 /** What each open connection was showing, so switching back restores it. */
-const remembered = new Map<string, { table: string; tab: Tab; query: TableQuery }>();
+const remembered = new Map<string, { table: string; tab: Tab; query: TableQuery; mode: Mode }>();
+
+function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (mode: Mode) => void }) {
+  return (
+    <Tabs value={mode} onValueChange={(value) => onChange(value as Mode)}>
+      <TabsList className="h-7 p-0.5">
+        <TabsTrigger value="data" className="h-6 px-2.5 text-xs">
+          Data
+        </TabsTrigger>
+        <TabsTrigger value="structure" className="h-6 px-2.5 text-xs">
+          Structure
+        </TabsTrigger>
+      </TabsList>
+    </Tabs>
+  );
+}
 
 const EMPTY_PAGE: TablePage = { columns: [], rows: [], total: 0 };
 
@@ -67,6 +87,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   );
   const [activeTab, setActiveTab] = useState<Tab>(memory?.tab ?? 'browse');
   const [tableQuery, setTableQuery] = useState<TableQuery>(memory?.query ?? DEFAULT_QUERY);
+  const [mode, setMode] = useState<Mode>(memory?.mode ?? 'data');
+  /** A new table is being made in the structure editor, in this schema. */
+  const [creating, setCreating] = useState<{ schema?: string } | null>(null);
   const [tableColumns, setTableColumns] = useState<ColumnInfo[]>([]);
   const [foreignKeys, setForeignKeys] = useState<ForeignKeyInfo[]>([]);
   const [tableData, setTableData] = useState<TablePage>(EMPTY_PAGE);
@@ -100,8 +123,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const hasPgVector = conn.hasPgVector;
 
   useEffect(() => {
-    remembered.set(conn.id, { table: selectedTable, tab: activeTab, query: tableQuery });
-  }, [conn.id, selectedTable, activeTab, tableQuery]);
+    remembered.set(conn.id, { table: selectedTable, tab: activeTab, query: tableQuery, mode });
+  }, [conn.id, selectedTable, activeTab, tableQuery, mode]);
 
   // The remembered table may have been dropped since.
   useEffect(() => {
@@ -169,6 +192,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   selectedRef.current = selectedTable;
   const selectTable = useCallback((tableName: string, filters: ColumnFilter[] = []) => {
     setActiveTab('browse');
+    setCreating(null);
+    // Following a foreign key is about rows.
+    if (filters.length > 0) setMode('data');
     if (selectedRef.current !== tableName) {
       // A different table shows a spinner until its first page arrives; the
       // same table with a new filter keeps the grid on screen.
@@ -201,8 +227,13 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       case 'insertRow':
         if (selectedTable) {
           setActiveTab('browse');
+          setCreating(null);
+          setMode('data');
           setInsertRequest((n) => n + 1);
         }
+        break;
+      case 'newTable':
+        startNewTable();
         break;
       case 'aiGenerate':
         askStar();
@@ -252,6 +283,31 @@ function Workspace({ conn }: { conn: OpenConnection }) {
     } catch (error) {
       reportError('Rows not deleted', error);
       return false;
+    }
+  };
+
+  /** A new table goes in the schema the sidebar shows, or the default one. */
+  const startNewTable = () => {
+    if (conn.dataFile) return;
+    setActiveTab('browse');
+    setCreating({ schema: conn.dialect !== 'sqlite' && conn.schemaFilter !== 'all' ? conn.schemaFilter : undefined });
+  };
+
+  // The structure editor saved: show the table under the name it has now.
+  const handleStructureSaved = async (saved: SavedTable | null) => {
+    await refreshAfterWrite();
+    setCreating(null);
+    if (!saved) {
+      setSelectedTable('');
+      setMode('data');
+      return;
+    }
+    const fold = (name: string) => (conn.dialect === 'postgres' ? name : name.toLowerCase());
+    const fresh = getOpenConnection(conn.id)?.tables ?? [];
+    const found = fresh.find((t) => fold(t.table ?? t.name) === fold(saved.table) && (saved.schema === undefined || t.schema === saved.schema));
+    if (found) {
+      setSelectedTable(found.name);
+      setMode('structure');
     }
   };
 
@@ -332,6 +388,21 @@ function Workspace({ conn }: { conn: OpenConnection }) {
     </Select>
   );
 
+  const newTableButton = !conn.dataFile && (
+    <Button variant="outline" size="sm" className="h-8 w-full text-xs" onClick={startNewTable}>
+      <Plus className="mr-1.5 h-3.5 w-3.5" /> New table
+    </Button>
+  );
+  const sidebarToolbar =
+    schemaPicker || newTableButton ? (
+      <div className="space-y-2">
+        {schemaPicker}
+        {newTableButton}
+      </div>
+    ) : undefined;
+
+  const modeSwitch = <ModeSwitch mode={mode} onChange={setMode} />;
+
   const title: Record<Tab, string> = {
     browse: 'Table editor',
     schema: 'Schema',
@@ -396,9 +467,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
               collapsed={sidebarCollapsed}
               onToggleCollapse={toggleContentSidebar}
               items={sidebarItems}
-              selectedId={selectedTable}
+              selectedId={creating ? '' : selectedTable}
               stats={sidebarStats}
-              toolbar={schemaPicker || undefined}
+              toolbar={sidebarToolbar}
               searchPlaceholder="Search tables"
               className="animate-fade-in"
             />
@@ -406,7 +477,26 @@ function Workspace({ conn }: { conn: OpenConnection }) {
 
           <div className="flex-1 overflow-hidden">
             {activeTab === 'browse' &&
-              (selectedTable ? (
+              (creating ? (
+                <StructureEditor
+                  key="new"
+                  conn={conn}
+                  table={null}
+                  schema={creating.schema}
+                  revision={dataVersion}
+                  onSaved={handleStructureSaved}
+                  onCancel={() => setCreating(null)}
+                />
+              ) : selectedTable && mode === 'structure' ? (
+                <StructureEditor
+                  key={selectedTable}
+                  conn={conn}
+                  table={selectedTable}
+                  revision={dataVersion}
+                  modeSwitch={modeSwitch}
+                  onSaved={handleStructureSaved}
+                />
+              ) : selectedTable ? (
                 loading ? (
                   <div className="flex items-center justify-center h-full">
                     <div className="animate-spin h-8 w-8 border-2 border-primary border-t-transparent rounded-full" />
@@ -437,6 +527,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                     onNavigate={selectTable}
                     onImport={() => setImportTarget({ table: selectedTable })}
                     insertRequest={insertRequest}
+                    modeSwitch={modeSwitch}
                     vectorColumns={pg ? conn.vectorColumns : []}
                     onInspectVector={pg && hasPgVector ? handleInspectVector : undefined}
                     onFindSimilar={
@@ -454,8 +545,13 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                   <div className="text-center space-y-2">
                     <Table2 className="w-12 h-12 mx-auto text-muted-foreground/50" />
                     <p>{tables.length ? 'Select a table to view its data' : 'This database has no tables yet'}</p>
-                    {!tables.length && (
-                      <p className="text-xs">Create one in the SQL editor, or import a CSV.</p>
+                    {!tables.length && !conn.dataFile && (
+                      <>
+                        <p className="text-xs">Make one here, write it in the SQL editor, or import a CSV.</p>
+                        <Button size="sm" variant="outline" className="mt-2 h-8 text-xs" onClick={startNewTable}>
+                          <Plus className="mr-1.5 h-3.5 w-3.5" /> New table
+                        </Button>
+                      </>
                     )}
                   </div>
                 </div>

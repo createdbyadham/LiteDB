@@ -9,6 +9,7 @@ import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, TableInfo } from '@/lib/types';
 import { DbClient, isComparable } from './client';
 import { sqlLiteral } from './sqlLiteral';
+import type { StructureContext } from './structure';
 
 const SYSTEM_SCHEMAS = ['mysql', 'information_schema', 'performance_schema', 'sys'];
 
@@ -95,6 +96,7 @@ export class MySqlClient extends DbClient {
                 defaultValue: row[4] == null ? null : String(row[4]),
                 pk: row[6] == null ? 0 : Number(row[6]),
                 generated: extra.includes('auto_increment') || extra.includes('generated') && !extra.includes('default_generated'),
+                computed: /\b(virtual|stored) generated\b/.test(extra),
             };
         });
     }
@@ -118,6 +120,7 @@ export class MySqlClient extends DbClient {
                 const target = text(row, 3);
                 return {
                     id: ids.get(constraint)!,
+                    name: constraint,
                     seq: Number(row[1]) - 1,
                     table: schema === this.defaultSchema ? target : `${schema}.${target}`,
                     from: text(row, 4),
@@ -141,7 +144,7 @@ export class MySqlClient extends DbClient {
             const byName = new Map<string, IndexInfo>();
             for (const row of result.rows) {
                 const name = text(row, 0);
-                const index = byName.get(name) ?? { name, unique: Number(row[1]) === 0, columns: [] };
+                const index: IndexInfo = byName.get(name) ?? { name, unique: Number(row[1]) === 0, columns: [], origin: name === 'PRIMARY' ? 'primary' : 'index' };
                 index.columns.push(text(row, 2));
                 byName.set(name, index);
             }
@@ -186,6 +189,27 @@ export class MySqlClient extends DbClient {
             columns.set(key, list);
         }
         return columns;
+    }
+
+    async structureContext(table: string | null, schema?: string): Promise<StructureContext> {
+        const home = table === null ? (schema ?? this.defaultSchema ?? '') : this.location(table).schema;
+        const quote = (name: string) => quoteIdent(name, 'identifier', 'mysql');
+        const context: StructureContext = {
+            dialect: 'mysql',
+            quote,
+            named: (bare) => (home && home !== this.defaultSchema ? `${quote(home)}.${quote(bare)}` : quote(bare)),
+            qualified: (key) => this.qualified(key),
+        };
+        if (table !== null) {
+            const shown = await this.query(`SHOW CREATE TABLE ${this.qualified(table)}`);
+            const sql = shown.rows[0]?.[1];
+            context.createSql = sql == null ? undefined : String(sql);
+        }
+        return context;
+    }
+
+    protected bareName(table: string): string {
+        return this.location(table).table;
     }
 
     qualified(table: string): string {

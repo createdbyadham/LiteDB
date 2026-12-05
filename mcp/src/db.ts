@@ -334,8 +334,9 @@ class MySqlDatabase extends MySqlCatalog {
  * blank error. Name the server (never the password) and the real causes.
  */
 export function postgresConnectFailure(target: string, error: unknown): string {
-    const causes =
-        error instanceof AggregateError && error.errors.length > 0 ? error.errors : [error];
+    // An AggregateError, read by its shape: the desktop app's self-test compiles this file for ES2020.
+    const errors = error instanceof Error ? (error as { errors?: unknown }).errors : undefined;
+    const causes: unknown[] = Array.isArray(errors) && errors.length > 0 ? errors : [error];
     const detail = [
         ...new Set(
             causes.map((cause) =>

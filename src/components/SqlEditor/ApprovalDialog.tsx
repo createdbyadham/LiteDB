@@ -38,6 +38,8 @@ interface ApprovalDialogProps {
     isPreviewing: boolean;
     /** Why Undo will not be able to put it back, when it will not. */
     noUndo?: string | null;
+    /** What else to know before approving, a sentence each (the structure editor's notes). */
+    notes?: string[];
     /** True while the approved script is actually running. */
     isRunning?: boolean;
     onCancel: () => void;
@@ -121,6 +123,7 @@ export function ApprovalDialog({
     previews,
     isPreviewing,
     noUndo,
+    notes = [],
     isRunning = false,
     onCancel,
     onApprove,
@@ -188,6 +191,14 @@ export function ApprovalDialog({
                     </DialogTitle>
                     <DialogDescription>{decision.reason}</DialogDescription>
                 </DialogHeader>
+
+                {notes.length > 0 && (
+                    <ul className="space-y-1 text-xs text-muted-foreground">
+                        {notes.map((note) => (
+                            <li key={note}>{note}</li>
+                        ))}
+                    </ul>
+                )}
 
                 <ScrollArea className="max-h-[280px] pr-3">
                     <div className="space-y-2">

@@ -27,6 +27,7 @@ import {
   Sun,
   Table2,
   TableOfContents,
+  TableProperties,
   Terminal,
   Upload,
   X,
@@ -182,6 +183,11 @@ export function CommandPalette() {
                 <CommandItem value="insert row" onSelect={() => inDatabase({ type: 'insertRow' })}>
                   <Plus /> Insert a row
                 </CommandItem>
+                {!active.dataFile && (
+                  <CommandItem value="new table create" onSelect={() => inDatabase({ type: 'newTable' })}>
+                    <TableProperties /> New table…
+                  </CommandItem>
+                )}
                 <CommandItem value="import csv" onSelect={() => inDatabase({ type: 'importCsv' })}>
                   <Upload /> Import CSV…
                 </CommandItem>

@@ -13,6 +13,7 @@ export type AppCommand =
     | { type: 'importCsv'; table?: string }
     | { type: 'export' }
     | { type: 'insertRow' }
+    | { type: 'newTable' }
     | { type: 'refresh' }
     | { type: 'newPostgres' }
     | { type: 'newMySql' }

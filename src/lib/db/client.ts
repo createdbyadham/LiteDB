@@ -26,6 +26,7 @@ import { dbClose, dbRun, QueryError, type RunOptions, type RunResponse, type Sta
 import { sqlLiteral } from './sqlLiteral';
 import { isSerializationFailure } from '../../../mcp/src/undoCapture';
 import { withReturning, type PreparedWrite, type UndoCollector } from './undoCapture';
+import { columnDefinition, definitionDefault, type ForeignKeyShape, type StructureContext, type TableShape } from './structure';
 
 const EMPTY_RESULT: StatementResult = {
     statement: 0,
@@ -110,6 +111,16 @@ export abstract class DbClient {
         // SQLite: `IS` is equality that treats two NULLs as equal.
         if (!isComparable(value)) return null;
         return `${quoteIdent(column.name, 'column', this.dialect)} IS ${sqlLiteral(value, this.dialect)}`;
+    }
+    /**
+     * What the structure editor needs to write SQL for a table: how names are
+     * quoted, and the table's own definition where the engine keeps one.
+     * `table` null is a new table, in `schema` or the default one.
+     */
+    abstract structureContext(table: string | null, schema?: string): Promise<StructureContext>;
+    /** The table's name without its schema. */
+    protected bareName(table: string): string {
+        return this.tableInfo(table)?.table ?? table;
     }
     /** A row count that may be estimated when the table is large. */
     protected async countRows(from: string, where: string): Promise<{ total: number; estimated: boolean }> {
@@ -458,6 +469,93 @@ export abstract class DbClient {
         const prepared = await undo?.prepare(sql);
         await this.query(sql);
         return { sql, saved: async () => prepared?.saved() };
+    }
+
+    // --- structure ---------------------------------------------------------------
+
+    /** The table as the structure editor shows it, and what it needs to change it. */
+    async structureOf(table: string): Promise<{ shape: TableShape; context: StructureContext }> {
+        const [columns, indexes, keys, context] = await Promise.all([
+            this.getColumns(table),
+            this.getIndexes(table),
+            this.getForeignKeys(table),
+            this.structureContext(table),
+        ]);
+        // A default as the table's own definition writes it, so it reads back as SQL.
+        const written = (name: string): string | null => {
+            if (!context.createSql) return null;
+            const definition = columnDefinition(context.createSql, this.dialect, name);
+            return definition === null ? null : (definitionDefault(definition, this.dialect) ?? '');
+        };
+        const foreignKeys: ForeignKeyShape[] = [];
+        for (const id of [...new Set(keys.map((k) => k.id))]) {
+            const parts = keys.filter((k) => k.id === id).sort((a, b) => a.seq - b.seq);
+            const first = parts[0];
+            let refColumns = parts.map((k) => k.to);
+            // SQLite: no column named means the parent's primary key.
+            if (refColumns.some((c) => !c)) {
+                const parent = await this.getColumns(first.table).catch(() => []);
+                const pk = parent.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+                refColumns = refColumns.map((c, i) => c || pk[i] || '');
+            }
+            foreignKeys.push({
+                name: first.name ?? '',
+                columns: parts.map((k) => k.from),
+                refTable: first.table,
+                refColumns,
+                onDelete: first.on_delete || 'NO ACTION',
+                onUpdate: first.on_update || 'NO ACTION',
+            });
+        }
+        return {
+            context,
+            shape: {
+                name: this.bareName(table),
+                columns: columns.map((c) => {
+                    let value = (this.dialect === 'postgres' ? null : written(c.name)) ?? c.defaultValue ?? '';
+                    if (this.dialect === 'mysql' && /^null$/i.test(value)) value = '';
+                    return {
+                        name: c.name,
+                        type: c.type,
+                        nullable: c.notnull === 0,
+                        defaultValue: value,
+                        primaryKey: c.pk > 0,
+                        generated: c.generated === true,
+                        computed: c.computed === true,
+                    };
+                }),
+                indexes: indexes.map((i) => ({ name: i.name, columns: i.columns, unique: i.unique, origin: i.origin ?? 'index', constraint: i.constraint })),
+                foreignKeys,
+            },
+        };
+    }
+
+    /**
+     * Statements from the structure editor, as one change: all or nothing
+     * where the engine allows it, and one Undo for all of it.
+     */
+    async applyStructure(statements: string[], undo?: UndoCollector): Promise<void> {
+        assertWritable('the change to the table', this.policyId);
+        // SQLite rebuilds a table by dropping it. With foreign keys enforced,
+        // that would delete or refuse the rows pointing at it.
+        const rebuilds = this.dialect === 'sqlite' && statements.some((s) => /^PRAGMA legacy_alter_table = ON$/.test(s));
+        const enforced = rebuilds && Number((await this.query('PRAGMA foreign_keys')).rows[0]?.[0]) === 1;
+        if (enforced) await this.query('PRAGMA foreign_keys = OFF');
+        try {
+            const prepared = await undo?.prepare(statements, { around: true });
+            const response = prepared?.around
+                ? await this.runPictured(statements, prepared)
+                : await this.run(statements, { transaction: this.dialect !== 'mysql' });
+            if (response.errors.length > 0) {
+                prepared?.dropped();
+                throw new QueryError(response.errors[0]);
+            }
+            if (!prepared?.around) await prepared?.saved();
+        } finally {
+            // A pragma is not rolled back with the transaction: a rebuild that failed part way leaves it on.
+            if (rebuilds) await this.query('PRAGMA legacy_alter_table = OFF').catch(() => undefined);
+            if (enforced) await this.query('PRAGMA foreign_keys = ON').catch(() => undefined);
+        }
     }
 
     /** Every row of a table, blobs included, for export. */

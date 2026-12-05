@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -92,6 +92,8 @@ interface TableEditorProps {
   vectorColumns?: VectorColumnInfo[];
   onInspectVector?: (value: unknown, columnName: string, rowId?: string | number, tableName?: string) => void;
   onFindSimilar?: (row: RowData) => void;
+  /** The Data | Structure switch, shown beside the name. */
+  modeSwitch?: ReactNode;
 }
 
 const PAGE_SIZES = [50, 100, 250, 500, 1000];
@@ -169,6 +171,7 @@ const TableEditor = ({
   vectorColumns = [],
   onInspectVector,
   onFindSimilar,
+  modeSwitch,
 }: TableEditorProps) => {
   const { columns, rows: rowObjects, total: totalRows, rowLocator, totalEstimated } = page;
   // A view, or a CSV/Excel/JSON file opened as a read-only copy: nothing to edit.
@@ -611,6 +614,7 @@ const TableEditor = ({
               {totalEstimated ? '≈ ' : ''}
               {totalRows.toLocaleString()} {totalRows === 1 ? 'row' : 'rows'}
             </span>
+            {modeSwitch}
           </div>
           <div className="flex items-center gap-2">
             {selectedRows.size > 0 && (

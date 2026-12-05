@@ -36,6 +36,8 @@ import {
 } from '../undoWrite';
 import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
 import { runScriptWithUndo, statementOutcomes } from './runWithUndo';
+import { structureChecks } from './structureChecks';
+import { defaultExpression, editDefinition, readDefinition } from './structure';
 import type { RunOptions, RunResponse } from './native';
 import type { UndoCollector } from './undoCapture';
 import {
@@ -805,6 +807,24 @@ check(
 );
 check('the old checkbox still means require', postgresTarget({ ...base, ssl: true }).endsWith('?sslmode=no-verify'));
 
+function definitionChecks(): void {
+    process.stdout.write('\nstructure editor, column definitions\n');
+    const tick = (n: string) => `\`${n}\``;
+    const auto = "`id` int unsigned NOT NULL AUTO_INCREMENT COMMENT 'key'";
+    equal('a MySQL type change keeps AUTO_INCREMENT and the comment', editDefinition(auto, 'mysql', { type: 'bigint unsigned' }, tick), "`id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'key'");
+    const text = "`n` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL";
+    equal('a text type keeps its character set', editDefinition(text, 'mysql', { type: 'varchar(40)', nullable: false }, tick), '`n` varchar(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT NULL');
+    equal('a number type drops it', editDefinition(text, 'mysql', { type: 'int' }, tick), '`n` int DEFAULT NULL');
+    equal('a default is replaced where it is', editDefinition("status TEXT DEFAULT 'a' NOT NULL", 'sqlite', { defaultValue: "'b'" }, (n) => `"${n}"`), "status TEXT DEFAULT 'b' NOT NULL");
+    equal('and removed with its value', editDefinition("at TEXT DEFAULT (datetime('now')) CHECK (at <> '')", 'sqlite', { defaultValue: '' }, (n) => `"${n}"`), "at TEXT CHECK (at <> '')");
+    equal('NOT NULL comes off', editDefinition('a INT NOT NULL DEFAULT -1', 'sqlite', { nullable: true }, (n) => `"${n}"`), 'a INT DEFAULT -1');
+    equal('a foreign key action is not taken for NULL', editDefinition('a INT REFERENCES b (id) ON DELETE SET NULL', 'sqlite', { nullable: false }, (n) => `"${n}"`), 'a INT NOT NULL REFERENCES b (id) ON DELETE SET NULL');
+    equal('a literal default stays as typed', [defaultExpression("'x'", 'sqlite'), defaultExpression('-1', 'mysql'), defaultExpression('CURRENT_TIMESTAMP', 'sqlite'), defaultExpression('CURRENT_TIMESTAMP(3)', 'mysql')], ["'x'", '-1', 'CURRENT_TIMESTAMP', 'CURRENT_TIMESTAMP(3)']);
+    equal('an expression goes in parentheses', [defaultExpression("datetime('now')", 'sqlite'), defaultExpression('uuid()', 'mysql'), defaultExpression('now()', 'postgres')], ["(datetime('now'))", '(uuid())', 'now()']);
+    const read = readDefinition('CREATE TABLE "t" (id INTEGER PRIMARY KEY, "a b" TEXT, CONSTRAINT k FOREIGN KEY (id) REFERENCES p (id)) WITHOUT ROWID', 'sqlite');
+    equal('a CREATE TABLE reads as columns, constraints and what follows', [read?.items.map((i) => i.column), read?.tail], [['id', 'a b', null], ' WITHOUT ROWID']);
+}
+
 async function runnerChecks(): Promise<void> {
     process.stdout.write('\nThe editor runs a writing script a statement at a time\n');
     let calls: string[] = [];
@@ -1015,9 +1035,11 @@ async function mysqlClientChecks(): Promise<void> {
     }
 }
 
+definitionChecks();
 void suggesterChecks()
     .then(runnerChecks)
     .then(mysqlClientChecks)
+    .then(() => structureChecks(check))
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);

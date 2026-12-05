@@ -3,6 +3,8 @@
 import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, TableInfo } from '@/lib/types';
 import { DbClient } from './client';
+import type { StructureContext } from './structure';
+import { sqlLiteral } from './sqlLiteral';
 
 export class SqliteClient extends DbClient {
     readonly dialect = 'sqlite' as const;
@@ -43,6 +45,7 @@ export class SqliteClient extends DbClient {
                 defaultValue: row[4] == null ? null : String(row[4]),
                 pk: Number(row[5] ?? 0),
                 generated: Number(row[6] ?? 0) >= 2,
+                computed: Number(row[6] ?? 0) >= 2,
             }));
         // A lone INTEGER PRIMARY KEY is the rowid: SQLite fills it in.
         const keys = columns.filter((c) => c.pk > 0);
@@ -85,6 +88,7 @@ export class SqliteClient extends DbClient {
                     name,
                     unique: Number(row[2]) === 1,
                     columns: info.rows.map((r) => String(r[2] ?? '')),
+                    origin: row[3] === 'pk' ? 'primary' : row[3] === 'u' ? 'unique' : 'index',
                 });
             }
             return indexes;
@@ -134,6 +138,24 @@ export class SqliteClient extends DbClient {
 
     qualified(table: string): string {
         return quoteIdent(table, 'table');
+    }
+
+    async structureContext(table: string | null): Promise<StructureContext> {
+        const context: StructureContext = {
+            dialect: 'sqlite',
+            quote: (name) => quoteIdent(name),
+            named: (bare) => quoteIdent(bare),
+            qualified: (key) => quoteIdent(key, 'table'),
+        };
+        if (table === null) return context;
+        const name = sqlLiteral(table, 'sqlite');
+        const create = await this.query(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ${name}`);
+        context.createSql = create.rows[0]?.[0] == null ? undefined : String(create.rows[0][0]);
+        const dependents = await this.query(
+            `SELECT type, name, sql FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name = ${name} COLLATE NOCASE AND sql IS NOT NULL ORDER BY type, name`,
+        );
+        context.dependents = dependents.rows.map((row) => ({ type: row[0] === 'trigger' ? 'trigger' : 'index', name: String(row[1]), sql: String(row[2]) }));
+        return context;
     }
 
     /** WITHOUT ROWID tables always have a primary key, so they never get here. */

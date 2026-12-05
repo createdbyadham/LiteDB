@@ -10,6 +10,7 @@ import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, RowData, TableInfo } from '@/lib/types';
 import { DbClient, isComparable, rowsToObjects } from './client';
 import { quoteString, sqlLiteral } from './sqlLiteral';
+import type { StructureContext } from './structure';
 
 export interface VectorColumnInfo {
     tableName: string;
@@ -128,6 +129,20 @@ export class PgClient extends DbClient {
         return `${quoteIdent(schema)}.${quoteIdent(name, 'table')}`;
     }
 
+    async structureContext(table: string | null, schema?: string): Promise<StructureContext> {
+        const home = table === null ? (schema ?? this.defaultSchema) : this.location(table).schema;
+        return {
+            dialect: 'postgres',
+            quote: (name) => quoteIdent(name),
+            named: (bare) => `${quoteIdent(home)}.${quoteIdent(bare)}`,
+            qualified: (key) => this.qualified(key),
+        };
+    }
+
+    protected bareName(table: string): string {
+        return this.location(table).table;
+    }
+
     /** `'"schema"."table"'::regclass`, the catalog's handle on a table. */
     private regclass(table: string): string {
         return `${quoteString(this.qualified(table))}::regclass`;
@@ -192,7 +207,8 @@ export class PgClient extends DbClient {
                 WHERE i.indrelid = a.attrelid AND i.indisprimary AND k.attnum = a.attnum
               ), 0),
               pg_get_expr(d.adbin, d.adrelid),
-              (${identity} OR ${generatedCol} OR coalesce(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%')
+              (${identity} OR ${generatedCol} OR coalesce(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%'),
+              ${generatedCol}
             FROM pg_attribute a
             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
             WHERE a.attrelid = ${this.regclass(table)} AND a.attnum > 0 AND NOT a.attisdropped
@@ -205,6 +221,7 @@ export class PgClient extends DbClient {
             pk: Number(row[4] ?? 0),
             defaultValue: row[5] == null ? null : String(row[5]),
             generated: row[6] === true || row[6] === 't',
+            computed: row[7] === true || row[7] === 't',
         }));
     }
 
@@ -233,6 +250,7 @@ export class PgClient extends DbClient {
                 if (!ids.has(name)) ids.set(name, ids.size);
                 return {
                     id: ids.get(name)!,
+                    name,
                     seq: Number(row[7]) - 1,
                     table: this.keyForExisting(cell(row, 2), cell(row, 3)),
                     from: cell(row, 1),
@@ -263,7 +281,9 @@ export class PgClient extends DbClient {
                     SELECT json_agg(a.attname ORDER BY k.ord)
                     FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
                     JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
-                  ), '[]'::json)::text
+                  ), '[]'::json)::text,
+                  ix.indisprimary,
+                  (SELECT c.conname FROM pg_constraint c WHERE c.conindid = ix.indexrelid AND c.conrelid = ix.indrelid AND c.contype IN ('p', 'u', 'x') LIMIT 1)
                 FROM pg_index ix
                 JOIN pg_class i ON i.oid = ix.indexrelid
                 WHERE ix.indrelid = ${this.regclass(table)}
@@ -276,7 +296,15 @@ export class PgClient extends DbClient {
                 } catch {
                     columns = [];
                 }
-                return { name: cell(row, 0), unique: row[1] === true || row[1] === 't', columns };
+                const primary = row[3] === true || row[3] === 't';
+                const constraint = row[4] == null ? undefined : String(row[4]);
+                return {
+                    name: cell(row, 0),
+                    unique: row[1] === true || row[1] === 't',
+                    columns,
+                    origin: primary ? 'primary' : constraint ? 'unique' : 'index',
+                    constraint,
+                };
             });
         } catch {
             return [];
@@ -347,7 +375,7 @@ export class PgClient extends DbClient {
         if (!isComparable(value)) return null;
         const column = quoteIdent(info.name, 'column');
         // A real read back as 0.1 equals 0.1 only once the literal is a real too.
-        if (typeof value === 'number' && /^(real|float4)/i.test(info.type)) {
+        if (typeof value === 'number' && /^(real|float4)\b/i.test(info.type)) {
             return `${column} IS NOT DISTINCT FROM ${sqlLiteral(value, 'postgres')}::real`;
         }
         // Text came back in the server's own rendering (timestamps, json,

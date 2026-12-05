@@ -28,6 +28,7 @@ import {
     classifyScript,
     effectiveKind,
     KIND_SEVERITY,
+    type ScriptClassification,
     type StatementClassification,
     type StatementKind,
 } from './sqlClassifier';
@@ -130,7 +131,19 @@ export function evaluateScript(
     /** The connection's dialect, which decides how the script is read. */
     dialect?: SqlDialect,
 ): GateDecision {
-    const { statements, kind, worst } = classifyScript(script, dialect);
+    return evaluateStatements(classifyScript(script, dialect), connectionPolicy, provenance, locked);
+}
+
+/**
+ * The same rules for statements already classified: the structure editor's,
+ * which it classifies one by one because a trigger's body holds semicolons.
+ */
+export function evaluateStatements(
+    { statements, kind, worst }: ScriptClassification,
+    connectionPolicy: SafetyPolicy,
+    provenance: Provenance,
+    locked = false,
+): GateDecision {
     // YOLO opts out of the floor. Every other policy applies it to generated
     // SQL: raising a connection to `unrestricted` speeds up your own work
     // without handing that latitude to the model.
