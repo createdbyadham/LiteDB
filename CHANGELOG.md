@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-05
+
+### Added
+
+- **Create and edit tables in the Table Editor.** Use New table or open the Structure tab on an existing table. Edit columns, indexes and foreign keys on SQLite, PostgreSQL, MySQL and MariaDB. The editor previews the SQL, respects the connection's approval policy and offers one Undo for supported changes.
+
 ### Fixed
 
 - **A grid edit could overwrite someone else's change.** Saving a cell wrote your value whatever the cell held by then, so a value another person or an agent wrote after you opened the row was lost. The save now goes through only while each edited cell still holds what you saw. Otherwise nothing is saved, and the grid shows their value. Other columns were already left alone.
@@ -231,6 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Download badge and release links updated to v2.1.0
 
+[2.9.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.9.0
 [2.8.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.8.0
 [2.7.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.7.0
 [2.6.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.6.2
