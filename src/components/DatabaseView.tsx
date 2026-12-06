@@ -3,6 +3,8 @@ import { Navigate } from 'react-router-dom';
 import TableEditor from '@/components/TableEditor';
 import StructureEditor, { type SavedTable } from '@/components/StructureEditor';
 import SqlEditor from '@/components/SqlEditor';
+import { SampleTour } from '@/components/SampleTour';
+import { isSampleConnection } from '@/lib/sampleDatabase';
 import SchemaVisualizer, { SchemaVisualizerRef } from '@/components/SchemaVisualizer';
 import AppLayout from '@/components/AppLayout';
 import StatusBar from '@/components/StatusBar';
@@ -617,6 +619,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
 
       {/* Star peeks over the status bar; clicking it opens Text to SQL. Hidden from Settings → Star. */}
       {starPrefs.visible && <Star onActivate={askStar} onAsk={askStarAbout} />}
+
+      {/* The guide, while the sample shop is the database on screen. */}
+      {isSampleConnection(conn) && <SampleTour conn={conn} />}
 
       <ExportDialog
         open={exportDialogOpen}

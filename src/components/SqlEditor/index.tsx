@@ -993,7 +993,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
 
   useAppCommand((command) => {
     if (command.type === 'runQuery') runStatement();
-    if (command.type === 'newQueryTab') addTab();
+    if (command.type === 'newQueryTab') addTab(command.sql);
+    if (command.type === 'openAudit') setPanel('audit');
   });
 
   const startSplitDrag = (event: React.MouseEvent) => {

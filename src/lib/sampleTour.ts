@@ -1,0 +1,90 @@
+// Progress through the sample database tour: connect an agent, let it change
+// rows, approve, undo. Kept in localStorage so it survives a restart, and
+// small enough to reset from the card.
+
+import { useSyncExternalStore } from 'react';
+import type { AuditEntry } from './auditLog';
+
+export interface TourState {
+    /** An agent has sent anything at all to the sample database. */
+    connected: boolean;
+    /** A write changed rows in the sample: who sent it. */
+    changedBy: 'agent' | 'you' | null;
+    /** That change was undone. */
+    undone: boolean;
+    dismissed: boolean;
+    collapsed: boolean;
+}
+
+const KEY = 'litedb.sampleTour';
+const EMPTY: TourState = { connected: false, changedBy: null, undone: false, dismissed: false, collapsed: false };
+
+const listeners = new Set<() => void>();
+let state: TourState = load();
+
+function load(): TourState {
+    try {
+        const raw = localStorage.getItem(KEY);
+        return raw ? { ...EMPTY, ...(JSON.parse(raw) as Partial<TourState>) } : EMPTY;
+    } catch {
+        return EMPTY;
+    }
+}
+
+function save(next: TourState): void {
+    state = next;
+    try {
+        localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {
+        // Progress is then kept for this session only.
+    }
+    listeners.forEach((fn) => fn());
+}
+
+export function updateTour(patch: Partial<TourState>): void {
+    const next = { ...state, ...patch };
+    if (JSON.stringify(next) !== JSON.stringify(state)) save(next);
+}
+
+/** Back to the first step, shown again. */
+export function restartTour(): void {
+    save(EMPTY);
+}
+
+export function useSampleTour(): TourState {
+    return useSyncExternalStore(
+        (fn) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+        },
+        () => state,
+        () => state,
+    );
+}
+
+/** An entry an agent sent over MCP, rather than Text to SQL or the editor. */
+export function fromAgent(entry: AuditEntry): boolean {
+    return entry.provenance === 'ai' && (!!entry.client || !entry.model);
+}
+
+/** A write that ran and changed rows. */
+export function changedRows(entry: AuditEntry): boolean {
+    return (
+        entry.kind !== 'read' &&
+        (entry.decision === 'approved' || entry.decision === 'allowed') &&
+        entry.outcome === 'ok' &&
+        (entry.actualRows ?? 0) > 0
+    );
+}
+
+/** Advance the tour for one audit entry on the sample database. */
+export function trackEntry(entry: AuditEntry): void {
+    const patch: Partial<TourState> = {};
+    const agent = fromAgent(entry);
+    if (agent) patch.connected = true;
+    if (changedRows(entry) && !state.changedBy) {
+        patch.changedBy = agent ? 'agent' : 'you';
+        patch.undone = false;
+    }
+    if (Object.keys(patch).length) updateTour(patch);
+}

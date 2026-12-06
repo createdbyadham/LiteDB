@@ -23,7 +23,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Database, FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plus, Search, Server, ShieldAlert, Upload } from 'lucide-react';
+import { Database, FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plus, Search, Server, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import icon from '/titlebaricon2.png';
@@ -45,6 +45,8 @@ import {
   type SavedConnection,
 } from '@/lib/db/savedConnections';
 import { takePendingCommand, useAppCommand } from '@/lib/commands';
+import { openSampleDatabase } from '@/lib/sampleDatabase';
+import { restartTour } from '@/lib/sampleTour';
 import { ConnectionDialog, type ServerEngine } from './ConnectionDialog';
 
 function relativeTime(iso: string | null): string {
@@ -247,6 +249,24 @@ const ConnectionsView = () => {
     if (path) await openFile(path);
   };
 
+  const [openingSample, setOpeningSample] = useState(false);
+  const trySample = async () => {
+    setOpeningSample(true);
+    try {
+      await openSampleDatabase();
+      restartTour();
+      navigate('/database');
+    } catch (error) {
+      toast({
+        title: 'Could not open the sample database',
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      });
+    } finally {
+      setOpeningSample(false);
+    }
+  };
+
   const createDatabase = async () => {
     const path = await tauriService.newSqliteDialog();
     if (path) await openFile(path, true);
@@ -291,6 +311,25 @@ const ConnectionsView = () => {
             </p>
           </div>
         </div>
+
+        {empty && inTauri() && (
+          <button
+            type="button"
+            onClick={() => void trySample()}
+            disabled={openingSample}
+            className="group mb-3 flex w-full items-center gap-3 rounded-xl border border-key/40 bg-key/5 p-4 text-left transition-colors hover:bg-key/10"
+          >
+            <span className="rounded-lg bg-key/15 p-2 text-key">
+              {openingSample ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShoppingBag className="h-4 w-4" />}
+            </span>
+            <span className="flex-1">
+              <span className="block text-sm font-medium">Try it with a sample database</span>
+              <span className="block text-xs text-muted-foreground">
+                A small shop to point Claude Code at: approve the exact rows it changes, then undo them. About a minute.
+              </span>
+            </span>
+          </button>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-8">
           <button
@@ -411,7 +450,12 @@ const ConnectionsView = () => {
               })}
               {filtered.length === 0 && <li className="px-4 py-6 text-center text-xs text-muted-foreground">Nothing matches “{query}”.</li>}
             </ul>
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-1">
+              {inTauri() && (
+                <Button variant="ghost" size="sm" className="text-xs" disabled={openingSample} onClick={() => void trySample()}>
+                  <ShoppingBag className="mr-1 h-3.5 w-3.5" /> Sample database
+                </Button>
+              )}
               <Button variant="ghost" size="sm" className="text-xs" onClick={() => setDialog({ initial: null, url: null })}>
                 <Plus className="mr-1 h-3.5 w-3.5" /> New server connection
               </Button>

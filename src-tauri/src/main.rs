@@ -279,6 +279,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             db::db_open_sqlite,
+            db::db_sample_path,
             db::db_open_file,
             db::db_open_postgres,
             db::db_open_mysql,

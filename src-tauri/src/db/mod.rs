@@ -334,6 +334,51 @@ fn check_sqlite_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
     Err("LiteDB does not have access to that file. Open it again from the file picker.".into())
 }
 
+// --- The sample database -----------------------------------------------------
+
+const SAMPLE_DIR: &str = "samples";
+const SAMPLE_FILE: &str = "shop.db";
+
+#[derive(Serialize)]
+pub struct SamplePath {
+    path: String,
+    /// The file is new and empty: the app fills it before opening it.
+    created: bool,
+}
+
+/// Where the sample shop database lives, in the app's own data folder, and
+/// leave it openable. `reset` deletes it first, for a fresh copy.
+///
+/// The empty file is made here rather than by SQLite so the allowlist entry
+/// is the file's canonical path, which is what `check_sqlite_path` compares.
+#[tauri::command]
+pub async fn db_sample_path(app: AppHandle, reset: Option<bool>) -> Result<SamplePath, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join(SAMPLE_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(SAMPLE_FILE);
+    if reset.unwrap_or(false) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let file = dir.join(format!("{SAMPLE_FILE}{suffix}"));
+            if file.exists() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let created = !path.exists() || std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+    if !path.exists() {
+        std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    }
+    remember_file(&app, &path);
+    Ok(SamplePath {
+        path: path.to_string_lossy().to_string(),
+        created,
+    })
+}
+
 // --- Commands ---------------------------------------------------------------
 
 #[tauri::command]

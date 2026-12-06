@@ -7,7 +7,8 @@ import { useEffect, useRef } from 'react';
 export type AppCommand =
     | { type: 'openTable'; table: string }
     | { type: 'switchTab'; tab: 'browse' | 'schema' | 'query' | 'vectors' }
-    | { type: 'newQueryTab' }
+    | { type: 'newQueryTab'; sql?: string }
+    | { type: 'openAudit' }
     | { type: 'runQuery' }
     | { type: 'aiGenerate' }
     | { type: 'importCsv'; table?: string }

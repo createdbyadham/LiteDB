@@ -14,6 +14,7 @@ import { detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor } f
 import { DATA_FILE_EXTENSIONS, dataFileKind, isDataFile } from './dataFiles';
 import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
+import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, sampleStatements } from '../sampleData';
 import { PG_ROW_LOCATOR_EXPR, parsePgRowAddress, pgLocatorWhere } from './pgClient';
 import { OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
@@ -1035,8 +1036,29 @@ async function mysqlClientChecks(): Promise<void> {
     }
 }
 
+/** The sample shop builds, and the tour's change touches the rows the tour says. */
+async function sampleChecks(): Promise<void> {
+    process.stdout.write('\nsample database\n');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('BEGIN');
+    for (const statement of sampleStatements()) db.exec(statement);
+    db.exec('COMMIT');
+    const count = (table: string) => Number((db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n);
+    equal('the sample has 40 customers, 8 products and 90 orders', [count('customers'), count('products'), count('orders')], [40, 8, 90]);
+    equal('every order points at a customer and a product', db.prepare('PRAGMA foreign_key_check').all().length, 0);
+    const emails = db.prepare("SELECT count(*) AS n FROM customers WHERE email NOT LIKE '%@example.com'").get() as { n: number };
+    equal('every email is on example.com', Number(emails.n), 0);
+    equal('the same statements every time', sampleStatements(), sampleStatements());
+    const changed = db.prepare(SAMPLE_SQL.replace(/;\s*$/, '')).run();
+    equal('the tour change moves the customers it names', Number(changed.changes), SAMPLE_FRENCH_CUSTOMERS);
+    db.close();
+}
+
 definitionChecks();
-void suggesterChecks()
+void sampleChecks()
+    .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)
     .then(() => structureChecks(check))
