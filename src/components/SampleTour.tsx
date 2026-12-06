@@ -166,7 +166,7 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
       {!tour.collapsed && (
         <div className="space-y-3 px-3 py-3">
           <ol className="space-y-2.5">
-            <Step n={1} done={tour.connected || changed} current={current === 1} title="Connect your agent">
+            <Step n={1} done={tour.connected || tour.changedBy === 'agent'} current={current === 1} title="Connect your agent">
               <p>Run this once, then start a new Claude Code session. It follows whatever is open here.</p>
               <CopyLine text={command} label="Claude Code command copied" />
               <button
