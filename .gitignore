@@ -63,5 +63,8 @@ evals/results/*
 # Claude Code local config and worktrees
 .claude/
 
+# Personal to-do list, kept out of the repo
+/TODO.local.md
+
 # The Claude Desktop extension, built by npm run mcp:mcpb
 mcp/dist-mcpb

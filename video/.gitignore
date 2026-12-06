@@ -3,3 +3,6 @@ out
 dist
 .DS_Store
 *.log
+
+# Third-party music for the launch film: kept locally, never published
+public/launch/audio/music.mp3
