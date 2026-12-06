@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.createdbyadham/litedb",
-  "title": "LiteDB",
+  "title": "LiteDB desktop",
   "description": "SQLite, PostgreSQL and MySQL for agents: writes are previewed and held for approval.",
   "repository": { "url": "https://github.com/createdbyadham/LiteDB", "source": "github", "subfolder": "mcp" },
   "version": "0.2.0",
