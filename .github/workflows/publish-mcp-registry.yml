@@ -1,20 +1,34 @@
 name: Publish to MCP Registry
 
-# Lists litedb-mcp in the official MCP Registry (registry.modelcontextprotocol.io)
-# from mcp/server.json. Run by hand after a new litedb-mcp version is on npm:
-# Actions > Publish to MCP Registry > Run workflow.
+# Lists litedb-mcp in the official MCP Registry (registry.modelcontextprotocol.io).
+# Nothing to do by hand after `npm publish`: this runs when mcp/package.json
+# changes on main and once a day, and publishes only when npm has a version the
+# Registry does not list yet. Otherwise it skips without failing, so pushing
+# before publishing to npm is fine: the next daily run picks it up.
+# Actions > Publish to MCP Registry > Run workflow runs it at once.
 #
-# The registry checks that the npm package of that version carries
-# "mcpName": "io.github.createdbyadham/litedb", and that server.json's version
-# matches it. Sign-in is GitHub's OIDC token for this repo, so no secret is
-# needed. mcp-publisher is pinned and its Sigstore signature checked, as the
-# registry's own guide does.
+# mcp/package.json is the source of the version. The job writes it into
+# server.json (top level and the npm package) before publishing, so server.json
+# in the repo does not need bumping. The Registry checks that the npm package of
+# that version carries "mcpName": "io.github.createdbyadham/litedb".
+# Sign-in is GitHub's OIDC token for this repo, so no secret is needed.
+# mcp-publisher is pinned and its Sigstore signature checked, as the registry's
+# own guide does.
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [mcp/package.json]
+  schedule:
+    - cron: "17 6 * * *"
 
 permissions:
   contents: read
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -30,21 +44,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check server.json against npm
+      - name: Decide whether to publish
+        id: check
         run: |
           set -euo pipefail
-          version="$(jq -r .version server.json)"
+          version="$(jq -r .version package.json)"
           name="$(jq -r .name server.json)"
-          published="$(npm view "litedb-mcp@${version}" mcpName)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          published="$(npm view "litedb-mcp@${version}" mcpName 2>/dev/null || true)"
+          if [ -z "$published" ]; then
+            echo "::notice::litedb-mcp@${version} is not on npm yet. Skipping; a later run will publish it."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if [ "$published" != "$name" ]; then
-            echo "litedb-mcp@${version} on npm has mcpName '${published}', server.json says '${name}'. Publish that version to npm first."
+            echo "::error::litedb-mcp@${version} on npm has mcpName '${published}', server.json says '${name}'."
             exit 1
           fi
 
+          encoded="$(jq -rn --arg n "$name" '$n|@uri')"
+          status="$(curl -s -o /dev/null -w '%{http_code}' "https://registry.modelcontextprotocol.io/v0.1/servers/${encoded}/versions/${version}")"
+          if [ "$status" = "200" ]; then
+            echo "::notice::${name} ${version} is already in the MCP Registry. Nothing to do."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set the version in server.json
+        if: steps.check.outputs.go == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          jq --arg v "$VERSION" '.version = $v | .packages |= map(if .registryType == "npm" then .version = $v else . end)' server.json > server.tmp
+          mv server.tmp server.json
+          cat server.json
+
       - name: Install cosign
+        if: steps.check.outputs.go == 'true'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Download and verify mcp-publisher
+        if: steps.check.outputs.go == 'true'
         run: |
           set -euo pipefail
           archive="mcp-publisher_linux_amd64.tar.gz"
@@ -60,10 +100,9 @@ jobs:
           rm -f "$archive" "$archive.sigstore.json"
 
       - name: Sign in to the MCP Registry
+        if: steps.check.outputs.go == 'true'
         run: ./mcp-publisher login github-oidc
 
       - name: Publish
+        if: steps.check.outputs.go == 'true'
         run: ./mcp-publisher publish
-
-      - name: Show the listing
-        run: curl --fail --silent --show-error "https://registry.modelcontextprotocol.io/v0.1/servers?search=$(jq -r .name server.json)"
