@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **The Postgres password is no longer written to disk for agents by default.** The app used to put it in plain text in `mcp-handoff.json` whenever a Postgres connection was open, for the separate npm server `litedb-mcp`. `LiteDB --mcp` never needed it. Now the file leaves the password out, and `litedb-mcp` says how to get it: use `LiteDB --mcp`, turn on **Let litedb-mcp sign in to Postgres** in Settings → Agents, or give it a `LITEDB_DATABASE_URL`.
+- **Dependency updates for security alerts.** mysql2 3.26 (an auth downgrade could send a MySQL password in plain text), cross-spawn 7.1 through the MCP SDK (command injection on Windows), zod 4, openai 7 and React Router 7.
 
 ## [2.9.0] - 2026-12-05
 
