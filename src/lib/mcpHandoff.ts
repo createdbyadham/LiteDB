@@ -7,12 +7,12 @@
 // details into `claude_desktop_config.json`.
 //
 // Written next to the audit log, in the app-data directory. The Postgres
-// password is stored here in plaintext when that is what is connected. That is
-// the same exposure as putting it in the MCP host's config, in a less
-// screenshot-prone place; reading it back out of the OS keychain would need a
-// native module and would cost the published package its "no native deps"
-// property. Stated here because a safety feature that overclaims is worse than
-// none.
+// password goes in only when you turn on "Let litedb-mcp sign in to Postgres"
+// in Settings > Agents, and then in plain text: reading it back out of the OS
+// keychain would need a native module and would cost the published package
+// its "no native deps" property. Off, the file says the password was held
+// back and the npm server says how to get it. `LiteDB --mcp` never needs it:
+// it runs its tools inside the app, on the connection the app already has.
 //
 // Cleared on disconnect *and* when the window closes, so quitting the app
 // does not leave the last database (and its password) advertised to an agent.
@@ -66,7 +66,19 @@ export interface McpHandoff {
      * connection.
      */
     directWrites?: { maxRows: number };
+    /**
+     * The app left the Postgres password out (the default). The npm server
+     * then refuses with a way forward instead of failing to sign in.
+     */
+    passwordWithheld?: true;
 }
+
+/** Why the npm server cannot follow a Postgres connection without its password. */
+export const PASSWORD_WITHHELD_MESSAGE =
+    'LiteDB has Postgres open and keeps its password out of the file litedb-mcp reads. ' +
+    'Set the MCP command to LiteDB --mcp (Settings → Agents copies it), which needs no password, ' +
+    'or turn on "Let litedb-mcp sign in to Postgres" in Settings → Agents, ' +
+    'or give litedb-mcp LITEDB_DATABASE_URL=postgres://… of its own.';
 
 export class HandoffError extends Error {
     constructor(message: string) {
@@ -181,6 +193,7 @@ export function parseHandoff(contents: string): McpHandoff {
             throw new HandoffError('Handoff SQLite path is invalid. Reopen the file in LiteDB.');
         }
     } else {
+        if (raw.passwordWithheld === true) throw new HandoffError(PASSWORD_WITHHELD_MESSAGE);
         handoff.postgres = asPostgres(raw.postgres);
     }
 
@@ -227,16 +240,21 @@ export interface HandoffConnection {
     production?: boolean;
 }
 
-/**
- * Write the current connection so a separately-launched MCP server can follow
- * it. Never throws: failing to advertise the connection must not fail Connect.
- */
-export function writeActiveHandoff(
+export interface HandoffOptions {
+    approveInApp?: boolean;
+    directWrites?: { maxRows: number } | null;
+    /** Write the Postgres password for the npm server. Off unless asked for. */
+    sharePassword?: boolean;
+}
+
+/** What the handoff says about `connection`. */
+export function buildHandoff(
     connection: HandoffConnection,
     policy: SafetyPolicy,
-    options: { approveInApp?: boolean; directWrites?: { maxRows: number } | null } = {},
-): Promise<void> {
-    const payload: McpHandoff = {
+    options: HandoffOptions = {},
+): McpHandoff {
+    const withheld = connection.dialect === 'postgres' && !!connection.postgres && !options.sharePassword;
+    return {
         version: HANDOFF_VERSION,
         updatedAt: new Date().toISOString(),
         connectionId: connection.id,
@@ -244,13 +262,25 @@ export function writeActiveHandoff(
         dialect: connection.dialect,
         policy,
         sqlitePath: connection.dialect === 'sqlite' ? (connection.sqlitePath ?? null) : undefined,
-        postgres: connection.dialect === 'postgres' ? connection.postgres : undefined,
+        postgres:
+            connection.dialect !== 'postgres' || !connection.postgres
+                ? undefined
+                : withheld
+                  ? { ...connection.postgres, password: '' }
+                  : connection.postgres,
         ...(connection.production ? { production: true } : {}),
         ...(options.approveInApp ? { approveInApp: true } : {}),
         ...(options.directWrites && !connection.production ? { directWrites: options.directWrites } : {}),
+        ...(withheld ? { passwordWithheld: true as const } : {}),
     };
+}
 
-    return persist(serializeHandoff(payload));
+/**
+ * Write the current connection so a separately-launched MCP server can follow
+ * it. Never throws: failing to advertise the connection must not fail Connect.
+ */
+export function writeActiveHandoff(connection: HandoffConnection, policy: SafetyPolicy, options: HandoffOptions = {}): Promise<void> {
+    return persist(serializeHandoff(buildHandoff(connection, policy, options)));
 }
 
 /** Remove the handoff so a disconnected app is not still advertised. */

@@ -34,6 +34,8 @@ import {
     mcpPolicyFromApp,
     parseHandoff,
     postgresTarget,
+    buildHandoff,
+    PASSWORD_WITHHELD_MESSAGE,
     serializeHandoff,
     type McpHandoff,
 } from '../../src/lib/mcpHandoff';
@@ -401,6 +403,34 @@ async function main(): Promise<void> {
 
     const roundTrip = parseHandoff(serializeHandoff(pgHandoff));
     check('handoff round-trips', roundTrip.postgres?.password === 's3cret');
+
+    const pgConnection = { id: pgHandoff.connectionId, label: pgHandoff.label, dialect: 'postgres' as const, postgres: pgHandoff.postgres };
+    const withheld = buildHandoff(pgConnection, 'guarded');
+    check(
+        'the app leaves the Postgres password out unless asked to share it',
+        withheld.passwordWithheld === true && !serializeHandoff(withheld).includes('s3cret'),
+    );
+    const shared = buildHandoff(pgConnection, 'guarded', { sharePassword: true });
+    check('shared, the password is in the handoff', shared.postgres?.password === 's3cret' && !shared.passwordWithheld);
+    check(
+        'a SQLite handoff is never marked as withholding a password',
+        !buildHandoff({ id: 'sqlite:a', label: 'a', dialect: 'sqlite', sqlitePath: 'a.db' }, 'guarded').passwordWithheld,
+    );
+    writeFileSync(handoffFile, serializeHandoff(withheld));
+    const refused = (() => {
+        try {
+            loadConfig({ LITEDB_HANDOFF_PATH: handoffFile });
+            return null;
+        } catch (error) {
+            return error as Error;
+        }
+    })();
+    check(
+        'without the password the npm server says how to get one, instead of failing to sign in',
+        refused?.message === PASSWORD_WITHHELD_MESSAGE,
+        refused?.message,
+    );
+    writeFileSync(handoffFile, serializeHandoff(pgHandoff));
 
     check(
         'LITEDB_POLICY overrides the handoff policy',

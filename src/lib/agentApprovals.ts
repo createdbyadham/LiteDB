@@ -41,6 +41,29 @@ export function setApproveInApp(on: boolean): void {
     window.dispatchEvent(new CustomEvent('agentApprovalSettingChanged'));
 }
 
+const SHARE_PASSWORD_KEY = 'litedb-share-postgres-password';
+
+/**
+ * Whether the handoff carries the Postgres password, for the npm server. Off
+ * unless turned on in Settings → Agents: `LiteDB --mcp` does not need it.
+ */
+export function sharePostgresPasswordEnabled(): boolean {
+    try {
+        return localStorage.getItem(SHARE_PASSWORD_KEY) === 'on';
+    } catch {
+        return false;
+    }
+}
+
+export function setSharePostgresPassword(on: boolean): void {
+    try {
+        localStorage.setItem(SHARE_PASSWORD_KEY, on ? 'on' : 'off');
+    } catch {
+        // Private mode: the switch lasts for this session only.
+    }
+    window.dispatchEvent(new CustomEvent('agentApprovalSettingChanged'));
+}
+
 /** What the approval card shows, oldest first. */
 let requests: ApprovalRequest[] = [];
 /** Requests found in the approvals folder. */

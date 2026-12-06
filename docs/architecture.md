@@ -115,7 +115,7 @@ src/lib/
   ├── auditLog.ts         # append-only JSONL
   ├── undoWrite.ts        # undo records and the plans that restore them
   ├── queryGate.ts        # per-connection policy, the audit write path
-  ├── mcpHandoff.ts       # mcp-handoff.json for litedb-mcp; Postgres password in plaintext while connected
+  ├── mcpHandoff.ts       # mcp-handoff.json for litedb-mcp; Postgres password only when shared in Settings
   ├── mcpAgentConfig.ts   # copy-paste snippets (Claude Code, Cursor, OpenCode, VS Code)
   └── claudeDesktopMcp.ts # Settings → Agents "Add to Claude Desktop"
 ```

@@ -9,7 +9,7 @@ import { clampDirectLimit, DEFAULT_DIRECT_LIMIT, MAX_DIRECT_LIMIT } from '@/lib/
 import type { ActiveConnection } from '@/lib/queryGate';
 import { useToast } from '@/hooks/use-toast';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
-import { approveInAppEnabled, setApproveInApp } from '@/lib/agentApprovals';
+import { approveInAppEnabled, setApproveInApp, setSharePostgresPassword, sharePostgresPasswordEnabled } from '@/lib/agentApprovals';
 import { installClaudeDesktopMcp } from '@/lib/claudeDesktopMcp';
 import { mcpPolicyFromApp } from '@/lib/mcpHandoff';
 import {
@@ -145,6 +145,7 @@ export function AgentsPanel() {
     const { toast } = useToast();
     const [installing, setInstalling] = useState(false);
     const [approveInApp, setApproveInAppState] = useState(approveInAppEnabled);
+    const [sharePassword, setSharePasswordState] = useState(sharePostgresPasswordEnabled);
     // The npm package until the app says where it is installed.
     const [entry, setEntry] = useState<ServerEntry>(npxServerEntry);
     const agentPolicy = mcpPolicyFromApp(policy);
@@ -225,6 +226,27 @@ export function AgentsPanel() {
             </label>
 
             <DirectWritesSetting connection={connection} />
+
+            <label className="rounded-md border border-border/80 px-3 py-2.5 flex items-start gap-3 cursor-pointer">
+                <Switch
+                    checked={sharePassword}
+                    onCheckedChange={(on) => {
+                        setSharePostgresPassword(on);
+                        setSharePasswordState(on);
+                    }}
+                    className="mt-0.5"
+                    aria-label="Let litedb-mcp sign in to Postgres"
+                />
+                <span className="min-w-0 space-y-1">
+                    <span className="block text-sm font-medium">Let litedb-mcp sign in to Postgres</span>
+                    <span className="block text-xs text-muted-foreground leading-relaxed">
+                        Only for the npm server. It runs on its own, so to follow a Postgres connection
+                        open here it needs the password, which LiteDB then writes in plain text to{' '}
+                        <code className="font-mono">mcp-handoff.json</code> in its data folder until you
+                        disconnect. <code className="font-mono">LiteDB --mcp</code> works without it.
+                    </span>
+                </span>
+            </label>
 
             <div className="rounded-md border border-border/80 p-3 space-y-2">
                 <p className="text-sm font-medium">Claude Desktop</p>

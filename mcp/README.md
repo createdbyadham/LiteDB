@@ -37,7 +37,8 @@ copies the command for your install), with no Node involved. This package is
 for machines without the app, CI, a server, and keeps working alongside it.
 
 If LiteDB is running, the server follows whatever you have open. Disconnecting
-or quitting deletes the handoff, Postgres password included. A crash or a
+or quitting deletes the handoff. For Postgres, turn on **Let litedb-mcp sign
+in to Postgres** in Settings → Agents first (see below). A crash or a
 killed process can leave that file until the next time the LiteDB window
 opens, which deletes it on startup. In the app:
 Settings → **Agents**, or the status-bar **MCP** chip. Step-by-step for each
@@ -133,10 +134,13 @@ If the app is in YOLO, the handoff maps that down to `guarded`. Setting
 
 **The Postgres password.** Sharing a connection means sharing the credential.
 `LiteDB --mcp` does not: its queries run on the app's own connection, so it
-never hands the password to the agent. This package is separate. While a
-Postgres connection is on screen, the app writes `mcp-handoff.json` with the
-password in plaintext so `litedb-mcp`, started on its own, can follow that
-connection instead of a URL pasted into the host config. Same exposure as
+never hands the password to the agent. This package is separate, so it needs
+the password. The app leaves it out of `mcp-handoff.json` unless you turn on
+**Let litedb-mcp sign in to Postgres** in Settings → Agents; until then this
+server says so instead of following the connection. On, the app writes the
+password in plaintext while a Postgres connection is on screen, so
+`litedb-mcp`, started on its own, can follow that connection instead of a URL
+pasted into the host config. Same exposure as
 putting it in `claude_desktop_config.json`, in a less screenshot-prone place,
 and out of a file you might sync between machines. The file is in the app's
 local data folder, beside the `audit` folder:

@@ -24,8 +24,9 @@ exactly what isn't true over MCP.
 Without the app (in CI, or on a machine that has never run LiteDB), the same
 tools ship as [`litedb-mcp`](../mcp/README.md) on npm (Node 22.5+): set
 `LITEDB_SQLITE_PATH` or `LITEDB_DATABASE_URL`. Run alongside the app, it
-follows the window, for SQLite and Postgres, through `mcp-handoff.json`, which holds the Postgres
-password in plaintext while you are connected;
+follows the window, for SQLite and Postgres, through `mcp-handoff.json`. For Postgres that needs
+**Let litedb-mcp sign in to Postgres** in Settings → Agents, which puts the
+password in that file in plaintext while you are connected;
 [Connect an agent](connect-an-agent.md) says where that file is and when it
 is deleted.
 
