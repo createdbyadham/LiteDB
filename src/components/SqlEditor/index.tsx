@@ -52,6 +52,7 @@ import { ResultPanel, type RunOutcome } from './ResultPanel';
 import { ExplainPanel, type ExplainState } from './ExplainPanel';
 import { FixDialog, type FixState } from './FixDialog';
 import { SidePanel, type SavedScript } from './SidePanel';
+import { useNarrowerThan, useTabStrip } from './useTabStrip';
 
 interface SqlEditorProps {
   conn: OpenConnection;
@@ -186,6 +187,10 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const [tabsState, setTabsState] = useState<EditorTabsState>(() => loadTabs(conn.id));
   const activeTab = tabsState.tabs.find((t) => t.id === tabsState.activeId) ?? tabsState.tabs[0];
   const [renaming, setRenaming] = useState<string | null>(null);
+  const tabStrip = useTabStrip(activeTab.id, active, tabsState.tabs.length);
+  // Below this the toolbar keeps icons only (and their tooltips), so the tabs keep room.
+  const toolbarRow = useNarrowerThan<HTMLDivElement>(960);
+  const compact = toolbarRow.narrow;
 
   const updateTabs = useCallback(
     (update: (state: EditorTabsState) => EditorTabsState) => {
@@ -1032,57 +1037,66 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         onCancel={handleDecline}
       />
 
-      {/* Tabs and toolbar */}
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b px-2">
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto no-scrollbar">
-          {tabsState.tabs.map((tab) => {
-            const selected = tab.id === activeTab.id;
-            return (
-              <div
-                key={tab.id}
-                className={cn(
-                  'group flex h-7 max-w-[200px] shrink-0 items-center gap-1 rounded-md pl-2.5 pr-1 text-xs transition-colors',
-                  selected ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                )}
-              >
-                {renaming === tab.id ? (
-                  <input
-                    autoFocus
-                    defaultValue={tabTitle(tab)}
-                    onBlur={(e) => {
-                      const title = e.target.value.trim();
-                      if (title) updateTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, title, named: true } : t)) }));
-                      setRenaming(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                      if (e.key === 'Escape') setRenaming(null);
-                    }}
-                    className="w-28 bg-transparent outline-none"
-                  />
-                ) : (
+      {/* Tabs and toolbar. Tabs shrink first, then scroll; New query tab stays in sight after them. */}
+      <div ref={toolbarRow.ref} className="flex h-10 shrink-0 items-center gap-2 border-b px-2">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5">
+          <div
+            ref={tabStrip.ref}
+            style={tabStrip.style}
+            onWheel={tabStrip.onWheel}
+            className="flex min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar"
+          >
+            {tabsState.tabs.map((tab) => {
+              const selected = tab.id === activeTab.id;
+              return (
+                <div
+                  key={tab.id}
+                  data-tab-id={tab.id}
+                  className={cn(
+                    'group flex h-7 min-w-[96px] max-w-[200px] items-center gap-1 rounded-md pl-2.5 pr-1 text-xs transition-colors',
+                    renaming === tab.id ? 'shrink-0' : 'shrink',
+                    selected ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                  )}
+                >
+                  {renaming === tab.id ? (
+                    <input
+                      autoFocus
+                      defaultValue={tabTitle(tab)}
+                      onBlur={(e) => {
+                        const title = e.target.value.trim();
+                        if (title) updateTabs((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, title, named: true } : t)) }));
+                        setRenaming(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                        if (e.key === 'Escape') setRenaming(null);
+                      }}
+                      className="w-28 bg-transparent outline-none"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate text-left"
+                      onClick={() => updateTabs((s) => ({ ...s, activeId: tab.id }))}
+                      onDoubleClick={() => setRenaming(tab.id)}
+                      title={`${tabTitle(tab)} · double-click to rename`}
+                    >
+                      {tab.provenance === 'ai' && <Sparkles className="mr-1 inline h-3 w-3 text-key" aria-label="Written by AI" />}
+                      {tabTitle(tab)}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="truncate"
-                    onClick={() => updateTabs((s) => ({ ...s, activeId: tab.id }))}
-                    onDoubleClick={() => setRenaming(tab.id)}
-                    title={`${tabTitle(tab)} · double-click to rename`}
+                    onClick={() => closeTab(tab.id)}
+                    className={cn('shrink-0 rounded p-0.5 hover:bg-background', selected ? 'opacity-70' : 'opacity-0 group-hover:opacity-70')}
+                    aria-label={`Close ${tabTitle(tab)}`}
                   >
-                    {tab.provenance === 'ai' && <Sparkles className="mr-1 inline h-3 w-3 text-key" aria-label="Written by AI" />}
-                    {tabTitle(tab)}
+                    <X className="h-3 w-3" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => closeTab(tab.id)}
-                  className={cn('rounded p-0.5 hover:bg-background', selected ? 'opacity-70' : 'opacity-0 group-hover:opacity-70')}
-                  aria-label={`Close ${tabTitle(tab)}`}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            );
-          })}
+                </div>
+              );
+            })}
+          </div>
           <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={() => addTab()} aria-label="New query tab" title="New query tab">
             <Plus className="h-3.5 w-3.5" />
           </Button>
@@ -1098,17 +1112,17 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               <ToolbarButton label="Run the selection, or the statement under the cursor" shortcut="Mod+Enter" onClick={runStatement} variant="default" disabled={pendingDecision !== null}>
                 <Play className="h-3 w-3" /> Run
               </ToolbarButton>
-              <ToolbarButton label="Run every statement in this tab" shortcut="Shift+Mod+Enter" onClick={runAll} disabled={pendingDecision !== null}>
-                <ListChecks className="h-3.5 w-3.5" /> Run all
+              <ToolbarButton label="Run every statement in this tab" shortcut="Shift+Mod+Enter" onClick={runAll} disabled={pendingDecision !== null} iconOnly={compact}>
+                <ListChecks className="h-3.5 w-3.5" /> {!compact && 'Run all'}
               </ToolbarButton>
             </>
           )}
           <div className="mx-1 h-4 w-px bg-border" />
-          <ToolbarButton label={policy === 'yolo' ? 'Ask AI (YOLO: runs what it writes)' : 'Ask AI to write SQL'} shortcut="Mod+K" onClick={() => setAiOpen(true)}>
-            <Sparkles className={cn('h-3.5 w-3.5', policy === 'yolo' ? 'text-destructive' : 'text-key')} /> Ask AI
+          <ToolbarButton label={policy === 'yolo' ? 'Ask AI (YOLO: runs what it writes)' : 'Ask AI to write SQL'} shortcut="Mod+K" onClick={() => setAiOpen(true)} iconOnly={compact}>
+            <Sparkles className={cn('h-3.5 w-3.5', policy === 'yolo' ? 'text-destructive' : 'text-key')} /> {!compact && 'Ask AI'}
           </ToolbarButton>
-          <ToolbarButton label="Explain the selection or the statement under the cursor" shortcut="Mod+Shift+E" onClick={() => void explainQuery()}>
-            <Lightbulb className="h-3.5 w-3.5" /> Explain
+          <ToolbarButton label="Explain the selection or the statement under the cursor" shortcut="Mod+Shift+E" onClick={() => void explainQuery()} iconOnly={compact}>
+            <Lightbulb className="h-3.5 w-3.5" /> {!compact && 'Explain'}
           </ToolbarButton>
           <div className="mx-1 h-4 w-px bg-border" />
           <Select
@@ -1137,7 +1151,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
           </Select>
           <label className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground" title="Run all statements in one transaction: all or nothing">
             <Switch checked={useTransaction} onCheckedChange={setUseTransaction} className="scale-75" />
-            Transaction
+            <span className={compact ? 'sr-only' : undefined}>Transaction</span>
           </label>
           <ToolbarButton label="Save this script" iconOnly onClick={() => {
             setScriptName(activeTab.title.startsWith('Query ') ? '' : activeTab.title);

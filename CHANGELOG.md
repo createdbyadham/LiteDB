@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Try it with a sample database.** The first screen offers a small shop database (customers, products, orders) made in LiteDB's own data folder, so you can try an agent on something other than your own data. A guide in the sidebar walks through it: connect Claude Code, ask it to move the 13 customers in France to Germany, approve the exact rows, then Undo. Each step ticks itself off as it happens. Without an agent, the guide runs the same change in the SQL editor. "Start over" makes a fresh copy.
 
+### Fixed
+
+- **Query tabs that did not fit hid the one you were on.** The tab strip was cut off against Run, and the active tab and the new tab button could sit out of sight with nothing to show they were there. Tabs now shrink before they scroll, the new tab button stays in view, the active tab is kept in view, an edge with more tabs behind it fades, and a mouse wheel scrolls the strip. On a narrow window, Run all, Ask AI, Explain and Transaction show their icons only.
+
 ### Security
 
 - **The Postgres password is no longer written to disk for agents by default.** The app used to put it in plain text in `mcp-handoff.json` whenever a Postgres connection was open, for the separate npm server `litedb-mcp`. `LiteDB --mcp` never needed it. Now the file leaves the password out, and `litedb-mcp` says how to get it: use `LiteDB --mcp`, turn on **Let litedb-mcp sign in to Postgres** in Settings → Agents, or give it a `LITEDB_DATABASE_URL`.
