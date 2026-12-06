@@ -368,7 +368,10 @@ pub async fn db_sample_path(app: AppHandle, reset: Option<bool>) -> Result<Sampl
             }
         }
     }
-    let created = !path.exists() || std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+    let created = !path.exists()
+        || std::fs::metadata(&path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
     if !path.exists() {
         std::fs::File::create(&path).map_err(|e| e.to_string())?;
     }
