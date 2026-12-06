@@ -4,36 +4,49 @@
 // entry, because a log its subject can quietly prune answers a different
 // question from the one it exists to answer.
 //
-// The columns are chosen for the question people actually bring to a log,
-// "what changed my data, and did I agree to it?", so provenance, decision and
-// outcome sit next to the SQL rather than behind a detail view.
+// It is laid out for the question people actually bring to a log, "what
+// changed my data, and did I agree to it?": a timeline under each day, where
+// every entry says who sent it, what kind of statement it was, whether it was
+// approved, the SQL, and how many rows it changed, with Undo next to the
+// count. An undo is an entry too, and the two point at each other.
 
-import { useCallback, useEffect, useState } from 'react';
-import { Bot, RefreshCw, ShieldX, Undo2, User } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Bot, Check, RefreshCw, ShieldX, User } from 'lucide-react';
 import { agentName } from '@/components/Mascot/narrate';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { cn } from '@/lib/utils';
 import { AUDIT_RECORDED, auditLogLocation, readAudit, type AuditDecision, type AuditEntry } from '@/lib/auditLog';
 import { requestUndo, UNDO_DONE } from '@/lib/undoEvents';
 import type { StatementKind } from '@/lib/sqlClassifier';
 import { UNDO_TOGETHER } from '@/lib/undoWrite';
+import { DayHeading, MetaLine, SqlPreview } from './panelParts';
+import { fullTimestamp, groupByDay, timeLabel } from './panelDays';
 
-const KIND_STYLE: Record<StatementKind, string> = {
-    read: 'bg-muted text-muted-foreground',
-    session: 'bg-muted text-muted-foreground',
-    ddl: 'bg-secondary text-foreground',
-    write: 'bg-warning/15 text-warning',
-    destructive: 'bg-destructive/15 text-destructive',
-    unknown: 'bg-destructive/15 text-destructive',
+/** The dot on the timeline carries the kind's color, so nothing else has to. */
+const KIND_DOT: Record<StatementKind, string> = {
+    read: 'bg-muted-foreground/40',
+    session: 'bg-muted-foreground/40',
+    ddl: 'bg-foreground/70',
+    write: 'bg-warning',
+    destructive: 'bg-destructive',
+    unknown: 'bg-destructive',
+};
+
+const KIND_LABEL: Record<StatementKind, string> = {
+    read: 'read',
+    session: 'session',
+    ddl: 'schema change',
+    write: 'write',
+    destructive: 'destructive',
+    unknown: 'unknown',
 };
 
 const DECISION_LABEL: Record<AuditDecision, string> = {
-    allowed: 'ran without a prompt',
-    approved: 'approved',
-    blocked: 'blocked by policy',
-    declined: 'declined',
-    pending: 'awaiting approval',
+    allowed: 'Ran without a prompt',
+    approved: 'Approved',
+    blocked: 'Blocked by policy',
+    declined: 'Declined',
+    pending: 'Awaiting approval',
 };
 
 const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
@@ -44,37 +57,26 @@ const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
  */
 const shortConnection = (connection: string) => connection.replace(/^(sqlite:).*[\\/]/, '$1');
 
-function formatTimestamp(iso: string): string {
-    const parsed = new Date(iso);
-    return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
-}
+/** An undo's SQL ends in `/* undo of <id>: 13 rows *\/`; the id is the entry it put back. */
+const UNDO_NOTE = /\s*\/\* undo of ([^\s:*]+)[^*]*\*\/\s*$/;
+const undoOf = (entry: AuditEntry) => UNDO_NOTE.exec(entry.sql)?.[1] ?? null;
 
-/**
- * The time on a card: just the time for today, the date and time otherwise.
- * The panel is narrow, and a full date and time with seconds took a line of
- * its own on every entry. The full timestamp stays in the tooltip.
- */
-function shortTimestamp(iso: string): string {
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    const time = parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-    if (parsed.toDateString() === new Date().toDateString()) return time;
-    return `${parsed.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${time}`;
-}
+/** Longer than this, the SQL folds to six lines with Show all under it. */
+const LONG_SQL = 320;
 
 export function AuditLogView() {
     const [entries, setEntries] = useState<AuditEntry[]>([]);
     const [isLoading, setIsLoading] = useState(true);
-    /** Undone here, or found already undone. */
+    /** Undo links undone here, or found already undone. */
     const [undone, setUndone] = useState<Set<string>>(() => new Set());
+    const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
     const refresh = useCallback(async () => {
         setIsLoading(true);
         try {
             const read = await readAudit();
             setEntries(read);
-            // An undo is an entry too, and names the one it undid.
-            const ids = new Set(read.flatMap((e) => e.sql.split('/* undo of ')[1]?.split(/[: ]/)[0] ?? []));
+            const ids = new Set(read.flatMap((e) => undoOf(e) ?? []));
             const done = read.flatMap((e) => (e.undo && ids.has(e.id) ? [e.undo] : []));
             setUndone((s) => new Set([...s, ...done]));
         } finally {
@@ -96,154 +98,182 @@ export function AuditLogView() {
         return () => window.removeEventListener(UNDO_DONE, done);
     }, []);
 
+    // Each entry by id, and when each one was undone, so the pair can name each other.
+    const { byId, undoneAt } = useMemo(() => {
+        const byId = new Map(entries.map((e) => [e.id, e]));
+        const undoneAt = new Map<string, string>();
+        for (const e of entries) {
+            const original = undoOf(e);
+            if (original && !undoneAt.has(original)) undoneAt.set(original, e.at);
+        }
+        return { byId, undoneAt };
+    }, [entries]);
+
+    const days = useMemo(() => groupByDay(entries), [entries]);
+
     return (
-        <div className="flex flex-col gap-3 h-full">
-            <div className="space-y-1 px-0.5">
-                <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-medium">Statement audit</h3>
-                    <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 shrink-0 text-muted-foreground"
-                        onClick={() => void refresh()}
-                        disabled={isLoading}
-                        title="Refresh"
-                        aria-label="Refresh"
-                    >
-                        <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-                    </Button>
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                    Every generated statement, and every change you made by hand, each with
-                    Undo where it can be put back. Kept on this machine, never sent anywhere.
-                </p>
-                <p className="truncate font-mono text-[11px] text-muted-foreground/70" title={auditLogLocation()}>
-                    {auditLogLocation()}
-                </p>
+        <>
+            <div className="min-h-0 flex-1 overflow-y-auto pb-2">
+                {entries.length === 0 && !isLoading && (
+                    <p className="px-6 py-10 text-center text-xs leading-5 text-muted-foreground">
+                        Every statement an agent or Ask AI writes, and every change you make by hand, shows up here, with
+                        Undo where it can be put back.
+                    </p>
+                )}
+
+                {days.map((day) => (
+                    <section key={day.label}>
+                        <DayHeading>{day.label}</DayHeading>
+                        <ol className="px-3">
+                            {day.entries.map((entry, index) => {
+                                const last = index === day.entries.length - 1;
+                                const who =
+                                    entry.provenance === 'ai'
+                                        ? entry.model ?? (entry.client ? agentName(entry.client) : 'AI')
+                                        : 'You';
+                                const originalId = undoOf(entry);
+                                const original = originalId ? byId.get(originalId) : undefined;
+                                const sql = entry.sql.replace(UNDO_NOTE, '');
+                                const long = sql.length > LONG_SQL || sql.split('\n').length > 6;
+                                const open = expanded.has(entry.id);
+                                const wasUndoneAt = undoneAt.get(entry.id);
+                                const isUndone = !!wasUndoneAt || (!!entry.undo && undone.has(entry.undo));
+                                const mismatch =
+                                    entry.actualRows != null && entry.estimatedRows != null && entry.estimatedRows !== entry.actualRows;
+
+                                return (
+                                    <li key={entry.id} className={cn('relative pl-5', last ? 'pb-2' : 'pb-5')}>
+                                        {!last && <span aria-hidden className="absolute -bottom-0.5 left-[3.5px] top-[18px] w-px bg-border" />}
+                                        <span aria-hidden className={cn('absolute left-0 top-1.5 h-2 w-2 rounded-full', KIND_DOT[entry.kind])} />
+
+                                        {/* Who and what, and when. */}
+                                        <div className="flex min-w-0 items-center gap-1.5 text-xs leading-5">
+                                            {entry.provenance === 'ai' ? (
+                                                <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                            ) : (
+                                                <User className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                            )}
+                                            <span className="min-w-0 truncate font-medium" title={entry.client ?? entry.model ?? undefined}>
+                                                {who}
+                                            </span>
+                                            <span className="shrink-0 text-muted-foreground">{KIND_LABEL[entry.kind]}</span>
+                                            <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground" title={fullTimestamp(entry.at)}>
+                                                {timeLabel(entry.at)}
+                                            </span>
+                                        </div>
+
+                                        {/* Whether it was asked about, under which policy, where. */}
+                                        <MetaLine>
+                                            <span>
+                                                {originalId
+                                                    ? original
+                                                        ? `Undo of the ${timeLabel(original.at)} change`
+                                                        : 'Undo of an earlier change'
+                                                    : entry.directLimit
+                                                      ? `Ran without approval, up to ${rows(entry.directLimit)} allowed`
+                                                      : DECISION_LABEL[entry.decision]}
+                                            </span>
+                                            <span>{entry.policy}</span>
+                                            <span title={entry.connection}>{shortConnection(entry.connection)}</span>
+                                        </MetaLine>
+
+                                        {entry.prompt && (
+                                            <p className="mt-1.5 line-clamp-2 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
+                                                &ldquo;{entry.prompt}&rdquo;
+                                            </p>
+                                        )}
+
+                                        <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-2">
+                                            <SqlPreview sql={sql} className={cn(long && !open && 'line-clamp-6')} />
+                                            {long && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setExpanded((s) => {
+                                                            const next = new Set(s);
+                                                            if (open) next.delete(entry.id);
+                                                            else next.add(entry.id);
+                                                            return next;
+                                                        })
+                                                    }
+                                                    className="mt-1 rounded-sm text-[11px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                                >
+                                                    {open ? 'Show less' : 'Show all'}
+                                                </button>
+                                            )}
+                                        </div>
+
+                                        {/* The count that matters, then Undo; the count never wraps. */}
+                                        <div className="mt-2 flex min-h-7 items-center gap-2 text-[11px] tabular-nums text-muted-foreground">
+                                            {entry.actualRows != null ? (
+                                                <span className={cn('shrink-0', mismatch && 'text-warning')}>
+                                                    <span className={cn('font-mono text-xs', !mismatch && 'text-foreground')}>
+                                                        {entry.actualRows.toLocaleString()}
+                                                    </span>{' '}
+                                                    {entry.actualRows === 1 ? 'row' : 'rows'}
+                                                    {entry.kind === 'read' ? '' : ' changed'}
+                                                    {/* Only when the two disagree: the approval dialog was wrong. */}
+                                                    {mismatch && `, ${entry.estimatedRows!.toLocaleString()} predicted`}
+                                                </span>
+                                            ) : entry.estimatedRows != null ? (
+                                                <span className="shrink-0">~{rows(entry.estimatedRows)} predicted</span>
+                                            ) : null}
+                                            {entry.durationMs !== null && <span className="shrink-0">{entry.durationMs} ms</span>}
+                                            {entry.outcome === 'error' && (
+                                                <span className="flex min-w-0 items-center gap-1 text-destructive" title={entry.error ?? undefined}>
+                                                    <ShieldX className="h-3 w-3 shrink-0" />
+                                                    <span className="truncate">{entry.error ?? 'Failed'}</span>
+                                                </span>
+                                            )}
+                                            {entry.outcome === 'not-run' && <span className="shrink-0">Did not run</span>}
+
+                                            {entry.outcome === 'ok' &&
+                                                (isUndone ? (
+                                                    <span
+                                                        className="ml-auto flex shrink-0 items-center gap-1"
+                                                        title={wasUndoneAt ? fullTimestamp(wasUndoneAt) : undefined}
+                                                    >
+                                                        <Check className="h-3 w-3" /> Undone{wasUndoneAt && ` ${timeLabel(wasUndoneAt)}`}
+                                                    </span>
+                                                ) : entry.undo ? (
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        className="ml-auto h-7 shrink-0 px-2.5 text-xs"
+                                                        onClick={() => requestUndo(entry)}
+                                                    >
+                                                        Undo
+                                                    </Button>
+                                                ) : entry.noUndo ? (
+                                                    <span className="ml-auto shrink-0 cursor-help" title={entry.noUndo}>
+                                                        {entry.noUndo === UNDO_TOGETHER ? 'Undone with the last' : "Can't undo"}
+                                                    </span>
+                                                ) : null)}
+                                        </div>
+                                    </li>
+                                );
+                            })}
+                        </ol>
+                    </section>
+                ))}
             </div>
 
-            {entries.length === 0 && !isLoading ? (
-                <div className="flex-1 flex items-center justify-center text-xs text-muted-foreground border rounded-md py-12">
-                    Nothing recorded yet.
-                </div>
-            ) : (
-                // Radix wraps the content in a display: table div that grows to fit
-                // the widest line, which pushed cards past the panel's right edge.
-                // Block keeps every card the panel's width (as in the Sidebar).
-                <ScrollArea className="flex-1 pr-3 [&_[data-radix-scroll-area-viewport]>div]:!block">
-                    <div className="space-y-2">
-                        {entries.map((entry) => (
-                            <div key={entry.id} className="min-w-0 rounded-md border p-2.5 space-y-2">
-                                {/* Who and what on the left, when on the right; nothing wraps mid-label. */}
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                    {entry.provenance === 'ai' ? (
-                                        <Badge
-                                            variant="outline"
-                                            className="min-w-0 shrink text-[11px] font-normal gap-1 border-0 bg-secondary text-foreground whitespace-nowrap"
-                                        >
-                                            <Bot className="h-3 w-3 shrink-0" />
-                                            <span className="truncate">
-                                                {entry.model ?? (entry.client ? agentName(entry.client) : 'model')}
-                                            </span>
-                                        </Badge>
-                                    ) : (
-                                        <Badge
-                                            variant="outline"
-                                            className="shrink-0 text-[11px] font-normal gap-1 border-0 bg-muted text-muted-foreground whitespace-nowrap"
-                                        >
-                                            <User className="h-3 w-3" />
-                                            you
-                                        </Badge>
-                                    )}
-                                    <Badge
-                                        variant="outline"
-                                        className={`shrink-0 font-mono text-[11px] font-normal border-0 ${KIND_STYLE[entry.kind]}`}
-                                    >
-                                        {entry.kind}
-                                    </Badge>
-                                    <span
-                                        className="ml-auto shrink-0 whitespace-nowrap text-[11px] tabular-nums text-muted-foreground"
-                                        title={formatTimestamp(entry.at)}
-                                    >
-                                        {shortTimestamp(entry.at)}
-                                    </span>
-                                </div>
-
-                                <p className="text-[11px] leading-snug text-muted-foreground">
-                                    {entry.directLimit
-                                        ? `Ran without approval, up to ${rows(entry.directLimit)} allowed`
-                                        : DECISION_LABEL[entry.decision].charAt(0).toUpperCase() + DECISION_LABEL[entry.decision].slice(1)}
-                                    <span className="text-muted-foreground/60"> · {entry.policy}</span>
-                                </p>
-
-                                {entry.prompt && (
-                                    <p className="text-[11px] text-muted-foreground break-words">
-                                        &ldquo;{entry.prompt}&rdquo;
-                                    </p>
-                                )}
-
-                                <pre className="text-[11px] leading-relaxed font-mono bg-muted/50 rounded px-2 py-1.5 overflow-x-auto whitespace-pre-wrap break-words">
-                                    {entry.sql}
-                                </pre>
-
-                                {/* One line: the connection gives way first, the counts and Undo never wrap. */}
-                                <div className="flex items-center gap-2 text-[11px] text-muted-foreground [&>*]:shrink-0 [&>span]:whitespace-nowrap">
-                                    <span className="min-w-0 !shrink truncate" title={entry.connection}>
-                                        {shortConnection(entry.connection)}
-                                    </span>
-                                    {entry.actualRows != null ? (
-                                        <span
-                                            className={
-                                                entry.estimatedRows != null &&
-                                                entry.estimatedRows !== entry.actualRows
-                                                    ? 'text-amber-600 dark:text-amber-400'
-                                                    : ''
-                                            }
-                                        >
-                                            {entry.actualRows.toLocaleString()} row
-                                            {entry.actualRows === 1 ? '' : 's'} changed
-                                            {/* Shown only when the two disagree, the case
-                                                where the approval dialog was wrong. */}
-                                            {entry.estimatedRows != null &&
-                                                entry.estimatedRows !== entry.actualRows &&
-                                                ` (predicted ${entry.estimatedRows.toLocaleString()})`}
-                                        </span>
-                                    ) : entry.estimatedRows != null ? (
-                                        <span>~{entry.estimatedRows.toLocaleString()} rows predicted</span>
-                                    ) : null}
-                                    {entry.durationMs !== null && <span>{entry.durationMs} ms</span>}
-                                    {entry.outcome === 'error' && (
-                                        <span className="min-w-0 !shrink text-destructive flex items-center gap-1" title={entry.error ?? undefined}>
-                                            <ShieldX className="h-3 w-3 shrink-0" />
-                                            <span className="truncate">{entry.error ?? 'failed'}</span>
-                                        </span>
-                                    )}
-                                    {entry.outcome === 'not-run' && <span>did not run</span>}
-                                    {!entry.undo && entry.noUndo && entry.outcome === 'ok' && (
-                                        <span className="ml-auto cursor-help text-muted-foreground/70" title={entry.noUndo}>
-                                            {entry.noUndo === UNDO_TOGETHER ? 'undone with the last' : "can't undo"}
-                                        </span>
-                                    )}
-                                    {entry.undo && entry.outcome === 'ok' &&
-                                        (undone.has(entry.undo) ? (
-                                            <span className="ml-auto">undone</span>
-                                        ) : (
-                                            <Button
-                                                variant="outline"
-                                                size="sm"
-                                                className="ml-auto h-6 gap-1 px-2 text-[11px]"
-                                                onClick={() => requestUndo(entry)}
-                                            >
-                                                <Undo2 className="h-3 w-3" /> Undo
-                                            </Button>
-                                        ))}
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                </ScrollArea>
-            )}
-
-        </div>
+            <div className="flex h-10 shrink-0 items-center gap-2 border-t pl-3 pr-2 text-[11px] text-muted-foreground">
+                <span className="min-w-0 truncate" title={auditLogLocation()}>
+                    Kept on this machine, never sent anywhere
+                </span>
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    className="ml-auto h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => void refresh()}
+                    disabled={isLoading}
+                    title="Refresh"
+                    aria-label="Refresh the audit log"
+                >
+                    <RefreshCw className={cn('h-3.5 w-3.5', isLoading && 'animate-spin')} />
+                </Button>
+            </div>
+        </>
     );
 }

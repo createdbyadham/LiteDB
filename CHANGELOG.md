@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Try it with a sample database.** The first screen offers a small shop database (customers, products, orders) made in LiteDB's own data folder, so you can try an agent on something other than your own data. A guide in the sidebar walks through it: connect Claude Code, ask it to move the 13 customers in France to Germany, approve the exact rows, then Undo. Each step ticks itself off as it happens. Without an agent, the guide runs the same change in the SQL editor. "Start over" makes a fresh copy.
 
+### Changed
+
+- **History, Saved and the audit log read as one panel.** In all three the SQL leads each row and its details sit quietly under it, grouped by day, and SQL no longer breaks in the middle of a word. The audit log is a timeline: who sent each statement, whether it was approved, and how many rows it changed, next to Undo. An undo names the change it put back ("Undo of the 9:20 PM change") instead of an internal id, and the change it undid says when ("Undone 9:21 PM"). History has a This connection / All connections switch, and Clear asks first.
+
 ### Fixed
 
 - **Query tabs that did not fit hid the one you were on.** The tab strip was cut off against Run, and the active tab and the new tab button could sit out of sight with nothing to show they were there. Tabs now shrink before they scroll, the new tab button stays in view, the active tab is kept in view, an edge with more tabs behind it fades, and a mouse wheel scrolls the strip. On a narrow window, Run all, Ask AI, Explain and Transaction show their icons only.
