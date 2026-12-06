@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Try it with a sample database.** The first screen offers a small shop database (customers, products, orders) made in LiteDB's own data folder, so you can try an agent on something other than your own data. A guide on screen walks through it: connect Claude Code, ask it to move the 13 customers in France to Germany, approve the exact rows, then Undo. Each step ticks itself off as it happens. Without an agent, the guide runs the same change in the SQL editor. "Start over" makes a fresh copy.
+- **Try it with a sample database.** The first screen offers a small shop database (customers, products, orders) made in LiteDB's own data folder, so you can try an agent on something other than your own data. A guide in the sidebar walks through it: connect Claude Code, ask it to move the 13 customers in France to Germany, approve the exact rows, then Undo. Each step ticks itself off as it happens. Without an agent, the guide runs the same change in the SQL editor. "Start over" makes a fresh copy.
 
 ### Security
 

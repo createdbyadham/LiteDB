@@ -421,6 +421,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       connectionType={conn.dialect}
       databaseName={conn.name}
       hasPgVector={hasPgVector}
+      // The guide, while the sample shop is the database on screen.
+      sidebarPanel={isSampleConnection(conn) ? <SampleTour conn={conn} /> : undefined}
     >
       <div className="flex flex-col h-full overflow-hidden">
         <header className="h-12 border-b bg-background flex items-center justify-between px-4 shrink-0">
@@ -619,9 +621,6 @@ function Workspace({ conn }: { conn: OpenConnection }) {
 
       {/* Star peeks over the status bar; clicking it opens Text to SQL. Hidden from Settings → Star. */}
       {starPrefs.visible && <Star onActivate={askStar} onAsk={askStarAbout} />}
-
-      {/* The guide, while the sample shop is the database on screen. */}
-      {isSampleConnection(conn) && <SampleTour conn={conn} />}
 
       <ExportDialog
         open={exportDialogOpen}

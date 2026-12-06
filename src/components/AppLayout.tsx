@@ -34,13 +34,16 @@ interface AppLayoutProps {
   connectionType?: 'sqlite' | 'postgres' | 'mysql' | null;
   databaseName?: string;
   hasPgVector?: boolean;
+  /** Sits under the navigation, above Collapse, like the sample guide. */
+  sidebarPanel?: React.ReactNode;
 }
 
 const AppLayout = ({ 
   children, 
   activeTab = 'browse',
   onTabChange,
-  hasPgVector = false
+  hasPgVector = false,
+  sidebarPanel,
 }: AppLayoutProps) => {
   const { navSidebarCollapsed: sidebarCollapsed, toggleNavSidebar } = useSidebar();
   const navigate = useNavigate();
@@ -167,7 +170,8 @@ const AppLayout = ({
         </div>
 
         {/* Navigation */}
-        <ScrollArea className="flex-1">
+        {/* With a panel below, the navigation keeps its rows' height and the panel takes the rest. */}
+        <ScrollArea className={sidebarPanel ? "shrink-0" : "flex-1"}>
           <div className="p-2 space-y-0.5">
             {/* Main Nav */}
             {mainNavItems.map((item) => renderNavItem(item, location.pathname === '/'))}
@@ -181,6 +185,8 @@ const AppLayout = ({
             )}
           </div>
         </ScrollArea>
+
+        {sidebarPanel}
 
         {/* Sidebar Footer */}
         <div className="border-t border-sidebar-border p-2">
