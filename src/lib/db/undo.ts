@@ -84,8 +84,12 @@ export async function runUndo(
     }
     const schema = record.kind === 'create' || record.kind === 'drop' || !!record.change?.schema;
     // The undo is a change too: undoing it does the change again.
-    const own = plan.statements.find((s) => !/^(PRAGMA|ALTER TABLE .* DISABLE TRIGGER USER$|DROP TRIGGER)/.test(s)) ?? plan.statements[0];
-    const sql = `${own} /* undo of ${entryId}${schema ? '' : `: ${plan.restore} rows`} */`;
+    // The log keeps the first of its statements, and says how many there were:
+    // an UPDATE per row shown alone reads as if it changed one row.
+    const data = plan.statements.filter((s) => !/^(PRAGMA|ALTER TABLE .* DISABLE TRIGGER USER$|DROP TRIGGER)/.test(s));
+    const own = data[0] ?? plan.statements[0];
+    const note = [...(schema ? [] : [`${plan.restore} rows`]), ...(data.length > 1 ? [`first of ${data.length} statements`] : [])];
+    const sql = `${own} /* undo of ${entryId}${note.length ? `: ${note.join(', ')}` : ''} */`;
     const redo = redoRecord(record, plan, crypto.randomUUID(), sql);
     const redoLink = redo ? await saveUndoRecord(redo).catch(() => null) : null;
     auditGridWrite(conn, [sql], { ok: true, rows: schema ? undefined : plan.restore }, {

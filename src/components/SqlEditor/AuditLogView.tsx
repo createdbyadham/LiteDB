@@ -57,9 +57,22 @@ const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
  */
 const shortConnection = (connection: string) => connection.replace(/^(sqlite:).*[\\/]/, '$1');
 
-/** An undo's SQL ends in `/* undo of <id>: 13 rows *\/`; the id is the entry it put back. */
-const UNDO_NOTE = /\s*\/\* undo of ([^\s:*]+)[^*]*\*\/\s*$/;
+/**
+ * An undo's SQL ends in `/* undo of <id>: 13 rows, first of 13 statements *\/`:
+ * the id is the entry it put back, and the SQL before it the first statement
+ * it ran. Logs from before 2.10 leave out the count.
+ */
+const UNDO_NOTE = /\s*\/\* undo of ([^\s:,*]+)[^*]*\*\/\s*$/;
 const undoOf = (entry: AuditEntry) => UNDO_NOTE.exec(entry.sql)?.[1] ?? null;
+const undoStatements = (entry: AuditEntry) => Number(/first of (\d+) statements \*\/\s*$/.exec(entry.sql)?.[1] ?? 0);
+
+/** Under an undo's SQL, when that SQL is one of several or could read as touching fewer rows than it did. */
+function undoCaption(entry: AuditEntry): string | null {
+    const statements = undoStatements(entry);
+    if (statements > 1) return `The first of ${statements.toLocaleString()} statements the undo ran`;
+    if ((entry.actualRows ?? 0) > 1 && !/first of/.test(entry.sql)) return 'The first statement the undo ran';
+    return null;
+}
 
 /** Longer than this, the SQL folds to six lines with Show all under it. */
 const LONG_SQL = 320;
@@ -134,6 +147,7 @@ export function AuditLogView() {
                                 const originalId = undoOf(entry);
                                 const original = originalId ? byId.get(originalId) : undefined;
                                 const sql = entry.sql.replace(UNDO_NOTE, '');
+                                const caption = originalId ? undoCaption(entry) : null;
                                 const long = sql.length > LONG_SQL || sql.split('\n').length > 6;
                                 const open = expanded.has(entry.id);
                                 const wasUndoneAt = undoneAt.get(entry.id);
@@ -185,6 +199,7 @@ export function AuditLogView() {
 
                                         <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-2">
                                             <SqlPreview sql={sql} className={cn(long && !open && 'line-clamp-6')} />
+                                            {caption && <p className="mt-1 text-[11px] leading-4 text-muted-foreground">{caption}</p>}
                                             {long && (
                                                 <button
                                                     type="button"
