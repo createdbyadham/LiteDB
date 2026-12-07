@@ -137,28 +137,40 @@ generated SQL never runs unattended: see [Write safety](docs/write-safety.md).
 
 LiteDB is a SQLite, Postgres and MySQL desktop client with an agent and a
 write-safety layer. It is not a replacement for a general DBA workbench.
-If a mark in another column is wrong or out of date, please open an issue.
+Checked in December 2026. If a mark in another column is wrong or out of date,
+please open an issue.
 
-| | LiteDB | TablePlus | Beekeeper Studio | DBeaver |
-| --- | :---: | :---: | :---: | :---: |
-| SQLite + PostgreSQL | ✓ | ✓ | ✓ | ✓ |
-| MySQL / MariaDB | ✓ | ✓ | ✓ | ✓ |
-| SQL Server, Oracle and the rest | ✗ | ✓ | ✓ | ✓ |
-| SSH tunnel / jump host | ✓ | ✓ | ✓ | ✓ |
-| ERD | ✓ | paid | plugins | ✓ |
-| Text to SQL (local or cloud) | ✓ | ✗ | ✗ | Pro AI |
-| Write safety (classify, row-count approval, audit) | ✓ | ✗ | ✗ | ✗ |
-| MCP server through those guardrails | ✓ | ✗ | ✗ | ✗ |
-| An agent's write waits for Approve, with the rows it changes | ✓ | ✗ | ✗ | ✗ |
-| Undo a change after it ran, from the audit log | ✓ | ✗ | ✗ | ✗ |
-| pgvector semantic search in the app | ✓ | ✗ | ✗ | ✗ |
-| JDBC / every obscure driver | ✗ | ✗ | ✗ | ✓ |
-| Native polish / years of query UX | ✗ | ✓ | ✗ | ✗ |
+| | LiteDB | Tabularis | TablePlus | Beekeeper Studio | DBeaver |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| SQLite + PostgreSQL | ✓ | ✓ | ✓ | ✓ | ✓ |
+| MySQL / MariaDB | ✓ | ✓ | ✓ | ✓ | ✓ |
+| SQL Server, Oracle and the rest | ✗ | plugins | ✓ | ✓ | ✓ |
+| SSH tunnel / jump host | ✓ | ✓ | ✓ | ✓ | ✓ |
+| ERD | ✓ | ✓ | paid | plugins | ✓ |
+| SQL notebooks | ✗ | ✓ | ✗ | ✗ | ✗ |
+| Text to SQL (local or cloud) | ✓ | ✓ | ✗ | ✗ | Pro AI |
+| Write safety (classify, approve, audit) | ✓ | ✓ | ✗ | ✗ | ✗ |
+| MCP server for agents | ✓ | ✓ | ✗ | ✗ | PRO 26.3 |
+| An agent's write waits for Approve | ✓ | ✓ | ✗ | ✗ | asks per tool |
+| Approval shows the row count and the rows it changes | ✓ | plan only | ✗ | ✗ | ✗ |
+| Undo a change after it ran, from the audit log | ✓ | ✗ | ✗ | ✗ | ✗ |
+| pgvector semantic search in the app | ✓ | ✗ | ✗ | ✗ | ✗ |
+| JDBC / every obscure driver | ✗ | ✗ | ✗ | ✗ | ✓ |
+| Native polish / years of query UX | ✗ | ✗ | ✓ | ✗ | ✗ |
 
 The loss that matters in practice is **three dialects**. If you need SQL Server
 or Oracle, use those tools. Use this one when a model is allowed near the
 database, when production should be hard to change by accident, or when
 pgvector is the point.
+
+**Tabularis** is the closest: an open-source Tauri client whose MCP server
+also classifies an agent's SQL, has a read-only mode, and holds writes for
+approval with the SQL and its query plan. It has more drivers through
+plugins, and SQL notebooks. What LiteDB adds is an approval that shows how
+many rows a write changes and which ones, and Undo after it ran.
+**DBeaver PRO** (Lite, Enterprise and Ultimate) runs a local MCP server from
+26.3, turned on per connection, and each of its AI tools can be set to ask
+before it runs.
 
 ## Docs
 
