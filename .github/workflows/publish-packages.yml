@@ -1,7 +1,8 @@
 name: Publish packages
 
 # Runs when a release is published, or by hand with a tag (Actions > Publish
-# packages > Run workflow) to publish one again. Each store gets its own job.
+# packages > Run workflow) to publish one again, to every store or, with
+# "only", to one of them. Each store gets its own job.
 # A missing secret fails that store and leaves the others running.
 #
 # Secrets:
@@ -31,6 +32,11 @@ on:
         description: Release tag (v2.4.0)
         required: true
         type: string
+      only:
+        description: One store only (homebrew, winget, scoop, aur or flathub); empty runs them all
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -60,6 +66,7 @@ jobs:
 
   homebrew:
     needs: guard
+    if: ${{ !inputs.only || inputs.only == 'homebrew' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +101,7 @@ jobs:
 
   winget:
     needs: guard
+    if: ${{ !inputs.only || inputs.only == 'winget' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,6 +125,7 @@ jobs:
 
   scoop:
     needs: guard
+    if: ${{ !inputs.only || inputs.only == 'scoop' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -158,6 +167,7 @@ jobs:
 
   aur:
     needs: guard
+    if: ${{ !inputs.only || inputs.only == 'aur' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -196,6 +206,7 @@ jobs:
 
   flathub:
     needs: guard
+    if: ${{ !inputs.only || inputs.only == 'flathub' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

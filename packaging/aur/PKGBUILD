@@ -1,3 +1,5 @@
+# Maintainer: Adham Ehab <createdbyadham at gmail dot com>
+
 pkgname=litedb-bin
 pkgver=2.7.0
 pkgrel=1
