@@ -264,34 +264,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: bash packaging/publish/upload-windows.sh
 
-  # The Claude Desktop extension, litedb.mcpb. It carries litedb-mcp's own
-  # version, not the app's, and is built from the tagged sources.
+  # The Claude Desktop extension, litedb.mcpb: see attach-mcpb.yml.
   publish-mcpb:
     name: Attach the Claude Desktop extension
     needs: publish
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # node:sqlite is unflagged from Node 24 onwards, and the build starts
-      # what it built to ask it for its tools.
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build the Claude Desktop extension
-        run: npm run mcp:mcpb
-
-      - name: Validate its manifest
-        run: npx --yes @anthropic-ai/mcpb@2.1.2 validate mcp/dist-mcpb/manifest.json
-
-      - name: Attach it to the draft release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" mcp/dist-mcpb/litedb.mcpb --clobber --repo "$REPO"
+    uses: ./.github/workflows/attach-mcpb.yml
+    with:
+      tag: ${{ github.ref_name }}
