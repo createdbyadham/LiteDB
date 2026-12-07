@@ -29,8 +29,8 @@ second, unseen `library` schema. All arms run with `--repair 1`.
 | --- | ---: | ---: | ---: |
 | `qwen2.5-coder:7b` local | 77.3% | 82.5% | 67.6% |
 | `qwen2.5-coder:7b` + `--fewshot 3` | **85.6%** | 90.5% | **76.5%** |
-| `gpt-5.6-luna` cloud | 99.0% |, |, |
-| `gpt-5.6-luna` + `--fewshot 3` | 99.0% |, |, |
+| `gpt-5.6-luna` cloud | 99.0% | not recorded | not recorded |
+| `gpt-5.6-luna` + `--fewshot 3` | 99.0% | not recorded | not recorded |
 
 ### Unseen schema (12 held-out `library` cases)
 
@@ -108,7 +108,7 @@ A single pass/fail number hides which problem you have, so failures are typed:
 
 | Outcome | Meaning | Counted against the model |
 | --- | --- | --- |
-| `pass` | Result set matched the reference |, |
+| `pass` | Result set matched the reference | No |
 | `wrong_result` | Valid SQL, answered the wrong question | Yes |
 | `invalid_sql` | Did not execute, bad syntax, unknown column | Yes |
 | `guard_rejected` | Not a single read-only statement | Yes |
@@ -246,7 +246,7 @@ Net of that, case by case:
 | Arm | Fixed | Broken | Net |
 | --- | --- | --- | ---: |
 | `--directive` | `wf-06`, `wf-15` | `wf-19` | +1 |
-| `--repair 1` | `wf-03`, `wf-06` |, | +2 |
+| `--repair 1` | `wf-03`, `wf-06` | none | +2 |
 | Both | `wf-03`, `wf-06`, `wf-15` | `wf-19` | +2 |
 
 **Repair wins, and the directive adds nothing on top of it.** Both arms score

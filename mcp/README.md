@@ -103,8 +103,8 @@ For PostgreSQL or MySQL (`mysql://` or `mariadb://`), swap the env block:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | *(none)* | the app's currently open database | `mcp-handoff.json` beside the `audit` folder. Removed on disconnect and when the app quits. A crash can leave it until the next time the window opens. |
-| `LITEDB_SQLITE_PATH` |, | Path to a SQLite file. Mutually exclusive with the next. Wins over the app. |
-| `LITEDB_DATABASE_URL` |, | `postgres://…`, `mysql://…` or `mariadb://…` connection string. Wins over the app. |
+| `LITEDB_SQLITE_PATH` | unset | Path to a SQLite file. Mutually exclusive with the next. Wins over the app. |
+| `LITEDB_DATABASE_URL` | unset | `postgres://…`, `mysql://…` or `mariadb://…` connection string. Wins over the app. |
 | `LITEDB_POLICY` | app dropdown, or `read-only` for env | `read-only`, `guarded`, or `unrestricted`. |
 | `LITEDB_MAX_ROWS` | `200` | Cap on rows returned by one tool call. |
 | `LITEDB_AUDIT_PATH` | the desktop app's log | Where statements are recorded. |
