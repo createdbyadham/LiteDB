@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **History, Saved and the audit log read as one panel.** In all three the SQL leads each row and its details sit quietly under it, grouped by day, and SQL no longer breaks in the middle of a word. The audit log is a timeline: who sent each statement, whether it was approved, and how many rows it changed, next to Undo. An undo names the change it put back ("Undo of the 9:20 PM change") instead of an internal id, and the change it undid says when ("Undone 9:21 PM"). Its SQL is marked as the first of the statements it ran, so an undo of 13 rows no longer reads as `WHERE "id" = 1` alone. History has a This connection / All connections switch, and Clear asks first.
-- **The Windows installers have LiteDB's own artwork.** The setup wizard and the .msi show the LiteDB mark in their header and side panel instead of the NSIS and WiX defaults.
+- **The Windows installers have LiteDB's own artwork.** In place of the NSIS and WiX defaults, the setup wizard and the .msi show the LiteDB mark, and Star leaning over the edge of a table, holding on by its fingertips.
 
 ### Fixed
 
