@@ -14,14 +14,13 @@ name: Publish packages
 #   AUR_SSH_PRIVATE_KEY     SSH key registered on aur.archlinux.org for litedb-bin
 #   AUR_USERNAME
 #   AUR_EMAIL               the address registered on the AUR account
-#   FLATHUB_TOKEN           PAT that can fork flathub/com.adhamehab.litedb
 # Homebrew's and Scoop's main repos take self-submitted apps only past a
 # popularity bar (Homebrew: 225 stars), so the tap and bucket are LiteDB's own.
 # The Homebrew, Scoop and winget jobs use the scripts of the commit the run
 # starts from, so a manual run from main can publish an older tag.
-# The Flathub repo does not exist until the app is accepted. The job still
-# builds the manifest and uploads it as an artifact for the first submission:
-# https://github.com/flathub/flathub/wiki/App-Submission
+# There is no Flathub job: Flathub's policy bars AI tools from automating its
+# pull requests and AI-assisted content in manifests, so a Flathub listing has
+# to be submitted and kept up by hand.
 
 on:
   release:
@@ -33,7 +32,7 @@ on:
         required: true
         type: string
       only:
-        description: One store only (homebrew, winget, scoop, aur or flathub); empty runs them all
+        description: One store only (homebrew, winget, scoop or aur); empty runs them all
         required: false
         type: string
         default: ''
@@ -203,55 +202,3 @@ jobs:
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_message: "Update to ${{ needs.guard.outputs.version }}"
-
-  flathub:
-    needs: guard
-    if: ${{ !inputs.only || inputs.only == 'flathub' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.guard.outputs.tag }}
-      - name: Require token
-        env:
-          FLATHUB_TOKEN: ${{ secrets.FLATHUB_TOKEN }}
-        run: |
-          if [ -z "$FLATHUB_TOKEN" ]; then
-            echo "::error::FLATHUB_TOKEN is not set."
-            exit 1
-          fi
-      - name: Install generators
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-pip python3-venv
-          git clone --depth 1 https://github.com/flatpak/flatpak-builder-tools.git "$RUNNER_TEMP/flatpak-builder-tools"
-          python3 -m venv "$RUNNER_TEMP/flatpak-venv"
-          "$RUNNER_TEMP/flatpak-venv/bin/pip" install -r "$RUNNER_TEMP/flatpak-builder-tools/node/requirements.txt"
-          "$RUNNER_TEMP/flatpak-venv/bin/pip" install -r "$RUNNER_TEMP/flatpak-builder-tools/cargo/requirements.txt"
-      - name: Vendor npm and cargo sources
-        env:
-          VERSION: ${{ needs.guard.outputs.version }}
-        run: |
-          set -euo pipefail
-          py="$RUNNER_TEMP/flatpak-venv/bin/python"
-          "$py" "$RUNNER_TEMP/flatpak-builder-tools/node/flatpak-node-generator.py" \
-            npm package-lock.json -o "$RUNNER_TEMP/node-sources.json"
-          "$py" "$RUNNER_TEMP/flatpak-builder-tools/cargo/flatpak-cargo-generator.py" \
-            src-tauri/Cargo.lock -o "$RUNNER_TEMP/cargo-sources.json"
-          "$py" packaging/flathub/assemble.py \
-            --version "$VERSION" \
-            --commit "$(git rev-parse HEAD)" \
-            --cargo "$RUNNER_TEMP/cargo-sources.json" \
-            --npm "$RUNNER_TEMP/node-sources.json" \
-            --output "$RUNNER_TEMP/flathub"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: flathub-manifest
-          path: ${{ runner.temp }}/flathub
-          if-no-files-found: error
-      - name: Open Flathub pull request
-        env:
-          GH_TOKEN: ${{ secrets.FLATHUB_TOKEN }}
-          VERSION: ${{ needs.guard.outputs.version }}
-        run: bash packaging/publish/flathub.sh "$VERSION" "$RUNNER_TEMP/flathub"
