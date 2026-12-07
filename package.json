@@ -1,7 +1,7 @@
 {
   "name": "LiteDB",
   "private": true,
-  "version": "2.9.0",
+  "version": "2.10.0",
   "description": "Desktop client for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your approval, and any change can be undone",
   "repository": {
     "type": "git",

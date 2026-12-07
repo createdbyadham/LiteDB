@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-07
+
 ### Added
 
 - **Try it with a sample database.** The first screen offers a small shop database (customers, products, orders) made in LiteDB's own data folder, so you can try an agent on something other than your own data. A guide in the sidebar walks through it: connect Claude Code, ask it to move the 13 customers in France to Germany, approve the exact rows, then Undo. Each step ticks itself off as it happens. Without an agent, the guide runs the same change in the SQL editor. "Start over" makes a fresh copy.
@@ -255,6 +257,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Download badge and release links updated to v2.1.0
 
+[2.10.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0
 [2.9.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.9.0
 [2.8.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.8.0
 [2.7.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.7.0
