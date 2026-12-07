@@ -73,4 +73,5 @@ next to your own statements.
 `npm run mcp:mcpb` builds `mcp/dist-mcpb/litedb.mcpb`, the `litedb-mcp` package
 with everything it needs in one file, to install from Claude Desktop's
 Settings → Extensions. It follows the LiteDB window, or uses the SQLite file or
-URL given in its settings.
+URL given in its settings. Every GitHub release has it attached as
+`litedb.mcpb`.
