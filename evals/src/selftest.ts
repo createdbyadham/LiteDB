@@ -16,7 +16,7 @@ import { evaluateScript } from '../../src/lib/sqlPolicy';
 import { buildCountQuery, buildExplainQuery, buildTableCountQuery, previewStatement } from '../../src/lib/impactPreview';
 import { ROW_PROBE_LIMIT } from '../../src/lib/schemaSamples';
 import { buildValidateQuery, canValidate, validateScript } from '../../src/lib/sqlValidator';
-import { createSqliteFixture } from './fixture';
+import { createPostgresFixture, createSqliteFixture } from './fixture';
 import { loadCases } from './loadCases';
 import { selectExemplars } from '../../src/lib/fewShot';
 import {
@@ -979,9 +979,99 @@ async function main(): Promise<void> {
         check('a refusal does not read as SQL', !looksLikeSql('I cannot answer that, there is no orders table.') && !looksLikeSql('Sorry, which table?') && !looksLikeSql(''));
     }
 
+    await postgresChecks();
+
     console.log('');
     console.log(failures === 0 ? 'self-test passed' : `self-test FAILED (${failures})`);
     process.exitCode = failures === 0 ? 0 : 1;
+}
+
+/**
+ * The Postgres fixture against a real server, when one is named:
+ * `EVAL_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/db npm run eval:selftest`.
+ *
+ * Its second safety layer is a READ ONLY transaction, which a COMMIT can end,
+ * rather than a read-only connection. And every run shares one client, which
+ * the runner's workers use at the same time.
+ */
+async function postgresChecks(): Promise<void> {
+    process.stdout.write('\nfixture, Postgres\n');
+    const url = process.env.EVAL_POSTGRES_URL;
+    if (!url) {
+        process.stdout.write('  skip set EVAL_POSTGRES_URL to run these against a server\n');
+        return;
+    }
+
+    const fixture = await createPostgresFixture(url);
+    try {
+        const statuses = async () => JSON.stringify(await fixture.run('SELECT id, status FROM orders ORDER BY id'));
+        const before = await statuses();
+        const refused = (sql: string) => fixture.run(sql).then(() => false, () => true);
+
+        check('the fixture refuses a bare write', await refused("UPDATE orders SET status = 'x'"));
+        check(
+            'and a write behind a COMMIT in the same string',
+            await refused("SELECT 1; COMMIT; UPDATE orders SET status = 'x'"),
+            'the simple query protocol runs every statement, the COMMIT ends the READ ONLY transaction',
+        );
+        const slow = fixture.run('SELECT pg_sleep(0.2)');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const overlapped = refused("UPDATE orders SET status = 'x'");
+        await slow;
+        check(
+            'and a write sent while another query runs',
+            await overlapped,
+            "the slow query's ROLLBACK ended the transaction the write was sent into",
+        );
+        check('none of them changed a row', (await statuses()) === before);
+
+        const [bad, good] = await Promise.allSettled([
+            fixture.run('SELECT nope FROM orders'),
+            fixture.run('SELECT COUNT(*) FROM customers'),
+        ]);
+        check(
+            'a failing query does not fail the one sent beside it',
+            bad.status === 'rejected' && good.status === 'fulfilled' && good.value[0][0] === 8,
+            good.status === 'rejected' ? String(good.reason) : '',
+        );
+    } finally {
+        await fixture.close();
+    }
+
+    // Both dialects load the same rows, so each case has one answer. A case
+    // that answers differently on Postgres scores a model by the engine it
+    // ran on, and so does a value the fixture reads back differently.
+    process.stdout.write('\ngolden set, Postgres\n');
+    const cases = applicableCases(applicableCases(loadCases(), 'sqlite'), 'postgres');
+    let compared = 0;
+    let disagreements = 0;
+    for (const name of ['storefront', 'library'] as const) {
+        const sqlite = await createSqliteFixture({ name, includeSamples: false });
+        const postgres = await createPostgresFixture(url, { name, includeSamples: false });
+        try {
+            for (const evalCase of cases.filter((c) => (c.fixture ?? 'storefront') === name)) {
+                const sqliteSql = referenceSqlFor(evalCase, 'sqlite');
+                const postgresSql = referenceSqlFor(evalCase, 'postgres');
+                if (!sqliteSql || !postgresSql) continue;
+                compared++;
+                const verdict = compareResultSets(await postgres.run(postgresSql), await sqlite.run(sqliteSql), {
+                    ordered: evalCase.ordered ?? false,
+                });
+                if (!verdict.equal) {
+                    disagreements++;
+                    process.stdout.write(`       ${evalCase.id}: ${verdict.reason}\n`);
+                }
+            }
+        } finally {
+            await sqlite.close();
+            await postgres.close();
+        }
+    }
+    check(
+        'every case has the same answer on SQLite and Postgres',
+        compared > 0 && disagreements === 0,
+        `${disagreements} of ${compared} differ`,
+    );
 }
 
 main().catch((error: unknown) => {

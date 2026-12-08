@@ -492,7 +492,10 @@ is hostile. Two independent layers:
    matching is required because Postgres permits data-modifying CTEs.
 2. **Engine enforcement** (`src/fixture.ts`), SQLite runs on a read-only
    connection to a throwaway temp file; Postgres runs every query inside a
-   `BEGIN READ ONLY` transaction that is always rolled back.
+   `BEGIN READ ONLY` transaction that is always rolled back. Queries take
+   turns on its one client and each must be a single statement, because
+   overlapping runs, or a `COMMIT` stacked in front of a write, would let the
+   write out of the transaction.
 
 Either layer alone is insufficient, and the self-test asserts both. The guard's
 keyword scan was silently dead when first written, a `\b` in a template literal
@@ -619,7 +622,7 @@ Results are written to `results/<tag>.json` and `results/<tag>.md`.
 
 ## CI
 
-- **Every pull request** runs the self-test and golden-set verification. No
-  credentials, no cost.
+- **Every pull request** runs the self-test and golden-set verification, on
+  SQLite and on a Postgres service, for both fixtures. No credentials, no cost.
 - Scored runs (`npm run eval` with a live provider) are local or manual only;
   they are not scheduled in GitHub Actions.

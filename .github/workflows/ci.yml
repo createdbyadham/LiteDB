@@ -9,6 +9,21 @@ on:
 jobs:
   frontend:
     runs-on: ubuntu-latest
+    # pgvector's image, not plain Postgres, so a check of vector search can
+    # create the extension.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: litedb
+          POSTGRES_DB: litedb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d litedb"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      EVAL_POSTGRES_URL: postgres://postgres:litedb@127.0.0.1:5432/litedb
     steps:
       - uses: actions/checkout@v4
 
@@ -91,12 +106,27 @@ jobs:
 
       # URL parsing, CSV, SQL literals and copy formats, cell parsing and the
       # statement under the cursor: what decides the text sent to a database.
+      # The structure editor's checks need a server, the Postgres service, to
+      # show that the SQL it plans runs and that Undo puts each table back.
       - name: Unit self-test
         run: npm run test:unit
 
   evals:
     name: Eval harness (no API calls)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: litedb
+          POSTGRES_DB: litedb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d litedb"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      EVAL_POSTGRES_URL: postgres://postgres:litedb@127.0.0.1:5432/litedb
     steps:
       - uses: actions/checkout@v4
 
@@ -111,14 +141,27 @@ jobs:
 
       # Verifies the harness itself: guard, comparator, fixture isolation and
       # outcome classification, using a stubbed model. Costs nothing, so it
-      # runs on every pull request.
+      # runs on every pull request. On Postgres the fixture's read-only layer
+      # is a transaction, not a connection, so it is checked there too, and
+      # every case must give the same answer on both engines.
       - name: Harness self-test
         run: npm run eval:selftest
 
-      # Executes every reference query in the golden set. Catches a broken
-      # case before it can masquerade as a model failure in a scored run.
+      # Executes every reference query in the golden set, on both fixtures.
+      # Catches a broken case before it can masquerade as a model failure in
+      # a scored run.
       - name: Verify golden set
-        run: npm run eval:verify
+        run: |
+          npm run eval:verify
+          npm run eval:verify -- --fixture library
+
+      # A case can carry its own SQL per dialect, and Postgres refuses some of
+      # what SQLite runs (a column missing from GROUP BY, text compared with a
+      # number), so a case that passes above can still break a Postgres run.
+      - name: Verify golden set on Postgres
+        run: |
+          npm run eval:verify -- --dialect postgres
+          npm run eval:verify -- --dialect postgres --fixture library
 
   mcp:
     name: MCP server (no API calls)
@@ -207,8 +250,19 @@ jobs:
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -plitedb"
           --health-interval 5s --health-timeout 5s --health-retries 30
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: litedb
+          POSTGRES_DB: litedb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d litedb"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     env:
       EVAL_MYSQL_URL: mysql://root:litedb@127.0.0.1:3306/litedb
+      EVAL_POSTGRES_URL: postgres://postgres:litedb@127.0.0.1:5432/litedb
     defaults:
       run:
         working-directory: src-tauri
@@ -233,6 +287,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       # The native SQLite engine against real files: row limits, rollback,
-      # cancel, data_version. The Postgres test skips without EVAL_POSTGRES_URL.
+      # cancel, data_version. The MySQL and Postgres engines against the
+      # services above, since how a server sends a numeric, a date or an enum
+      # back only shows on a real one.
       - name: Test
         run: cargo test

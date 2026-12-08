@@ -59,6 +59,16 @@ with `EVAL_MYSQL_URL=mysql://root:litedb@127.0.0.1:3306/litedb`. For MariaDB,
 run `mariadb:11.4` with `MARIADB_ROOT_PASSWORD` and `MARIADB_DATABASE` and use a
 `mariadb://` URL.
 
+The Postgres checks in `test:unit`, `eval:selftest` and `cargo test` run when
+`EVAL_POSTGRES_URL` names a server, and `npm run eval:verify -- --dialect postgres`
+needs one, such as
+`docker run -e POSTGRES_PASSWORD=litedb -e POSTGRES_DB=litedb -p 5432:5432 pgvector/pgvector:pg17`
+with `EVAL_POSTGRES_URL=postgres://postgres:litedb@127.0.0.1:5432/litedb`. The
+eval fixture drops and rebuilds tables named `customers`, `orders` and the
+like, so give them a database of their own and run them one at a time: the
+structure editor's checks compare the whole catalog before and after each
+change.
+
 ## Pull Request Process
 
 1. **Fork** the repository and create a feature branch from `main`:

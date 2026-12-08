@@ -226,14 +226,29 @@ export async function createPostgresFixture(
 
     const baseSchema = await introspectPostgres(client);
 
-    const run = async (sql: string): Promise<unknown[][]> => {
-        await client.query('BEGIN READ ONLY');
-        try {
-            const res = await client.query({ text: sql, rowMode: 'array' });
-            return res.rows as unknown[][];
-        } finally {
-            await client.query('ROLLBACK');
-        }
+    // One run at a time. Every run shares this client, and the runner's
+    // workers and the sample collection overlap them. Interleaved, one run's
+    // ROLLBACK would end the transaction another run's query was sent into,
+    // so a write would commit, and a failing query would abort the
+    // transaction under the queries queued behind it.
+    let queue: Promise<unknown> = Promise.resolve();
+    const run = (sql: string): Promise<unknown[][]> => {
+        const turn = queue.then(async () => {
+            await client.query('BEGIN READ ONLY');
+            try {
+                // The extended protocol takes one statement. The simple one
+                // runs them all, so `SELECT 1; COMMIT; DELETE ...` would end
+                // the READ ONLY transaction and commit the DELETE. One
+                // statement cannot escape: a COMMIT ends a transaction that
+                // changed nothing, and the ROLLBACK undoes a SET.
+                const res = await client.query({ text: sql, rowMode: 'array', queryMode: 'extended' });
+                return res.rows as unknown[][];
+            } finally {
+                await client.query('ROLLBACK');
+            }
+        });
+        queue = turn.catch(() => undefined);
+        return turn;
     };
 
     const schema =
