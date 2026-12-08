@@ -9,7 +9,7 @@ import { mascot, starColor, useMascot, type MascotPerch } from '@/lib/mascot';
 import { registerDropTarget, useTableDrag } from '@/lib/tableDrag';
 import { cn } from '@/lib/utils';
 import { STAR, STAR_COLORS } from './art';
-import { H, MascotMotion, PEEK, W, type Point } from './motion';
+import { H, MascotMotion, PEEK, W, perchAt, type Perch } from './motion';
 import { narrate } from './narrate';
 
 /**
@@ -130,12 +130,8 @@ export function Star({ onActivate, onAsk }: StarProps) {
     const timeouts: ReturnType<typeof setTimeout>[] = [];
     let tries = 0;
 
-    const measure = (): Point | null => {
-      if (!element?.isConnected) return null;
-      const r = element.getBoundingClientRect();
-      const x = perch === 'home' ? r.left + r.width / 2 - W / 2 : r.right - 72 - W;
-      return { x: Math.round(x), y: Math.round(r.top - PEEK) };
-    };
+    const measure = (): Perch | null =>
+      element?.isConnected ? perchAt(perch, element.getBoundingClientRect(), window.innerWidth) : null;
     const update = () => {
       const p = measure();
       if (!p) return;
@@ -164,6 +160,8 @@ export function Star({ onActivate, onAsk }: StarProps) {
       timeouts.push(setTimeout(update, 90), setTimeout(update, 220));
     };
     find();
+    // A resized window moves a dialog's edge, and a shorter one can leave too
+    // little room above it.
     window.addEventListener('resize', update);
     return () => {
       timeouts.forEach(clearTimeout);
@@ -349,13 +347,15 @@ export function Star({ onActivate, onAsk }: StarProps) {
         hit: (x, y) => {
           const body = bodyRef.current;
           if (!body || mascot.get().perch !== 'home') return false;
-          // The part that shows above the edge, with some room around it.
+          // The part that shows above the edge, with some room around it: less
+          // of it when a window too short for all of it sinks it lower.
           const r = body.getBoundingClientRect();
-          return x >= r.left - 16 && x <= r.right + 16 && y >= r.top - 16 && y <= r.top + PEEK + 8;
+          const shown = Math.min(r.top + PEEK, motion.peekEdge);
+          return x >= r.left - 16 && x <= r.right + 16 && y >= r.top - 16 && y <= shown + 8;
         },
         drop: table => onAsk(table),
       }),
-    [onAsk],
+    [onAsk, motion],
   );
 
   // --- help with a failed query ------------------------------------------------------------

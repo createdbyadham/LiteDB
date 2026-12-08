@@ -9,7 +9,7 @@
 // eyes and glasses.
 
 import { Spring } from '@/lib/spring';
-import type { DrawnLook, MascotMood } from '@/lib/mascot';
+import type { DrawnLook, MascotMood, MascotPerch } from '@/lib/mascot';
 import { makeStar, STAR, WEAR, type StarArt, type StarState } from './art';
 
 /** What it wears for the connection's mode: reading glasses in Read-only, sunglasses in YOLO. */
@@ -20,6 +20,15 @@ export const { W, H, PEEK } = STAR;
 export interface Point {
   x: number;
   y: number;
+}
+
+/**
+ * Where it sits: its top left corner, and the edge it peeks over (px from
+ * the top of the window), where its body is cut off and its fingertips hold
+ * on. With room above the edge, that is PEEK below its top.
+ */
+export interface Perch extends Point {
+  edge: number;
 }
 
 export interface MotionElements {
@@ -122,6 +131,23 @@ function arcControl(from: Point, to: Point): Point {
 function flightTime(from: Point, to: Point): number {
   const c = arcControl(from, to);
   return clamp(Math.sqrt((2 * (from.y - 2 * c.y + to.y)) / GRAVITY), 0.36, 0.75);
+}
+
+/**
+ * Where it perches on what it peeks over (the status bar's box, or a
+ * dialog's): in the middle of the status bar, or near a dialog's right end,
+ * clear of its close button, with PEEK of it above the top edge.
+ *
+ * In a small window it stays on screen. It never hangs off a side, and when
+ * the edge is too near the top of the window to show that much of it, it
+ * sinks further behind the edge instead of rising out of the window. The
+ * edge stays on the target's top either way, which is where a dialog hides
+ * the rest of it: cut anywhere else, its fingertips would hold on to nothing.
+ */
+export function perchAt(perch: MascotPerch, target: { left: number; right: number; top: number }, viewWidth: number): Perch {
+  const x = perch === 'home' ? (target.left + target.right) / 2 - W / 2 : target.right - 72 - W;
+  const edge = Math.round(target.top);
+  return { x: Math.round(clamp(x, 0, Math.max(0, viewWidth - W))), y: Math.max(0, edge - PEEK), edge };
 }
 
 export class MascotMotion {
@@ -299,26 +325,31 @@ export class MascotMotion {
     this.frame = requestAnimationFrame(this.tick);
   }
 
+  /** The edge it peeks over, px from the top of the window; Infinity in the air. */
+  get peekEdge(): number {
+    return this.edge;
+  }
+
   /** Put it on a perch with no motion (first appearance). */
-  place(p: Point) {
+  place(p: Perch) {
     this.x.snap(p.x);
     this.y.snap(p.y);
-    this.edge = p.y + PEEK;
+    this.edge = p.edge;
     this.render(0);
   }
 
   /** The perch moved (window resized, the dialog finished zooming in): glide with it. */
-  follow(p: Point) {
+  follow(p: Perch) {
     if (this.hop) {
       // The arc bends toward the new spot on the next frame.
       this.hop.target = p;
-      this.hop.arriveEdge = p.y + PEEK;
+      this.hop.arriveEdge = p.edge;
     } else if (this.reduced) {
       this.place(p);
     } else {
       this.x.target = p.x;
       this.y.target = p.y;
-      this.edge = p.y + PEEK;
+      this.edge = p.edge;
     }
     this.kick();
   }
@@ -327,7 +358,7 @@ export class MascotMotion {
    * Hop to a new perch: let go and crouch, spring off, fly a real arc, sink
    * behind the new edge, squash on landing, take hold.
    */
-  jumpTo(p: Point) {
+  jumpTo(p: Perch) {
     if (this.reduced) {
       this.cancelHop();
       this.place(p);
@@ -343,7 +374,7 @@ export class MascotMotion {
       t: 0,
       duration: 0.5,
       leaveEdge,
-      arriveEdge: p.y + PEEK,
+      arriveEdge: p.edge,
       cleared: false,
       aboveArrival: false,
       timer: undefined,
@@ -544,11 +575,15 @@ export class MascotMotion {
     this.kick();
   }
 
-  /** Whether a point is on its face, near the middle of its eyes. */
+  /**
+   * Whether a point is on its face, near the middle of its eyes. Not below
+   * the edge: sunk low on a perch near the top of the window, its eyes can
+   * be behind it.
+   */
   private nearFace(p: Point) {
     const ex = this.x.value + STAR.eye.x;
     const ey = this.y.value + this.lift.value + this.rise.value + STAR.eye.y;
-    return Math.hypot(p.x - ex, p.y - ey) < CROSS_RADIUS;
+    return p.y < this.edge && Math.hypot(p.x - ex, p.y - ey) < CROSS_RADIUS;
   }
 
   // --- being petted ------------------------------------------------------------------
@@ -1256,7 +1291,11 @@ export class MascotMotion {
 
     if (!hop.cleared) {
       this.edge = hop.leaveEdge;
-      if (bottom < hop.leaveEdge - 0.5 || now - hop.started > 700) {
+      // Clear once its body is above the edge it left. From a perch sunk low
+      // near the top of the window it never rises that far, and the edge
+      // would hide it as it falls: past the top of the arc, it is as clear as
+      // it gets.
+      if (bottom < hop.leaveEdge - 0.5 || this.y.velocity > 0 || now - hop.started > 700) {
         hop.cleared = true;
         this.edge = Infinity;
       }

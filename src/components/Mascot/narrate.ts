@@ -60,6 +60,16 @@ export function readTables(sql: string): string[] {
 }
 
 /**
+ * Why an agent's statement didn't run: you said no to it, or the
+ * connection's mode refused it. Read-only is the only mode that refuses a
+ * statement outright.
+ */
+function whyStopped(e: AuditEntry): string {
+  if (e.decision === 'declined') return 'You declined it';
+  return e.policy === 'read-only' ? 'The connection is read-only' : 'The safety mode blocked it';
+}
+
+/**
  * One line for a batch of an agent's statements, most important first:
  * something refused, something waiting on you, a change, a failure, and only
  * then the reads, which are most of what an agent does.
@@ -72,8 +82,11 @@ export function narrate(entries: AuditEntry[], recentReads: string[] = []): Narr
   const who = agentName(entries.find((e) => e.client)?.client);
   const on = (e: AuditEntry) => (e.table && !SYSTEM_TABLE.test(e.table) ? ` on ${e.table}` : '');
 
-  const blocked = entries.find((e) => e.decision === 'blocked' || e.decision === 'declined');
-  if (blocked) return { text: `Stopped ${who}: ${blocked.verb}${on(blocked)} isn't allowed here`, react: 'shake' };
+  // A refused or declined script is logged a statement at a time, its reads
+  // included. Name a write: that is what was stopped.
+  const stopped = entries.filter((e) => e.decision === 'blocked' || e.decision === 'declined');
+  const blocked = stopped.find(isWrite) ?? stopped[0];
+  if (blocked) return { text: `${who}'s ${blocked.verb || 'statement'}${on(blocked)} didn't run. ${whyStopped(blocked)}`, react: 'shake' };
 
   const pending = entries.find((e) => e.decision === 'pending');
   if (pending) return { text: `${who} wants to run ${pending.verb}${on(pending)}. It's waiting for your approval`, react: 'attend' };

@@ -63,6 +63,9 @@ import {
     typeThrough,
     type InlinePrompt,
 } from '../inlineSuggest';
+import type { AuditEntry } from '../auditLog';
+import { narrate } from '../../components/Mascot/narrate';
+import { perchAt } from '../../components/Mascot/motion';
 
 let failures = 0;
 
@@ -807,6 +810,74 @@ check(
     postgresTarget({ ...base, ssl: true, sslMode: 'verify-full', sslRootCert: '/ca.pem' }).endsWith('?sslmode=verify-full&sslrootcert=%2Fca.pem'),
 );
 check('the old checkbox still means require', postgresTarget({ ...base, ssl: true }).endsWith('?sslmode=no-verify'));
+
+process.stdout.write('\nWhat Star says when an agent is stopped\n');
+/** An agent's statement as the log records it: a DELETE that Read-only refused. */
+const agentEntry = (patch: Partial<AuditEntry>): AuditEntry => ({
+    id: 'e1', at: '2026-12-09T10:00:00Z', provenance: 'ai', connection: 'sqlite:/shop.db', dialect: 'sqlite',
+    sql: 'DELETE FROM orders WHERE id = 1', kind: 'write', verb: 'DELETE', table: 'orders', policy: 'read-only',
+    decision: 'blocked', outcome: 'not-run', error: null, estimatedRows: null, actualRows: null, durationMs: null,
+    model: null, prompt: null, client: 'claude-ai', ...patch,
+});
+const said = (...entries: AuditEntry[]) => narrate(entries)?.text;
+equal(
+    'refused in Read-only: what did not run, and why, with a shake of the head',
+    narrate([agentEntry({})]),
+    { text: "Claude's DELETE on orders didn't run. The connection is read-only", react: 'shake' },
+);
+equal('declined: you said no', said(agentEntry({ decision: 'declined', policy: 'guarded' })), "Claude's DELETE on orders didn't run. You declined it");
+equal(
+    'a script is stopped whole: the write is named, not the read logged before it',
+    said(agentEntry({ sql: 'SELECT * FROM orders', kind: 'read', verb: 'SELECT', table: null }), agentEntry({})),
+    "Claude's DELETE on orders didn't run. The connection is read-only",
+);
+equal(
+    'refused in any other mode, the safety mode did it',
+    said(agentEntry({ policy: 'guarded' })),
+    "Claude's DELETE on orders didn't run. The safety mode blocked it",
+);
+equal(
+    'a statement that does not start with a keyword is called a statement',
+    said(agentEntry({ sql: '(SELECT 1)', kind: 'unknown', verb: '', table: null, client: null })),
+    "An agent's statement didn't run. The connection is read-only",
+);
+equal(
+    'at its shortest: the shortest agent name, no table, and you declined it',
+    said(agentEntry({ client: 'zed', sql: 'SET x = 1', kind: 'session', verb: 'SET', table: null, decision: 'declined' })),
+    "Zed's SET didn't run. You declined it",
+);
+const longest = agentEntry({ client: 'claude-code', sql: 'TRUNCATE order_items', kind: 'destructive', verb: 'TRUNCATE', table: 'order_items' });
+equal(
+    'at its longest: the longest agent name, a table, and the longest reason',
+    said(longest),
+    "Claude Code's TRUNCATE on order_items didn't run. The connection is read-only",
+);
+// Its bubble is 280 px wide. Asking for approval is the longest thing it says
+// about a statement; saying why that statement didn't run is never longer.
+const asking = said({ ...longest, decision: 'pending' }) ?? '';
+check(
+    'never longer than asking for approval of the same statement',
+    [said(longest), said({ ...longest, policy: 'guarded' }), said({ ...longest, decision: 'declined' })].every((line) => (line?.length ?? Infinity) <= asking.length),
+    `asking is ${asking.length} characters`,
+);
+
+process.stdout.write('\nWhere Star perches\n');
+equal('in the middle of the status bar, PEEK above its top', perchAt('home', { left: 0, right: 1200, top: 776 }, 1200), { x: 568, y: 732, edge: 776 });
+equal('near the right end of a dialog, clear of its close button', perchAt('dialog', { left: 360, right: 840, top: 200 }, 1200), { x: 704, y: 156, edge: 200 });
+equal('on whole pixels', perchAt('approval', { left: 280.4, right: 919.6, top: 99.6 }, 1200), { x: 784, y: 56, edge: 100 });
+equal(
+    'a dialog near the top of a small window: it sinks behind the edge rather than rise out of the window',
+    perchAt('approval', { left: 0, right: 640, top: 20 }, 640),
+    { x: 504, y: 0, edge: 20 },
+);
+equal('a dialog taller than the window hides it, still inside the window', perchAt('dialog', { left: 0, right: 480, top: -30 }, 480), { x: 344, y: 0, edge: -30 });
+equal(
+    'measured again in a window made taller, it peeks out in full',
+    [perchAt('dialog', { left: 80, right: 560, top: 30 }, 640).y, perchAt('dialog', { left: 80, right: 560, top: 130 }, 640).y],
+    [0, 86],
+);
+equal('it never hangs off the left of the window', perchAt('dialog', { left: 0, right: 100, top: 200 }, 100), { x: 0, y: 156, edge: 200 });
+equal('...or the right', perchAt('home', { left: 1000, right: 1400, top: 500 }, 1200), { x: 1136, y: 456, edge: 500 });
 
 function definitionChecks(): void {
     process.stdout.write('\nstructure editor, column definitions\n');
