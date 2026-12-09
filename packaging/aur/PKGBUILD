@@ -3,15 +3,24 @@
 pkgname=litedb-bin
 pkgver=2.7.0
 pkgrel=1
-pkgdesc="SQLite, PostgreSQL and MySQL desktop client"
+pkgdesc="SQLite, PostgreSQL and MySQL client where AI agents' writes wait for approval"
 arch=('x86_64')
 url="https://github.com/createdbyadham/LiteDB"
 license=('MIT')
-depends=('fuse2')
+depends=('webkit2gtk-4.1' 'gtk3')
+provides=('litedb')
+conflicts=('litedb')
 options=('!strip')
-source_x86_64=("https://github.com/createdbyadham/LiteDB/releases/download/v${pkgver}/LiteDB_${pkgver}_amd64.AppImage")
+# The .deb rather than the AppImage: it carries the menu entry and the icons,
+# and runs on the system's WebKitGTK instead of one bundled with the app.
+source=("LICENSE-${pkgver}::https://raw.githubusercontent.com/createdbyadham/LiteDB/v${pkgver}/LICENSE")
+source_x86_64=("https://github.com/createdbyadham/LiteDB/releases/download/v${pkgver}/LiteDB_${pkgver}_amd64.deb")
+# The publish workflow fills these in with updpkgsums.
+sha256sums=('SKIP')
 sha256sums_x86_64=('SKIP')
 
 package() {
-  install -Dm755 "${srcdir}/LiteDB_${pkgver}_amd64.AppImage" "${pkgdir}/usr/bin/litedb"
+  # makepkg has already unpacked the .deb into control.tar.* and data.tar.*.
+  bsdtar -xf "${srcdir}"/data.tar.* -C "${pkgdir}"
+  install -Dm644 "${srcdir}/LICENSE-${pkgver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
