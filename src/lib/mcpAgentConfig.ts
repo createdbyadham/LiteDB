@@ -18,6 +18,45 @@ export function isWindowsHost(): boolean {
     return navigator.userAgent.includes('Windows') || navigator.platform.startsWith('Win');
 }
 
+/** The platform as the webview reports it: "MacIntel" on macOS, "Win32", "Linux x86_64". */
+function hostPlatform(): string {
+    return typeof navigator === 'undefined' ? '' : navigator.platform;
+}
+
+/** Why the running copy of LiteDB is a bad one for a config to name. */
+export type TemporaryInstall = 'translocated' | 'volume' | 'downloads';
+
+/**
+ * Whether `command`, the path a config would start, is a copy of LiteDB that
+ * is going away, on macOS. Opened from Downloads or straight from the .dmg,
+ * App Translocation runs the app from a random temporary path. Run from the
+ * disk image itself, the path goes with the image. Run from Downloads, it
+ * goes once the app is moved to Applications, as a Mac app is meant to be.
+ *
+ * Windows and Linux run an app where it is, and nothing there expects it to
+ * leave Downloads, so their paths are left alone.
+ */
+export function temporaryInstall(command: string, platform = hostPlatform()): TemporaryInstall | null {
+    if (!platform.startsWith('Mac')) return null;
+    // Case aside: APFS is case-insensitive, so the path can arrive as typed.
+    if (/\/AppTranslocation\//i.test(command)) return 'translocated';
+    if (/^\/Volumes\//i.test(command)) return 'volume';
+    if (/\/Downloads\//i.test(command)) return 'downloads';
+    return null;
+}
+
+const TEMPORARY_REASON: Record<TemporaryInstall, string> = {
+    translocated:
+        'macOS is running LiteDB from a random temporary path, because it was opened from Downloads or straight from the disk image. A config written now would point at a path that later disappears.',
+    volume: 'LiteDB is running from a disk image or an external drive. A config written now would stop working once it is ejected.',
+    downloads: 'LiteDB is running from your Downloads folder. A config written now would stop working once this copy is moved or deleted.',
+};
+
+/** What is wrong, and what to do, shown before an agent's config is written. */
+export function temporaryInstallWarning(kind: TemporaryInstall): string {
+    return `${TEMPORARY_REASON[kind]} Move LiteDB to Applications, open it from there, then connect again.`;
+}
+
 /** The npm package through npx, which needs Node 22.5+ where the host runs. */
 export function npxServerEntry(): ServerEntry {
     if (isWindowsHost()) {

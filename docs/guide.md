@@ -48,7 +48,8 @@ read-only asks first. The modes are described in
 ## Browsing and editing
 
 - Pick a table in the sidebar. In Postgres, the picker above it chooses the
-  schema. `Ctrl/Cmd+P` jumps to any table, connection or action.
+  schema. `Ctrl/Cmd+P` jumps to any table, connection or action, and
+  `Ctrl/Cmd+,` opens Settings.
 - Search, sort, and **Filter** by any column. A foreign-key value has an arrow
   that opens the row it points at; right-click a row for *Referenced by*.
 - Double-click a cell to edit it (`Enter` saves, `Esc` cancels), or right-click

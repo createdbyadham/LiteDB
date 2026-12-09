@@ -21,9 +21,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs"
 import { AgentsPanel } from "./agents-panel"
 import { StarSettings } from "@/components/Mascot/StarSettings"
 import { appLogDir } from '@tauri-apps/api/path'
+import { listen } from '@tauri-apps/api/event'
 import { readDir, readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { save } from '@tauri-apps/plugin-dialog'
+import { isSettingsShortcut, MENU_SETTINGS_EVENT, SETTINGS_SHORTCUT, shortcutLabel } from "@/lib/commands"
+import { inTauri } from "@/lib/db/native"
 
 /** Outcome of the last connection test, for the button beside the model field. */
 type TestState =
@@ -32,11 +35,30 @@ type TestState =
   | { status: 'ok'; model: string }
   | { status: 'failed'; error: string };
 
+/**
+ * A dialog other than Settings itself that Settings must not open over. Not
+ * the command palette, which gives way as it does when Settings is chosen in
+ * it. Anything else: an agent's approval is drawn above Settings and would
+ * cover it while Settings held the focus, and a confirmation is waiting for an
+ * answer.
+ */
+function dialogInTheWay(settings: Element | null): boolean {
+  return Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).some(
+    (dialog) =>
+      dialog !== settings &&
+      dialog.getAttribute('data-state') !== 'closed' &&
+      !dialog.hasAttribute('data-command-palette'),
+  );
+}
+
 export function SettingsDialog() {
   const [settings, setSettings] = useState<AISettings>(defaultSettings);
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState('ai');
   const { toast } = useToast();
+  const openRef = useRef(open);
+  openRef.current = open;
+  const contentRef = useRef<HTMLDivElement>(null);
 
   const [models, setModels] = useState<string[]>([]);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
@@ -51,12 +73,48 @@ export function SettingsDialog() {
 
   useEffect(() => {
     const onOpen = (event: Event) => {
-      const next = (event as CustomEvent<{ tab?: string }>).detail?.tab ?? 'ai';
-      setTab(next);
+      const next = (event as CustomEvent<{ tab?: string } | null>).detail?.tab;
+      // With no page named, AI provider, or the page on screen if Settings is
+      // already open: Ctrl+, pressed twice must not switch it.
+      if (next) setTab(next);
+      else if (!openRef.current) setTab('ai');
       setOpen(true);
     };
     window.addEventListener('openSettings', onOpen);
     return () => window.removeEventListener('openSettings', onOpen);
+  }, []);
+
+  // Ctrl+, (⌘, on macOS) and Settings… in the macOS menu. Like any item named
+  // Settings…, they open Settings and never close it.
+  useEffect(() => {
+    const request = () => {
+      if (dialogInTheWay(contentRef.current)) return;
+      window.dispatchEvent(new CustomEvent('openSettings'));
+    };
+    // The capture phase, so it comes ahead of the SQL editor and text
+    // fields. Handled even when nothing opens: CodeMirror skips a handled
+    // key, and macOS then does not run the menu's Settings… as well.
+    const onKey = (event: KeyboardEvent) => {
+      if (!isSettingsShortcut(event)) return;
+      event.preventDefault();
+      request();
+    };
+    window.addEventListener('keydown', onKey, true);
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (inTauri()) {
+      listen(MENU_SETTINGS_EVENT, request)
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch((error) => console.warn('Settings… in the app menu cannot reach the window:', error));
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, []);
 
   const handleSave = async () => {
@@ -261,11 +319,11 @@ export function SettingsDialog() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-9 w-11 rounded-none text-current opacity-70 hover:opacity-100 hover:bg-foreground/10" aria-label="Settings" title="Settings">
+        <Button variant="ghost" size="icon" className="h-9 w-11 rounded-none text-current opacity-70 hover:opacity-100 hover:bg-foreground/10" aria-label="Settings" title={`Settings (${shortcutLabel(SETTINGS_SHORTCUT)})`}>
           <Settings2 className="h-4 w-4" />
         </Button>
       </DialogTrigger>
-      <DialogContent className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[560px]">
+      <DialogContent ref={contentRef} className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[560px]">
         <DialogHeader className="space-y-1 px-6 pb-4 pt-6">
           <DialogTitle>Settings</DialogTitle>
           <DialogDescription>

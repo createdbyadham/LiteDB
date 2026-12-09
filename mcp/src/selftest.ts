@@ -39,7 +39,7 @@ import {
     serializeHandoff,
     type McpHandoff,
 } from '../../src/lib/mcpHandoff';
-import { mergeLiteDbMcp } from '../../src/lib/mcpAgentConfig';
+import { mergeLiteDbMcp, temporaryInstall, temporaryInstallWarning } from '../../src/lib/mcpAgentConfig';
 import { CLAUDE_STORE_PACKAGE, windowsClaudeConfigPaths } from '../../src/lib/claudeDesktopMcp';
 import * as approvals from './approvals';
 import { installFileAudit as installAudit } from './auditFile';
@@ -473,6 +473,62 @@ async function main(): Promise<void> {
             withStore[0] === normalOnly[0] &&
             withStore[1] ===
                 `C:\\Users\\ada\\AppData\\Local\\Packages\\${CLAUDE_STORE_PACKAGE}\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json`,
+    );
+
+    // What `mcp_command` returns for each way of running the Mac app, and
+    // installs on the other systems, which must not be warned about. The
+    // platform is the one each system's webview reports.
+    const mac = 'MacIntel';
+    const macBinary = 'LiteDB.app/Contents/MacOS/LiteDB';
+    check(
+        'macOS: warns when App Translocation runs LiteDB from a temporary path',
+        temporaryInstall(
+            `/private/var/folders/x7/r9k2m4z51q8c_0000gn/T/AppTranslocation/6A0F3C1E-9B2D-4E8A-B7C5-1D2E3F4A5B6C/d/${macBinary}`,
+            mac,
+        ) === 'translocated',
+    );
+    check(
+        'macOS: warns when LiteDB runs straight from the mounted .dmg',
+        temporaryInstall(`/Volumes/LiteDB/${macBinary}`, mac) === 'volume',
+    );
+    check(
+        'macOS: warns when LiteDB runs from Downloads, or a folder inside it',
+        temporaryInstall(`/Users/ada/Downloads/${macBinary}`, mac) === 'downloads' &&
+            temporaryInstall(`/Users/ada/Downloads/LiteDB 2.10.0/${macBinary}`, mac) === 'downloads',
+    );
+    check(
+        'macOS: reads the path without regard to case, as APFS does',
+        temporaryInstall(`/users/ada/downloads/${macBinary}`, mac) === 'downloads',
+    );
+    check(
+        'macOS: no warning from Applications, the shared one or your own',
+        temporaryInstall(`/Applications/${macBinary}`, mac) === null &&
+            temporaryInstall(`/Users/ada/Applications/${macBinary}`, mac) === null,
+    );
+    check(
+        'macOS: no warning for a folder only named like Downloads or Volumes',
+        temporaryInstall(`/Users/ada/Downloads-old/${macBinary}`, mac) === null &&
+            temporaryInstall(`/Applications/Volumes/${macBinary}`, mac) === null,
+    );
+    check('no warning for the npm package, which names no path', temporaryInstall('npx', mac) === null);
+    check(
+        'Windows: no warning, from Downloads either',
+        temporaryInstall('C:\\Users\\ada\\AppData\\Local\\LiteDB\\LiteDB.exe', 'Win32') === null &&
+            temporaryInstall('C:\\Users\\ada\\Downloads\\LiteDB.exe', 'Win32') === null &&
+            temporaryInstall('cmd', 'Win32') === null,
+    );
+    check(
+        'Linux: no warning for an AppImage in Downloads, a mounted drive or a package',
+        temporaryInstall('/home/ada/Downloads/LiteDB_2.10.0_amd64.AppImage', 'Linux x86_64') === null &&
+            temporaryInstall('/media/ada/USB/LiteDB.AppImage', 'Linux x86_64') === null &&
+            temporaryInstall('/usr/bin/LiteDB', 'Linux x86_64') === null &&
+            temporaryInstall('flatpak', 'Linux x86_64') === null,
+    );
+    check(
+        'each warning says what to do',
+        (['translocated', 'volume', 'downloads'] as const).every((kind) =>
+            temporaryInstallWarning(kind).endsWith('Move LiteDB to Applications, open it from there, then connect again.'),
+        ),
     );
 
     // --------------------------------------------------------- read-only ---

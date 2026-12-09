@@ -12,7 +12,10 @@ use reqwest::redirect;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use tauri::Manager;
+use tauri::menu::{
+    AboutMetadata, Menu, MenuItem, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
+};
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize)]
 struct ProxyResponse {
@@ -224,6 +227,75 @@ fn clear_mcp_handoff(app: &tauri::AppHandle) {
     }
 }
 
+/// The menu item that opens Settings.
+const SETTINGS_MENU_ID: &str = "settings";
+/// What it sends the window. Must match `MENU_SETTINGS_EVENT` in
+/// src/lib/commands.ts, a test holds them together.
+const MENU_SETTINGS_EVENT: &str = "menu:settings";
+
+/// The macOS menu bar: Tauri's default one, plus Settings… and Show All.
+/// Keystrokes like Cmd+C and Cmd+V reach the webview through the Edit menu's
+/// items, so copy and paste stop working without it.
+///
+/// Built from calls that exist everywhere, so clippy on Linux checks it, but
+/// set only on macOS: Windows and Linux have no menu bar, the window draws
+/// its own title bar.
+fn app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let package = app.package_info();
+    let bundle = &app.config().bundle;
+    let about = AboutMetadata {
+        name: Some(package.name.clone()),
+        version: Some(package.version.to_string()),
+        copyright: bundle.copyright.clone(),
+        authors: bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+    let settings = MenuItem::with_id(
+        app,
+        SETTINGS_MENU_ID,
+        "Settings…",
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
+    let app_submenu = SubmenuBuilder::new(app, package.name.as_str())
+        .about(Some(about))
+        .separator()
+        .item(&settings)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let file = SubmenuBuilder::new(app, "File").close_window().build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+    // With these ids macOS lists the open windows in one and puts its menu
+    // search field in the other.
+    let window_menu = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
+        .minimize()
+        .maximize()
+        .separator()
+        .close_window()
+        .build()?;
+    let help = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help").build()?;
+    Menu::with_items(
+        app,
+        &[&app_submenu, &file, &edit, &view, &window_menu, &help],
+    )
+}
+
 /// The updater plugin turns on rustls' ring backend; reqwest and sqlx turn on
 /// aws-lc-rs. With both compiled in, rustls cannot pick a default and panics
 /// wherever a caller relies on one, such as the verifier sqlx builds for
@@ -246,7 +318,7 @@ fn main() {
 
     install_crypto_provider();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(
             // The default is Trace for every crate, which fills the file with
             // HTTP and TLS internals (and sqlx's statement log) and buries the
@@ -301,7 +373,20 @@ fn main() {
                 clear_mcp_handoff(window.app_handle());
                 mcp::clear_endpoint(window.app_handle());
             }
+        });
+
+    // cfg! rather than #[cfg], so the menu is compiled, and linted, everywhere.
+    let builder = if cfg!(target_os = "macos") {
+        builder.menu(app_menu).on_menu_event(|app, event| {
+            if event.id() == SETTINGS_MENU_ID {
+                let _ = app.emit(MENU_SETTINGS_EVENT, ());
+            }
         })
+    } else {
+        builder
+    };
+
+    builder
         .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
@@ -415,6 +500,16 @@ mod tests {
         assert_eq!(get_secret(service.clone(), account.into()).unwrap(), None);
         // Deleting again, as removing a connection with no password does.
         delete_secret(service, account.into()).unwrap();
+    }
+
+    #[test]
+    fn menu_settings_event_matches_the_app() {
+        let ts = include_str!("../../src/lib/commands.ts");
+        let expected = format!("MENU_SETTINGS_EVENT = '{MENU_SETTINGS_EVENT}'");
+        assert!(
+            ts.contains(&expected),
+            "src/lib/commands.ts no longer declares {expected}; Settings… in the macOS menu would do nothing"
+        );
     }
 
     #[test]

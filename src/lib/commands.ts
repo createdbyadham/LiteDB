@@ -66,3 +66,27 @@ export function shortcutLabel(keys: string): string {
         .map((k) => (k === 'Mod' ? (isMac ? '⌘' : 'Ctrl') : k === 'Shift' ? (isMac ? '⇧' : 'Shift') : k === 'Alt' ? (isMac ? '⌥' : 'Alt') : k))
         .join(isMac ? '' : '+');
 }
+
+/** Settings, from anywhere in the app. The macOS menu's Settings… has the same keys. */
+export const SETTINGS_SHORTCUT = 'Mod+,';
+
+/**
+ * What the macOS menu's Settings… sends the window. Must match
+ * `MENU_SETTINGS_EVENT` in src-tauri/src/main.rs, a test holds them together.
+ */
+export const MENU_SETTINGS_EVENT = 'menu:settings';
+
+/** A character outside printable ASCII, space to tilde: a letter of another script. */
+const OTHER_SCRIPT = /[^ -~]/;
+
+/**
+ * Ctrl+, or ⌘,. Either modifier counts, as for the palette's Ctrl/Cmd+P.
+ * Alt is left out: Ctrl+Alt is AltGr on Windows, which types characters.
+ *
+ * On a layout that puts another letter on the comma key (б in Russian, ת in
+ * Hebrew), that key still counts, as it does for shortcuts in most apps.
+ */
+export function isSettingsShortcut(event: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey'>): boolean {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
+    return event.key === ',' || (event.code === 'Comma' && OTHER_SCRIPT.test(event.key));
+}

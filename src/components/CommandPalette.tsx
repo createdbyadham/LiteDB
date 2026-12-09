@@ -35,7 +35,7 @@ import {
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from '@/components/ui/command';
 import { toast } from '@/hooks/use-toast';
-import { emitAppCommand, setPendingCommand, shortcutLabel, type AppCommand } from '@/lib/commands';
+import { emitAppCommand, SETTINGS_SHORTCUT, setPendingCommand, shortcutLabel, type AppCommand } from '@/lib/commands';
 import { activateConnection, closeConnection, openSqliteFile, useConnections, visibleTables } from '@/lib/db/connections';
 import { colorSwatch, describeSaved, listSavedConnections } from '@/lib/db/savedConnections';
 import { isDataFile } from '@/lib/db/dataFiles';
@@ -56,6 +56,9 @@ export function CommandPalette() {
 
   useEffect(() => {
     const onOpen = () => setOpen(true);
+    // Settings takes the palette's place, also when Ctrl+, or the macOS menu
+    // opens it while the palette is up.
+    const onSettings = () => setOpen(false);
     const onKey = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
       if (mod && (event.key === 'p' || event.key === 'P')) {
@@ -64,9 +67,11 @@ export function CommandPalette() {
       }
     };
     window.addEventListener('openCommandPalette', onOpen);
+    window.addEventListener('openSettings', onSettings);
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('openCommandPalette', onOpen);
+      window.removeEventListener('openSettings', onSettings);
       window.removeEventListener('keydown', onKey, true);
     };
   }, []);
@@ -129,7 +134,8 @@ export function CommandPalette() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="overflow-hidden p-0 sm:max-w-xl top-[22%] translate-y-0">
+      {/* Marked so Ctrl+, can open Settings in its place (see settings-dialog.tsx). */}
+      <DialogContent data-command-palette className="overflow-hidden p-0 sm:max-w-xl top-[22%] translate-y-0">
         <DialogTitle className="sr-only">Command palette</DialogTitle>
         <Command loop>
           <CommandInput placeholder={onDatabase ? `Search tables and commands in ${active?.name}…` : 'Search commands and connections…'} />
@@ -284,8 +290,9 @@ export function CommandPalette() {
             </CommandGroup>
 
             <CommandGroup heading="App">
-              <CommandItem value="settings ai provider agents" onSelect={() => run(() => window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'ai' } })))}>
+              <CommandItem value="settings preferences ai provider agents" onSelect={() => run(() => window.dispatchEvent(new CustomEvent('openSettings')))}>
                 <Settings /> Settings
+                <CommandShortcut>{shortcutLabel(SETTINGS_SHORTCUT)}</CommandShortcut>
               </CommandItem>
             </CommandGroup>
           </CommandList>

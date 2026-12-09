@@ -39,6 +39,13 @@ Settings → **Agents**, or the **MCP** chip in the status bar.
   then a new chat.
 - Everyone else: copy the snippet for Claude Code, Cursor, OpenCode, or VS Code.
   The snippets carry this install's path.
+- On macOS, run LiteDB from Applications before connecting. Opened from
+  Downloads or straight from the disk image, macOS runs it from a random
+  temporary path (App Translocation), and a config written then points at a
+  path that later disappears. Settings → Agents and the sample guide warn
+  about it before anything is written. Connecting still works, so a quick try
+  from the disk image is not blocked. To keep the connection, move LiteDB to
+  Applications, open it from there, and connect again.
 
 `mcpServers` is a **top-level** key, sibling of `preferences`. Nesting it inside
 `preferences` is invalid JSON and Claude will ignore it.

@@ -21,6 +21,7 @@ import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
 import { placeAfterStatement, statementAt, statementRanges } from '../sqlCursor';
 import { titleFromSql } from '../editorTabs';
 import { postgresTarget } from '../mcpHandoff';
+import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
@@ -878,6 +879,26 @@ equal(
 );
 equal('it never hangs off the left of the window', perchAt('dialog', { left: 0, right: 100, top: 200 }, 100), { x: 0, y: 156, edge: 200 });
 equal('...or the right', perchAt('home', { left: 1000, right: 1400, top: 500 }, 1200), { x: 1136, y: 456, edge: 500 });
+
+process.stdout.write('\nThe Settings shortcut\n');
+type Modifier = 'ctrlKey' | 'metaKey' | 'altKey';
+const press = (key: string, modifiers: Modifier[], code = 'Comma') => ({
+    key,
+    code,
+    ctrlKey: modifiers.includes('ctrlKey'),
+    metaKey: modifiers.includes('metaKey'),
+    altKey: modifiers.includes('altKey'),
+});
+check('Ctrl+, opens Settings', isSettingsShortcut(press(',', ['ctrlKey'])));
+check('so does ⌘,', isSettingsShortcut(press(',', ['metaKey'])));
+check('a comma on its own is typed', !isSettingsShortcut(press(',', [])));
+check('Ctrl+Alt+, is AltGr on Windows, and is left to type', !isSettingsShortcut(press(',', ['ctrlKey', 'altKey'])));
+check('Ctrl+. and Ctrl+< are other keys', !isSettingsShortcut(press('.', ['ctrlKey'], 'Period')) && !isSettingsShortcut(press('<', ['ctrlKey'])));
+check('on AZERTY the comma is where M is on QWERTY, and counts there', isSettingsShortcut(press(',', ['ctrlKey'], 'KeyM')));
+check("...and QWERTY's comma key types ; there, which is not Settings", !isSettingsShortcut(press(';', ['ctrlKey'])));
+check('on a Russian layout the comma key types б, and still counts', isSettingsShortcut(press('б', ['ctrlKey'])));
+check('...and another of its letters on another key does not', !isSettingsShortcut(press('а', ['ctrlKey'], 'KeyF')));
+check('a dead key on the comma key does not count', !isSettingsShortcut(press('Dead', ['ctrlKey'])));
 
 function definitionChecks(): void {
     process.stdout.write('\nstructure editor, column definitions\n');

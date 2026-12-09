@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Plug, Unplug } from 'lucide-react';
+import { Check, Copy, Plug, TriangleAlert, Unplug } from 'lucide-react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { Button } from './button';
 import { Input } from './input';
@@ -19,8 +19,11 @@ import {
     cursorSnippet,
     npxServerEntry,
     openCodeSnippet,
+    temporaryInstall,
+    temporaryInstallWarning,
     vsCodeSnippet,
     type ServerEntry,
+    type TemporaryInstall,
 } from '@/lib/mcpAgentConfig';
 
 function CopyRow({
@@ -69,6 +72,23 @@ function CopyRow({
             <pre className="max-h-36 overflow-auto rounded bg-muted/50 p-2 text-[11px] leading-snug font-mono whitespace-pre-wrap">
                 {text.trim()}
             </pre>
+        </div>
+    );
+}
+
+/**
+ * Said above every way to write a config, but nothing is refused: the path
+ * works for now, and the guess is from the path alone, so an app kept on an
+ * external drive on purpose must still be able to connect.
+ */
+function TemporaryInstallNotice({ kind }: { kind: TemporaryInstall }) {
+    return (
+        <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2.5 flex items-start gap-2.5">
+            <TriangleAlert className="h-4 w-4 mt-0.5 text-warning shrink-0" aria-hidden />
+            <div className="min-w-0 space-y-1">
+                <p className="text-sm font-medium">Move LiteDB to Applications first</p>
+                <p className="text-xs text-muted-foreground leading-relaxed">{temporaryInstallWarning(kind)}</p>
+            </div>
         </div>
     );
 }
@@ -163,6 +183,7 @@ export function AgentsPanel() {
     }, []);
 
     const live = Boolean(connection);
+    const temporary = temporaryInstall(entry.command);
 
     const addToClaude = async () => {
         setInstalling(true);
@@ -247,6 +268,8 @@ export function AgentsPanel() {
                     </span>
                 </span>
             </label>
+
+            {temporary && <TemporaryInstallNotice kind={temporary} />}
 
             <div className="rounded-md border border-border/80 p-3 space-y-2">
                 <p className="text-sm font-medium">Claude Desktop</p>

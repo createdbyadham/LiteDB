@@ -20,7 +20,14 @@ import { AUDIT_RECORDED, type AuditEntry } from '@/lib/auditLog';
 import { onAgentActivity } from '@/lib/agentActivity';
 import { emitAppCommand } from '@/lib/commands';
 import { UNDO_DONE } from '@/lib/undoEvents';
-import { appServerEntry, claudeCodeCommand, npxServerEntry } from '@/lib/mcpAgentConfig';
+import {
+  appServerEntry,
+  claudeCodeCommand,
+  npxServerEntry,
+  temporaryInstall,
+  temporaryInstallWarning,
+  type ServerEntry,
+} from '@/lib/mcpAgentConfig';
 import type { OpenConnection } from '@/lib/db/connections';
 import { openSampleDatabase, SAMPLE_FRENCH_CUSTOMERS, SAMPLE_PROMPT, SAMPLE_SQL } from '@/lib/sampleDatabase';
 import { restartTour, trackEntry, updateTour, useSampleTour } from '@/lib/sampleTour';
@@ -144,18 +151,21 @@ function FooterAction({ title, disabled, onClick, children }: { title: string; d
 export function SampleTour({ conn }: { conn: OpenConnection }) {
   const tour = useSampleTour();
   const { navSidebarCollapsed, toggleNavSidebar } = useSidebar();
-  const [command, setCommand] = useState(() => claudeCodeCommand(npxServerEntry()));
+  const [entry, setEntry] = useState<ServerEntry>(npxServerEntry);
   const [resetting, setResetting] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     void appServerEntry()
-      .then((entry) => !cancelled && setCommand(claudeCodeCommand(entry)))
+      .then((next) => !cancelled && setEntry(next))
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const command = claudeCodeCommand(entry);
+  const temporary = temporaryInstall(entry.command);
 
   // Entries the app writes (the editor, and agents through LiteDB --mcp), and
   // entries the npm server writes from its own process.
@@ -287,6 +297,8 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
           <div className="min-h-0 overflow-y-auto px-3 pb-3">
             <ol>
               <Step n={1} state={states[0]} note={states[0] === 'skipped' ? 'You ran the change yourself' : undefined}>
+                {/* Before the command, which writes this path into Claude Code's config. */}
+                {temporary && <p className="text-warning">{temporaryInstallWarning(temporary)}</p>}
                 <p>Run this once, then start a new Claude Code session. It follows whatever is open here.</p>
                 <CopyLine text={command} label="Copy the Claude Code command" shell />
                 <p>
