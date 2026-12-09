@@ -1,6 +1,6 @@
 {
     "version": "VERSION",
-    "description": "SQLite, PostgreSQL and MySQL client where an AI agent's writes wait for your approval and can be undone",
+    "description": "Database client for SQLite, PostgreSQL and MySQL where AI agents' writes wait for your approval and can be undone",
     "homepage": "https://github.com/createdbyadham/LiteDB",
     "license": "MIT",
     "notes": "Settings > Agents in LiteDB copies the MCP command for this install.",

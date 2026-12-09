@@ -30,17 +30,17 @@ fs.writeFileSync(process.env.OUT, JSON.stringify(data, null, 4) + '\n');
 JS
 
 cat > "$out/README.md" <<EOF
-# Scoop bucket for LiteDB
+# Scoop bucket for LiteDB desktop
 
 \`\`\`powershell
 scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket
 scoop install litedb/litedb
 \`\`\`
 
-[LiteDB](https://github.com/createdbyadham/LiteDB) is a desktop client for
-SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your Approve and can
-be undone. This bucket is updated by LiteDB's release workflow; the current
-version is ${version}. Report problems in the
+[LiteDB desktop](https://github.com/createdbyadham/LiteDB) is a database client
+for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for you to
+click Approve, and can be undone. This bucket is updated by LiteDB's release
+workflow; the current version is ${version}. Report problems in the
 [LiteDB issues](https://github.com/createdbyadham/LiteDB/issues).
 EOF
 echo "Rendered bucket/litedb.json for ${version}"
