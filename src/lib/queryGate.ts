@@ -18,9 +18,9 @@ import {
     type AuditEntry,
     type AuditOutcome,
 } from './auditLog';
-import { approveInAppEnabled, sharePostgresPasswordEnabled } from './agentApprovals';
+import { approveInAppEnabled, sharePasswordEnabled } from './agentApprovals';
 import { DIRECT_WRITES_CHANGED, directWritesFor } from './agentDirectWrites';
-import { clearHandoff, writeActiveHandoff, type HandoffPostgres } from './mcpHandoff';
+import { clearHandoff, writeActiveHandoff, type HandoffServer } from './mcpHandoff';
 import type { SqlDialect } from './schemaTypes';
 import type { StatementClassification } from './sqlClassifier';
 import { DEFAULT_POLICY, type Provenance, type SafetyPolicy } from './sqlPolicy';
@@ -42,7 +42,9 @@ export interface ActiveConnection {
      */
     dataFile?: boolean;
     /** Addressing plus password, so the MCP server can follow this connection. */
-    postgres?: HandoffPostgres;
+    postgres?: HandoffServer;
+    /** The same, for MySQL and MariaDB. */
+    mysql?: HandoffServer;
     /** Tagged production: read-only unless someone chooses otherwise. */
     production?: boolean;
 }
@@ -131,7 +133,7 @@ function advertise(connection: ActiveConnection, policy: SafetyPolicy): void {
     void writeActiveHandoff(connection, policy, {
         approveInApp: approveInAppEnabled(),
         directWrites: directWritesFor(connection.id, connection.production),
-        sharePassword: sharePostgresPasswordEnabled(),
+        sharePassword: sharePasswordEnabled(),
     });
 }
 

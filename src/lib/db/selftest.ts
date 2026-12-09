@@ -20,7 +20,7 @@ import { OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
 import { placeAfterStatement, statementAt, statementRanges } from '../sqlCursor';
 import { titleFromSql } from '../editorTabs';
-import { postgresTarget } from '../mcpHandoff';
+import { mysqlTarget, postgresTarget, serverHandoff } from '../mcpHandoff';
 import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
@@ -811,6 +811,26 @@ check(
     postgresTarget({ ...base, ssl: true, sslMode: 'verify-full', sslRootCert: '/ca.pem' }).endsWith('?sslmode=verify-full&sslrootcert=%2Fca.pem'),
 );
 check('the old checkbox still means require', postgresTarget({ ...base, ssl: true }).endsWith('?sslmode=no-verify'));
+const mysqlBase = { ...base, port: 3306, ssl: true };
+check('MySQL names the mode as its own clients do', mysqlTarget({ ...mysqlBase, sslMode: 'require' }).endsWith('/d?ssl-mode=REQUIRED'));
+check('MySQL off is said, not left out', mysqlTarget({ ...mysqlBase, sslMode: 'disable' }).endsWith('?ssl-mode=DISABLED'));
+check('MySQL with no mode is PREFERRED, as in the app', mysqlTarget(mysqlBase).endsWith('?ssl-mode=PREFERRED'));
+check(
+    'MySQL verify-full keeps verifying, with the CA file',
+    mysqlTarget({ ...mysqlBase, sslMode: 'verify-full', sslRootCert: '/ca.pem' }).endsWith('?ssl-mode=VERIFY_IDENTITY&ssl-ca=%2Fca.pem'),
+);
+check('a CA file is only passed on for the verify modes', !mysqlTarget({ ...mysqlBase, sslMode: 'require', sslRootCert: '/ca.pem' }).includes('ssl-ca'));
+const form = { host: 'db.internal', port: 3306, database: 'shop', username: 'u', password: 'p' };
+const direct = { agentHost: 'db.internal', agentPort: 3306 };
+check(
+    'a MySQL connection made with no mode is handed off as prefer, a Postgres one as off',
+    serverHandoff(form, direct, 'prefer').sslMode === 'prefer' && serverHandoff(form, direct, 'disable').sslMode === 'disable',
+);
+const tunneled = serverHandoff({ ...form, sslMode: 'verify-full', ssh: { host: 'bastion' } }, { agentHost: '127.0.0.1', agentPort: 40000 }, 'prefer');
+check(
+    "through an SSH tunnel the agent uses the tunnel's local end, and checks the CA alone as the app does",
+    tunneled.host === '127.0.0.1' && tunneled.port === 40000 && tunneled.sslMode === 'verify-ca' && tunneled.ssl,
+);
 
 process.stdout.write('\nWhat Star says when an agent is stopped\n');
 /** An agent's statement as the log records it: a DELETE that Read-only refused. */

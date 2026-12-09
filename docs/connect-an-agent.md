@@ -11,11 +11,12 @@ agent as well. Its queries run on the app's own connection, so `LiteDB --mcp`
 never hands a database password to the agent. A database behind SSH is reached
 through the app's tunnel while LiteDB has it open.
 
-While a Postgres connection is on screen, the app also writes that connection
-to `mcp-handoff.json`, so the standalone package `litedb-mcp` can follow it.
-The password is left out unless you turn on **Let litedb-mcp sign in to
-Postgres** in Settings → Agents; then it is written in plaintext. A connection through SSH is written as the
-tunnel's local end, so that package uses the app's tunnel while it is open.
+While a Postgres or MySQL connection is on screen, the app also writes that
+connection to `mcp-handoff.json`, so the standalone package `litedb-mcp` can
+follow it. The password is left out unless you turn on **Let litedb-mcp sign
+in to Postgres and MySQL** in Settings → Agents; then it is written in
+plaintext. A connection through SSH is written as the tunnel's local end, so
+that package uses the app's tunnel while it is open.
 The file is
 `%LOCALAPPDATA%\com.adhamehab.litedb\mcp-handoff.json` on Windows,
 `~/Library/Application Support/com.adhamehab.litedb/mcp-handoff.json` on macOS,
@@ -83,7 +84,8 @@ On a machine without LiteDB (CI, a server), the same tools ship as the npm
 package `litedb-mcp` (Node 22.5+ with `npx` on the host's PATH): set
 `LITEDB_SQLITE_PATH` or `LITEDB_DATABASE_URL`. Run alongside the app, it
 follows the window through `mcp-handoff.json` instead, which includes the
-Postgres password while you are connected. Details:
+Postgres or MySQL password while you are connected, if you allow it in
+Settings → Agents. Details:
 [`mcp/README.md`](../mcp/README.md).
 
 ## Tutorial: two prompts

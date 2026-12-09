@@ -37,10 +37,10 @@ copies the command for your install), with no Node involved. This package is
 for machines without the app, CI, a server, and keeps working alongside it.
 
 If LiteDB is running, the server follows whatever you have open. Disconnecting
-or quitting deletes the handoff. For Postgres, turn on **Let litedb-mcp sign
-in to Postgres** in Settings → Agents first (see below). A crash or a
-killed process can leave that file until the next time the LiteDB window
-opens, which deletes it on startup. In the app:
+or quitting deletes the handoff. For Postgres and MySQL, turn on **Let
+litedb-mcp sign in to Postgres and MySQL** in Settings → Agents first (see
+below). A crash or a killed process can leave that file until the next time
+the LiteDB window opens, which deletes it on startup. In the app:
 Settings → **Agents**, or the status-bar **MCP** chip. Step-by-step for each
 host: [Connect an agent](../docs/connect-an-agent.md). Requires **Node.js 22.5+**
 with `npx` on the PATH that Claude, Cursor, or VS Code uses. LiteDB does not
@@ -111,8 +111,12 @@ For PostgreSQL or MySQL (`mysql://` or `mariadb://`), swap the env block:
 | `LITEDB_EMBEDDING_MODEL` | `minilm` | `minilm` (384d), `bge-base` (768d), `bge-large` (1024d). |
 | `LITEDB_EMBEDDING_CACHE` | `<app data>/models` | Where the embedding model is downloaded to. |
 
-**MySQL** works from `LITEDB_DATABASE_URL`. A MySQL connection open in the app is
-not followed by this package; use `LiteDB --mcp` for that.
+**MySQL and MariaDB** work from `LITEDB_DATABASE_URL`, and a MySQL connection
+open in the app is followed like a Postgres one, encrypted and verified as the
+app's SSL setting says. In a URL, `ssl-mode` (`DISABLED`, `PREFERRED`,
+`REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY`) and `ssl-ca` work as they do in
+the app. A URL without `ssl-mode` goes to mysql2 as it stands, which means
+plain TCP unless it carries mysql2's own `ssl` option.
 
 **Following the app.** Connect in LiteDB and the agent uses that database. The
 status-bar dropdown is the policy. SQLite is the file on disk, not the
@@ -132,18 +136,18 @@ confirmation, with a banner in the status bar and someone at the keyboard.
 If the app is in YOLO, the handoff maps that down to `guarded`. Setting
 `LITEDB_POLICY=yolo` refuses to start and says why.
 
-**The Postgres password.** Sharing a connection means sharing the credential.
-`LiteDB --mcp` does not: its queries run on the app's own connection, so it
-never hands the password to the agent. This package is separate, so it needs
-the password. The app leaves it out of `mcp-handoff.json` unless you turn on
-**Let litedb-mcp sign in to Postgres** in Settings → Agents; until then this
-server says so instead of following the connection. On, the app writes the
-password in plaintext while a Postgres connection is on screen, so
-`litedb-mcp`, started on its own, can follow that connection instead of a URL
-pasted into the host config. Same exposure as
-putting it in `claude_desktop_config.json`, in a less screenshot-prone place,
-and out of a file you might sync between machines. The file is in the app's
-local data folder, beside the `audit` folder:
+**The Postgres and MySQL password.** Sharing a connection means sharing the
+credential. `LiteDB --mcp` does not: its queries run on the app's own
+connection, so it never hands the password to the agent. This package is
+separate, so it needs the password. The app leaves it out of
+`mcp-handoff.json` unless you turn on **Let litedb-mcp sign in to Postgres
+and MySQL** in Settings → Agents; until then this server says so instead of
+following the connection. On, the app writes the password in plaintext while
+a Postgres or MySQL connection is on screen, so `litedb-mcp`, started on its
+own, can follow that connection instead of a URL pasted into the host config.
+Same exposure as putting it in `claude_desktop_config.json`, in a less
+screenshot-prone place, and out of a file you might sync between machines. The
+file is in the app's local data folder, beside the `audit` folder:
 
 - Windows: `%LOCALAPPDATA%\com.adhamehab.litedb\mcp-handoff.json`
 - macOS: `~/Library/Application Support/com.adhamehab.litedb/mcp-handoff.json`

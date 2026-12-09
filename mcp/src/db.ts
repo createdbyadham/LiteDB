@@ -13,8 +13,10 @@
 // same reason: model-authored SQL is about to run and being clever is not a
 // safety property.
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { rootCertificates } from 'node:tls';
+import { mysqlTls } from '../../src/lib/mcpHandoff';
 import type { ServerConfig } from './config';
 import { MySqlCatalog, PostgresCatalog, ReadOnlyServerError, SqliteCatalog, type Database, type QueryResult } from './catalog';
 
@@ -374,10 +376,23 @@ export async function openDatabase(config: ServerConfig): Promise<Database> {
             throw new Error("Connecting to MySQL needs the 'mysql2' package. Run: npm install mysql2");
         }
         const createConnection = mysql.createConnection ?? mysql.default?.createConnection;
-        let conn: any;
-        try {
-            conn = await createConnection({
-                uri: config.target,
+        const tls = mysqlTls(config.target);
+        let ca: string[] | undefined;
+        if (tls.caPath) {
+            try {
+                // Trusted along with the usual roots, as the app's driver does, not instead of them.
+                ca = [...rootCertificates, readFileSync(tls.caPath, 'utf8')];
+            } catch (error) {
+                throw new Error(
+                    `Could not read the CA certificate ${tls.caPath}: ${error instanceof Error ? error.message : String(error)}`,
+                );
+            }
+        }
+        const connect = (encrypt: boolean) =>
+            createConnection({
+                uri: tls.uri,
+                // A fresh object each time: mysql2 writes its defaults into the one it is given.
+                ...(encrypt && tls.ssl ? { ssl: { ...tls.ssl, ...(ca ? { ca } : {}) } } : {}),
                 // Values as the app shows them: exact decimals and big integers as
                 // text, dates as the server writes them.
                 supportBigNumbers: true,
@@ -385,6 +400,19 @@ export async function openDatabase(config: ServerConfig): Promise<Database> {
                 decimalNumbers: false,
                 dateStrings: true,
                 multipleStatements: false,
+            });
+        // Over plain TCP a caching_sha2_password account (MySQL 8's default)
+        // signs in from the hash the server caches, which the app's own sign-in
+        // fills: mysql2 will not fetch the server's RSA key without TLS, where
+        // the app's driver does.
+        let conn: any;
+        try {
+            conn = await connect(true).catch((error: unknown) => {
+                // PREFERRED: plain TCP when the server offers no TLS, as in the app.
+                if (tls.fallBackToPlain && (error as { code?: unknown } | null)?.code === 'HANDSHAKE_NO_SSL_SUPPORT') {
+                    return connect(false);
+                }
+                throw error;
             });
             // Literals written for undo double a backslash, as the app does.
             await conn.query("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");

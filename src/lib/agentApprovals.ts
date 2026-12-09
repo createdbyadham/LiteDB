@@ -41,13 +41,16 @@ export function setApproveInApp(on: boolean): void {
     window.dispatchEvent(new CustomEvent('agentApprovalSettingChanged'));
 }
 
+// Named when the switch covered Postgres alone. It covers MySQL now, and the
+// key stays so a choice made then still holds.
 const SHARE_PASSWORD_KEY = 'litedb-share-postgres-password';
 
 /**
- * Whether the handoff carries the Postgres password, for the npm server. Off
- * unless turned on in Settings → Agents: `LiteDB --mcp` does not need it.
+ * Whether the handoff carries the Postgres or MySQL password, for the npm
+ * server. Off unless turned on in Settings → Agents: `LiteDB --mcp` does not
+ * need it.
  */
-export function sharePostgresPasswordEnabled(): boolean {
+export function sharePasswordEnabled(): boolean {
     try {
         return localStorage.getItem(SHARE_PASSWORD_KEY) === 'on';
     } catch {
@@ -55,7 +58,7 @@ export function sharePostgresPasswordEnabled(): boolean {
     }
 }
 
-export function setSharePostgresPassword(on: boolean): void {
+export function setSharePassword(on: boolean): void {
     try {
         localStorage.setItem(SHARE_PASSWORD_KEY, on ? 'on' : 'off');
     } catch {

@@ -9,9 +9,9 @@ import { clampDirectLimit, DEFAULT_DIRECT_LIMIT, MAX_DIRECT_LIMIT } from '@/lib/
 import type { ActiveConnection } from '@/lib/queryGate';
 import { useToast } from '@/hooks/use-toast';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
-import { approveInAppEnabled, setApproveInApp, setSharePostgresPassword, sharePostgresPasswordEnabled } from '@/lib/agentApprovals';
+import { approveInAppEnabled, setApproveInApp, setSharePassword, sharePasswordEnabled } from '@/lib/agentApprovals';
 import { installClaudeDesktopMcp } from '@/lib/claudeDesktopMcp';
-import { mcpPolicyFromApp } from '@/lib/mcpHandoff';
+import { mcpPolicyFromApp, SHARE_PASSWORD_SETTING } from '@/lib/mcpHandoff';
 import {
     appServerEntry,
     claudeCodeCommand,
@@ -165,7 +165,7 @@ export function AgentsPanel() {
     const { toast } = useToast();
     const [installing, setInstalling] = useState(false);
     const [approveInApp, setApproveInAppState] = useState(approveInAppEnabled);
-    const [sharePassword, setSharePasswordState] = useState(sharePostgresPasswordEnabled);
+    const [sharePassword, setSharePasswordState] = useState(sharePasswordEnabled);
     // The npm package until the app says where it is installed.
     const [entry, setEntry] = useState<ServerEntry>(npxServerEntry);
     const agentPolicy = mcpPolicyFromApp(policy);
@@ -252,17 +252,18 @@ export function AgentsPanel() {
                 <Switch
                     checked={sharePassword}
                     onCheckedChange={(on) => {
-                        setSharePostgresPassword(on);
+                        setSharePassword(on);
                         setSharePasswordState(on);
                     }}
                     className="mt-0.5"
-                    aria-label="Let litedb-mcp sign in to Postgres"
+                    aria-label={SHARE_PASSWORD_SETTING}
                 />
                 <span className="min-w-0 space-y-1">
-                    <span className="block text-sm font-medium">Let litedb-mcp sign in to Postgres</span>
+                    <span className="block text-sm font-medium">{SHARE_PASSWORD_SETTING}</span>
                     <span className="block text-xs text-muted-foreground leading-relaxed">
-                        Only for the npm server. It runs on its own, so to follow a Postgres connection
-                        open here it needs the password, which LiteDB then writes in plain text to{' '}
+                        Only for the npm server. It runs on its own, so to follow a Postgres, MySQL or
+                        MariaDB connection open here it needs the password, which LiteDB then writes in
+                        plain text to{' '}
                         <code className="font-mono">mcp-handoff.json</code> in its data folder until you
                         disconnect. <code className="font-mono">LiteDB --mcp</code> works without it.
                     </span>

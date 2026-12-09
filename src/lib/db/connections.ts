@@ -7,7 +7,7 @@
 import { useSyncExternalStore } from 'react';
 import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
 import { clearActiveConnection, setActiveConnection, setDefaultPolicy, setReadOnlyLock } from '@/lib/queryGate';
-import type { HandoffPostgres } from '@/lib/mcpHandoff';
+import { serverHandoff, type HandoffServer } from '@/lib/mcpHandoff';
 import { aiService, type DatabaseSchema, type TableSchema } from '@/lib/aiService';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import type { TableInfo } from '@/lib/types';
@@ -38,8 +38,8 @@ export interface OpenConnection {
     schemaFilter: string;
     hasPgVector: boolean;
     vectorColumns: VectorColumnInfo[];
-    /** Postgres: where an agent connects, through the tunnel if there is one. */
-    handoff: HandoffPostgres | null;
+    /** Postgres and MySQL: where an agent connects, through the tunnel if there is one. */
+    handoff: HandoffServer | null;
     /** The editor left a transaction open on this connection. */
     inTransaction: boolean;
     /**
@@ -192,7 +192,8 @@ function applyActive(): void {
         // agent, which reads it through this connection instead.
         sqlitePath: conn.dialect === 'sqlite' ? (conn.dataFile ? null : conn.detail) : undefined,
         dataFile: conn.dataFile,
-        postgres: conn.handoff ?? undefined,
+        postgres: conn.dialect === 'postgres' ? (conn.handoff ?? undefined) : undefined,
+        mysql: conn.dialect === 'mysql' ? (conn.handoff ?? undefined) : undefined,
         production: conn.production,
     });
     void pushSchemaToAi(conn);
@@ -306,18 +307,9 @@ export async function openPostgres(config: PgConnectConfig, meta: ConnectMeta): 
     }
     if (meta.profileId) touchConnection(meta.profileId);
 
-    const sslMode = config.sslMode ?? 'disable';
     const tunneled = !!config.ssh?.host;
-    const handoff: HandoffPostgres = {
-        host: info.agentHost ?? config.host,
-        port: info.agentPort ?? config.port,
-        database: config.database,
-        username: config.username,
-        password: config.password,
-        ssl: sslMode !== 'disable',
-        sslMode: tunneled && sslMode === 'verify-full' ? 'verify-ca' : sslMode,
-        ...(config.sslRootCert ? { sslRootCert: config.sslRootCert } : {}),
-    };
+    // No mode is Disable in the app's Postgres driver (src-tauri/src/db/postgres.rs).
+    const handoff = serverHandoff(config, info, 'disable');
     const hasDefault = client.tables.some((t) => t.schema === client.defaultSchema);
     const conn: OpenConnection = {
         id,
@@ -386,7 +378,8 @@ export async function openMySql(config: MySqlConnectConfig, meta: ConnectMeta): 
         schemaFilter: client.defaultSchema ?? 'all',
         hasPgVector: false,
         vectorColumns: [],
-        handoff: null,
+        // No mode is Preferred in the app's MySQL driver (src-tauri/src/db/mysql.rs).
+        handoff: serverHandoff(config, info, 'prefer'),
         inTransaction: false,
         dataFile: false,
         firstTable: null,

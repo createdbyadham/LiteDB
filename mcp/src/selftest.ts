@@ -34,11 +34,18 @@ import {
     mcpPolicyFromApp,
     parseHandoff,
     postgresTarget,
+    mysqlTarget,
+    mysqlTls,
     buildHandoff,
+    serverHandoff,
     PASSWORD_WITHHELD_MESSAGE,
+    MYSQL_NOT_HANDED_OFF_MESSAGE,
+    MYSQL_PASSWORD_WITHHELD_MESSAGE,
     serializeHandoff,
+    type HandoffConnection,
     type McpHandoff,
 } from '../../src/lib/mcpHandoff';
+import { mysqlConnectionId } from '../../src/lib/connectionId';
 import { mergeLiteDbMcp, temporaryInstall, temporaryInstallWarning } from '../../src/lib/mcpAgentConfig';
 import { CLAUDE_STORE_PACKAGE, windowsClaudeConfigPaths } from '../../src/lib/claudeDesktopMcp';
 import * as approvals from './approvals';
@@ -437,6 +444,105 @@ async function main(): Promise<void> {
         loadConfig({ LITEDB_HANDOFF_PATH: handoffFile, LITEDB_POLICY: 'unrestricted' }).policy ===
             'unrestricted',
     );
+
+    // MySQL and MariaDB, followed the way Postgres is.
+    const mysqlServer = serverHandoff(
+        { host: 'db.internal', port: 3306, database: 'shop', username: 'ada', password: 's3cret' },
+        { agentHost: null, agentPort: null },
+        'prefer',
+    );
+    const mysqlConnection: HandoffConnection = {
+        id: mysqlConnectionId('db.internal', 3306, 'shop'),
+        label: 'mysql:db.internal/shop',
+        dialect: 'mysql',
+        mysql: mysqlServer,
+    };
+    const mysqlShared = buildHandoff(mysqlConnection, 'yolo', { sharePassword: true, approveInApp: true, directWrites: { maxRows: 5 } });
+    const mysqlBack = parseHandoff(serializeHandoff(mysqlShared));
+    check(
+        'a MySQL handoff round-trips, password and SSL mode included',
+        mysqlBack.dialect === 'mysql' && mysqlBack.mysql?.password === 's3cret' && mysqlBack.mysql.sslMode === 'prefer' && !mysqlBack.postgres,
+    );
+    writeFileSync(handoffFile, serializeHandoff(mysqlShared));
+    const fromMySql = loadConfig({ LITEDB_HANDOFF_PATH: handoffFile });
+    check(
+        'the npm server follows a MySQL connection open in the app',
+        fromMySql.dialect === 'mysql' &&
+            fromMySql.source === 'handoff' &&
+            fromMySql.target === mysqlTarget(mysqlServer) &&
+            fromMySql.connectionId === 'mysql:db.internal:3306/shop',
+    );
+    check('its identity still excludes the password', !fromMySql.connectionId.includes('s3cret'));
+    check(
+        'with the policy floor, approvals in the window and the direct-write limit',
+        fromMySql.policy === 'guarded' && fromMySql.approvalsDir === join(handoffDir, 'approvals') && fromMySql.directWrites?.maxRows === 5,
+    );
+    writeFileSync(
+        handoffFile,
+        serializeHandoff(buildHandoff({ ...mysqlConnection, production: true }, 'read-only', { sharePassword: true, directWrites: { maxRows: 5 } })),
+    );
+    const productionMySql = loadConfig({ LITEDB_HANDOFF_PATH: handoffFile });
+    check('a MySQL connection tagged production gets no direct writes', productionMySql.policy === 'read-only' && !productionMySql.directWrites);
+
+    const mysqlWithheld = buildHandoff(mysqlConnection, 'guarded');
+    check(
+        'the app leaves the MySQL password out unless asked to share it',
+        mysqlWithheld.passwordWithheld === true && !serializeHandoff(mysqlWithheld).includes('s3cret') && mysqlWithheld.mysql?.host === 'db.internal',
+    );
+    writeFileSync(handoffFile, serializeHandoff(mysqlWithheld));
+    const mysqlRefused = threw(() => loadConfig({ LITEDB_HANDOFF_PATH: handoffFile }));
+    check(
+        'without it the npm server says how to get going, instead of failing to sign in',
+        mysqlRefused instanceof ConfigError &&
+            mysqlRefused.retryable &&
+            mysqlRefused.message === MYSQL_PASSWORD_WITHHELD_MESSAGE &&
+            mysqlRefused.message.includes('LiteDB --mcp') &&
+            mysqlRefused.message.includes('Let litedb-mcp sign in to Postgres and MySQL') &&
+            mysqlRefused.message.includes('mysql://'),
+        mysqlRefused?.message,
+    );
+    writeFileSync(handoffFile, JSON.stringify({ version: 1, connectionId: 'mysql:h:3306/shop', label: 'mysql:h/shop', dialect: 'mysql', policy: 'guarded' }));
+    const olderApp = threw(() => loadConfig({ LITEDB_HANDOFF_PATH: handoffFile }));
+    check(
+        'a MySQL handoff from an older app, with no details, says so',
+        olderApp instanceof ConfigError && olderApp.message === MYSQL_NOT_HANDED_OFF_MESSAGE,
+        olderApp?.message,
+    );
+    const noDatabase = parseHandoff(
+        serializeHandoff(buildHandoff({ ...mysqlConnection, mysql: { ...mysqlServer, database: '' } }, 'guarded', { sharePassword: true })),
+    );
+    check(
+        'MySQL open with no database chosen is followed with none',
+        noDatabase.mysql?.database === '' && mysqlTarget(noDatabase.mysql).includes(':3306/?'),
+    );
+
+    const tlsFor = (sslMode: string | undefined) => mysqlTls(mysqlTarget({ ...mysqlServer, sslMode, sslRootCert: '/ca.pem' }));
+    check('MySQL SSL off is plain TCP', !tlsFor('disable').ssl && !tlsFor('disable').fallBackToPlain);
+    check(
+        'prefer encrypts without checking the certificate, and goes on without TLS where the server has none',
+        tlsFor('prefer').ssl?.rejectUnauthorized === false && tlsFor('prefer').fallBackToPlain === true,
+        "mysql2's own ssl checks the chain, which fails on the self-signed certificate the app accepted",
+    );
+    check('no mode is prefer, as in the app', JSON.stringify(tlsFor(undefined)) === JSON.stringify(tlsFor('prefer')));
+    check(
+        'require insists on TLS without checking the certificate',
+        tlsFor('require').ssl?.rejectUnauthorized === false && !tlsFor('require').fallBackToPlain && !tlsFor('require').caPath,
+    );
+    check(
+        'verify-ca checks the chain against the CA file, not the host name',
+        tlsFor('verify-ca').ssl?.rejectUnauthorized === true && !tlsFor('verify-ca').ssl?.verifyIdentity && tlsFor('verify-ca').caPath === '/ca.pem',
+    );
+    check(
+        'verify-full checks the host name too',
+        tlsFor('verify-full').ssl?.rejectUnauthorized === true && tlsFor('verify-full').ssl?.verifyIdentity === true && tlsFor('verify-full').caPath === '/ca.pem',
+    );
+    check("mysql2 is not handed parameters it does not know", !tlsFor('verify-full').uri.includes('ssl'), tlsFor('verify-full').uri);
+    check(
+        'a URL without ssl-mode is left as it was given',
+        mysqlTls('mysql://u:p@h:3306/d?ssl={"rejectUnauthorized":false}').uri === 'mysql://u:p@h:3306/d?ssl={"rejectUnauthorized":false}',
+    );
+    check('an unknown ssl-mode is refused, not read as off', threw(() => mysqlTls('mysql://u:p@h:3306/d?ssl-mode=sometimes')) !== null);
+    writeFileSync(handoffFile, serializeHandoff(pgHandoff));
 
     const mergedDesktop = JSON.parse(
         mergeLiteDbMcp('{"preferences":{"sidebarMode":"epitaxy"}}', {
@@ -1469,6 +1575,7 @@ async function main(): Promise<void> {
     );
 
     await mysqlChecks();
+    await mysqlHandoffChecks();
 
     process.stdout.write('\n');
     process.stdout.write(failures === 0 ? 'self-test passed\n' : `self-test FAILED (${failures})\n`);
@@ -1614,6 +1721,175 @@ async function mysqlChecks(): Promise<void> {
         await admin.write('DROP TABLE IF EXISTS litedb_orders').catch(() => undefined);
         await admin.write('DROP TABLE IF EXISTS `litedb customers`').catch(() => undefined);
         await db.close().catch(() => undefined);
+        await admin.close().catch(() => undefined);
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+/**
+ * A MySQL connection open in the app, followed through the handoff as the app
+ * writes it, against the server EVAL_MYSQL_URL names. In a database of its
+ * own, made here and dropped after.
+ */
+async function mysqlHandoffChecks(): Promise<void> {
+    const url = process.env.EVAL_MYSQL_URL;
+    process.stdout.write('\nMySQL, following the app\n');
+    if (!url) {
+        process.stdout.write('  skip set EVAL_MYSQL_URL to run these against a server\n');
+        return;
+    }
+    const given = new URL(url.replace(/^mariadb:/i, 'mysql:'));
+    const host = given.hostname.replace(/^\[(.*)\]$/, '$1');
+    const port = Number(given.port || 3306);
+    const name = `litedb_handoff_${globalThis.crypto.randomUUID().slice(0, 8)}`;
+    const dir = mkdtempSync(join(tmpdir(), 'litedb-mysql-handoff-'));
+    const handoffPath = join(dir, 'mcp-handoff.json');
+    const auditPath = join(dir, 'audit', 'sql-audit.jsonl');
+    const adminConfig = loadConfig({ LITEDB_DATABASE_URL: url, LITEDB_POLICY: 'unrestricted', LITEDB_AUDIT_PATH: auditPath });
+    const admin = await openDatabase(adminConfig);
+    await admin.write(`CREATE DATABASE \`${name}\``);
+    const own = new URL(given.toString());
+    own.pathname = `/${name}`;
+    // Checks the database from outside the server under test, and plays the app's Undo.
+    const owner = await openDatabase({ ...adminConfig, target: own.toString() });
+
+    /** The handoff the app writes for this database, in `sslMode`. */
+    const handoff = (policy: McpHandoff['policy'], options: Parameters<typeof buildHandoff>[2], sslMode = 'prefer', production = false) => {
+        const mysql = serverHandoff(
+            {
+                host,
+                port,
+                database: name,
+                username: decodeURIComponent(given.username),
+                password: decodeURIComponent(given.password),
+                sslMode,
+            },
+            // What the app's driver reports for a connection without a tunnel.
+            { agentHost: host, agentPort: port },
+            'prefer',
+        );
+        const connection: HandoffConnection = { id: mysqlConnectionId(host, port, name), label: `mysql:${host}/${name}`, dialect: 'mysql', mysql, production };
+        writeFileSync(handoffPath, serializeHandoff(buildHandoff(connection, policy, options)));
+    };
+    const shared = { sharePassword: true, approveInApp: true, directWrites: { maxRows: 2 } };
+    const count = async (where: string) => Number((await owner.read(`SELECT COUNT(*) FROM orders WHERE ${where}`)).rows[0]?.[0]);
+    const tokenIn = (text: string) => /token: ([0-9a-f-]{36})/.exec(text)?.[1] ?? '';
+    const lastEntry = (decision: string) => parseLog(readFileSync(auditPath, 'utf8')).filter((e) => e.decision === decision).pop();
+    const undo = async (link: string | null | undefined) => {
+        const record = link ? parseUndo(readFileSync(join(dirname(auditPath), link), 'utf8')) : null;
+        if (!record) return null;
+        const plan = await planChangeFrom(record, (sql) => owner.read(sql));
+        for (const step of undoSteps(record, plan).steps) {
+            if (step.transaction) await owner.writeAll(step.statements);
+            else for (const sql of step.statements) await owner.write(sql);
+        }
+        return plan;
+    };
+    /** Whether the server's own connection for this config is encrypted. */
+    const cipher = async (sslMode: string) => {
+        handoff('guarded', shared, sslMode);
+        const db = await openDatabase(loadConfig({ LITEDB_HANDOFF_PATH: handoffPath, LITEDB_AUDIT_PATH: auditPath }));
+        try {
+            return String((await db.read("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0]?.[1] ?? '');
+        } finally {
+            await db.close();
+        }
+    };
+    const refusal = (sslMode: string) => cipher(sslMode).then(() => '', (e: unknown) => (e instanceof Error ? e.message : String(e)));
+
+    const savedEnv = { ...process.env };
+    for (const key of ['LITEDB_DATABASE_URL', 'LITEDB_SQLITE_PATH', 'LITEDB_POLICY']) delete process.env[key];
+    Object.assign(process.env, { LITEDB_HANDOFF_PATH: handoffPath, LITEDB_AUDIT_PATH: auditPath, LITEDB_APPROVAL_WAIT_MS: '300' });
+    approvals.reset();
+    const session = new LiveSession();
+    try {
+        await owner.write('CREATE TABLE orders (id INT PRIMARY KEY, status VARCHAR(20), total DECIMAL(10,2))');
+        await owner.write("INSERT INTO orders VALUES (1, 'shipped', 19.99), (2, 'pending', 5.00), (3, 'shipped', 42.50), (4, 'cancelled', 0)");
+
+        handoff('guarded', { approveInApp: true });
+        const withheld = await session.context().then(() => null, (e: unknown) => e);
+        check(
+            'with the password held back, the server says how to get going',
+            withheld instanceof ConfigError && withheld.message === MYSQL_PASSWORD_WITHHELD_MESSAGE,
+            withheld instanceof Error ? withheld.message : '',
+        );
+
+        // As the app writes it for YOLO, with approvals in the window and small writes allowed.
+        handoff('yolo', shared);
+        const ctx = await session.context();
+        check(
+            'shared, it connects to the database open in the app',
+            ctx.config.dialect === 'mysql' && ctx.config.source === 'handoff' && ctx.config.connectionId === mysqlConnectionId(host, port, name),
+            ctx.config.connectionId,
+        );
+        check('YOLO in the app is guarded for the agent', ctx.config.policy === 'guarded');
+
+        const read = await session.run((c) => runQuery(c, 'SELECT id, status FROM orders ORDER BY id'));
+        check('it answers a read', !read.isError && read.text.includes('shipped') && read.text.includes('cancelled'), read.text);
+
+        const held = await session.run((c) => runQuery(c, "DELETE FROM orders WHERE status = 'shipped'"));
+        check(
+            'it holds back a guarded write',
+            held.text.startsWith('APPROVAL REQUIRED') && (await count("status = 'shipped'")) === 2,
+            held.text,
+        );
+        const token = tokenIn(held.text);
+        const waiting = await session.run((c) => runApproved(c, token));
+        check('the write waits for the LiteDB window', waiting.text.startsWith('WAITING FOR APPROVAL IN LITEDB') && (await count("status = 'shipped'")) === 2, waiting.text);
+        const requestPath = join(dir, 'approvals', requestFileName(token));
+        const request = existsSync(requestPath) ? parseRequest(readFileSync(requestPath, 'utf8')) : null;
+        check('the window is shown the MySQL write with its row count', request?.dialect === 'mysql' && request.statements[0]?.affectedRows === 2);
+        writeFileSync(
+            join(dir, 'approvals', decisionFileName(token)),
+            serializeDecision({ token, decision: 'approved', at: new Date().toISOString() }),
+        );
+        const approved = await session.run((c) => runApproved(c, token));
+        check('approved in the window, it runs', approved.text.startsWith('Executed.') && (await count("status = 'shipped'")) === 0, approved.text);
+        const putBack = await undo(lastEntry('approved')?.undo);
+        check('and Undo puts the rows back', putBack?.restore === 2 && (await count("status = 'shipped'")) === 2);
+
+        const allowed = await session.run((c) => runQuery(c, "UPDATE orders SET status = 'held' WHERE id = 2", { direct: true }));
+        const entry = lastEntry('allowed');
+        check(
+            'a small write the app allows runs in one call',
+            allowed.text.startsWith('Executed without approval') && (await count("status = 'held'")) === 1,
+            allowed.text,
+        );
+        check('it is logged with an Undo record', entry?.directLimit === 2 && entry.actualRows === 1 && Boolean(entry.undo));
+        const reverted = await undo(entry?.undo);
+        check('which puts the row back', reverted?.restore === 1 && (await count("id = 2 AND status = 'pending'")) === 1);
+        const tooMany = await session.run((c) => runQuery(c, 'UPDATE orders SET total = 0 WHERE id > 0', { direct: true }));
+        check('one over the limit asks', tooMany.text.startsWith('APPROVAL REQUIRED') && (await count('total = 0')) === 1, tooMany.text);
+
+        handoff('read-only', shared, 'prefer', true);
+        const production = await session.run((c) => runQuery(c, 'DELETE FROM orders WHERE id = 4', { direct: true }));
+        check('tagged production, it is read-only and writes nothing', production.text.startsWith('REFUSED') && (await count('id = 4')) === 1, production.text);
+        await session.close();
+
+        // How the agent encrypts, against this server: what the app would do in each mode.
+        const required = await refusal('require');
+        const offersTls = required === '';
+        if (offersTls) {
+            check('prefer encrypts where the server offers TLS', (await cipher('prefer')) !== '');
+            check('require encrypts, accepting the certificate the server made for itself', (await cipher('require')) !== '');
+            const unverified = await refusal('verify-ca');
+            check(
+                'verify-ca without the CA refuses that certificate, as the app does',
+                /certificate/i.test(unverified),
+                unverified || 'it connected',
+            );
+        } else {
+            check('require refuses a server without TLS', /secure connection/i.test(required), required);
+            check('prefer goes on in plain TCP where the server has no TLS', (await cipher('prefer')) === '');
+        }
+        check('off is plain TCP', (await cipher('disable')) === '');
+    } catch (error) {
+        check('the MySQL handoff checks ran to the end', false, error instanceof Error ? error.message : String(error));
+    } finally {
+        await session.close().catch(() => undefined);
+        process.env = savedEnv;
+        await owner.close().catch(() => undefined);
+        await admin.write(`DROP DATABASE IF EXISTS \`${name}\``).catch(() => undefined);
         await admin.close().catch(() => undefined);
         rmSync(dir, { recursive: true, force: true });
     }

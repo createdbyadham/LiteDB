@@ -22,6 +22,7 @@ import {
     HANDOFF_FILENAME,
     HandoffError,
     mcpPolicyFromApp,
+    mysqlTarget,
     parseHandoff,
     postgresTarget,
 } from '../../src/lib/mcpHandoff';
@@ -52,7 +53,7 @@ export class ConfigError extends Error {
 
 /** What the tools need (toolConfig.ts), plus what only this server uses. */
 export interface ServerConfig extends ToolConfig {
-    /** Postgres connection string, or an absolute path to a SQLite file. */
+    /** A postgres:// or mysql:// connection string, or an absolute path to a SQLite file. */
     target: string;
     /** Where audit entries are appended. */
     auditPath: string;
@@ -315,17 +316,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         };
     }
 
-    if (!handoff.postgres) {
+    // MySQL is followed as Postgres is: the policy floor, approvals in the
+    // window and the direct-write limit above apply to both.
+    const server = handoff.dialect === 'mysql' ? handoff.mysql : handoff.postgres;
+    if (!server) {
         throw new ConfigError(
-            'LiteDB has Postgres open but the handoff file has no connection details. ' +
+            `LiteDB has ${handoff.dialect === 'mysql' ? 'MySQL' : 'Postgres'} open but the handoff file has no connection details. ` +
                 'Reconnect from the app.',
             true,
         );
     }
 
     return {
-        dialect: 'postgres',
-        target: postgresTarget(handoff.postgres),
+        dialect: handoff.dialect,
+        target: handoff.dialect === 'mysql' ? mysqlTarget(server) : postgresTarget(server),
         connectionId: handoff.connectionId,
         policy: envPolicy ?? mcpPolicyFromApp(handoff.policy),
         maxRows: shared.maxRows,
