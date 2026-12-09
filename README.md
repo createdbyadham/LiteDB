@@ -79,7 +79,7 @@ scoop install litedb/litedb
 More hosts, and what the agent can and cannot do: [Connect an agent](docs/connect-an-agent.md).
 
 Without the app, the same tools run as [`litedb-mcp`](mcp/README.md) on npm,
-listed in the [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.createdbyadham/litedb)
+listed in the [MCP Registry](https://registry.modelcontextprotocol.io/?q=io.github.createdbyadham/litedb)
 and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
 
 [![LiteDB desktop MCP server](https://glama.ai/mcp/servers/createdbyadham/LiteDB/badges/score.svg)](https://glama.ai/mcp/servers/createdbyadham/LiteDB)
