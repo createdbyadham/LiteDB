@@ -7,6 +7,10 @@ InstallerType: nullsoft
 Scope: user
 UpgradeBehavior: install
 ReleaseDate: __RELEASE_DATE__
+AppsAndFeaturesEntries:
+- DisplayName: LiteDB
+  Publisher: adhamehab
+  ProductCode: LiteDB
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/createdbyadham/LiteDB/releases/download/v__VERSION__/LiteDB___VERSION___x64-setup.exe

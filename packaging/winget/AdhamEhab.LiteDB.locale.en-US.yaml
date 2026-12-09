@@ -6,23 +6,33 @@ PackageLocale: en-US
 Publisher: Adham Ehab
 PublisherUrl: https://github.com/createdbyadham
 PublisherSupportUrl: https://github.com/createdbyadham/LiteDB/issues
-PackageName: LiteDB
+PackageName: LiteDB desktop
 PackageUrl: https://github.com/createdbyadham/LiteDB
 License: MIT
 LicenseUrl: https://github.com/createdbyadham/LiteDB/blob/main/LICENSE
-ShortDescription: SQLite, PostgreSQL and MySQL client where an AI agent's writes wait for your approval and can be undone.
+ShortDescription: Database client for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your approval and can be undone.
 Description: |-
   LiteDB is a desktop database client for SQLite, PostgreSQL, MySQL and MariaDB. When Claude Code, Cursor or any MCP agent wants to change your data, LiteDB shows the statement, the exact row count and the rows it changes, and nothing runs until you click Approve. Undo puts the rows back.
   It is also an everyday client: a SQL editor with Text to SQL, inline editing, saved connections, SSH tunnels, production tags, CSV and Excel files, and a schema diagram.
-Moniker: litedb
+  Not related to the LiteDB embedded database for .NET.
+Moniker: litedb-desktop
 Tags:
 - database
-- sqlite
-- postgresql
+- database-client
 - sql
 - sql-editor
+- sqlite
+- postgresql
+- postgres
+- mysql
+- mariadb
 - mcp
-- ai
+- mcp-server
+- ai-agents
+- claude-code
+- cursor
+- text-to-sql
+- ollama
 ReleaseNotesUrl: https://github.com/createdbyadham/LiteDB/releases/tag/v__VERSION__
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
