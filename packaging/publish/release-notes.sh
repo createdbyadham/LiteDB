@@ -20,11 +20,27 @@ if [ -z "$section" ]; then
   exit 1
 fi
 
+# A table of which file to download: a release also carries the updater's
+# archives and signatures, and a Mac user has to know Apple silicon from
+# Intel. The names are the ones the release workflow attaches, so a bundle
+# that is renamed has to be renamed here too.
+download="https://github.com/createdbyadham/LiteDB/releases/download/v${version}"
+
 body="$section
 
 ### Install
 
-Download the installer for your platform below. The macOS app is signed and notarized by Apple. The Windows installers are not code-signed yet, so SmartScreen may warn: choose **More info**, then **Run anyway**.
+| Platform | Download |
+| --- | --- |
+| macOS, Apple silicon | [LiteDB_${version}_aarch64.dmg](${download}/LiteDB_${version}_aarch64.dmg) |
+| macOS, Intel | [LiteDB_${version}_x64.dmg](${download}/LiteDB_${version}_x64.dmg) |
+| Windows | [LiteDB_${version}_x64-setup.exe](${download}/LiteDB_${version}_x64-setup.exe), or the [.msi](${download}/LiteDB_${version}_x64_en-US.msi) |
+| Linux | [AppImage](${download}/LiteDB_${version}_amd64.AppImage), [.deb](${download}/LiteDB_${version}_amd64.deb) or [.rpm](${download}/LiteDB-${version}-1.x86_64.rpm) |
+| Claude Desktop extension | [litedb.mcpb](${download}/litedb.mcpb) |
+
+Homebrew: \`brew install --cask createdbyadham/tap/litedb\`. Scoop and winget: see the [README](https://github.com/createdbyadham/LiteDB#install). The .sig and .app.tar.gz files and latest.json are for the in-app updater.
+
+The macOS app is signed and notarized by Apple. The Windows installers are not code-signed yet, so SmartScreen may warn: choose **More info**, then **Run anyway**.
 
 Full history: [CHANGELOG.md](https://github.com/createdbyadham/LiteDB/blob/main/CHANGELOG.md)"
 
