@@ -1,10 +1,10 @@
 {
   "manifest_version": "0.3",
   "name": "litedb",
-  "display_name": "LiteDB",
+  "display_name": "LiteDB desktop",
   "version": "0.2.0",
   "description": "Query and change a SQLite, PostgreSQL or MySQL database, with every write previewed and held for approval.",
-  "long_description": "Gives Claude a database through LiteDB's write-safety layer. A write never runs on the first call: it comes back with the exact row count and a single-use token. With the LiteDB app open, the write waits in its window until you click Approve.\n\nLeave both connection settings empty to follow the database open in the LiteDB app, or set one to use a database without the app.",
+  "long_description": "Gives Claude a SQLite, PostgreSQL or MySQL database through LiteDB's write-safety layer. By default a write never runs on the first call: it comes back with the exact row count and a single-use token. When this extension follows the database open in the free [LiteDB desktop](https://github.com/createdbyadham/LiteDB) app, the write waits in the app's window with the rows shown until you click Approve, and Undo in its audit log puts the change back.\n\nLeave both connection settings empty to follow the database open in the LiteDB app, or set one to use a database without the app.",
   "author": { "name": "Adham Ehab", "url": "https://github.com/createdbyadham" },
   "repository": { "type": "git", "url": "https://github.com/createdbyadham/LiteDB" },
   "homepage": "https://github.com/createdbyadham/LiteDB",
@@ -12,7 +12,7 @@
   "support": "https://github.com/createdbyadham/LiteDB/issues",
   "icon": "icon.png",
   "license": "MIT",
-  "keywords": ["sqlite", "postgresql", "mysql", "mariadb", "database", "sql"],
+  "keywords": ["sqlite", "postgresql", "mysql", "mariadb", "database", "sql", "mcp", "text-to-sql", "approval", "audit-log", "undo"],
   "server": {
     "type": "node",
     "entry_point": "server/index.cjs",
