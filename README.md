@@ -9,6 +9,13 @@ an agent's or your own, can be undone from the audit log.
 It is also an everyday client: a real SQL editor with Text to SQL, inline
 editing, saved connections, SSH tunnels and production tags.
 
+To try it in about a minute, click **Try it with a sample database** on the
+first screen: a small shop database, with a guide that goes from connecting
+Claude Code to Undo.
+
+<sub>Not the LiteDB embedded database for .NET, which is
+[litedb-org/LiteDB](https://github.com/litedb-org/LiteDB).</sub>
+
 <div align="center">
 
 [![Download for macOS](https://img.shields.io/badge/macOS-Download-111111?style=for-the-badge&logo=apple)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0)
