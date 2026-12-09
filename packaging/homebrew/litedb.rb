@@ -6,7 +6,7 @@ cask "litedb" do
 
   url "https://github.com/createdbyadham/LiteDB/releases/download/v#{version}/LiteDB_#{version}_#{arch}.dmg"
   name "LiteDB"
-  desc "SQLite, PostgreSQL and MySQL desktop client"
+  desc "SQLite, PostgreSQL and MySQL client where AI agents' writes wait for approval"
   homepage "https://github.com/createdbyadham/LiteDB"
 
   livecheck do
@@ -21,8 +21,9 @@ cask "litedb" do
   zap trash: [
     "~/Library/Application Support/com.adhamehab.litedb",
     "~/Library/Caches/com.adhamehab.litedb",
-    "~/Library/Logs/LiteDB",
+    "~/Library/Logs/com.adhamehab.litedb",
     "~/Library/Preferences/com.adhamehab.litedb.plist",
     "~/Library/Saved Application State/com.adhamehab.litedb.savedState",
+    "~/Library/WebKit/com.adhamehab.litedb",
   ]
 end

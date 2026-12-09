@@ -27,16 +27,16 @@ sed \
   "$root/packaging/homebrew/litedb.rb" > "$out/Casks/litedb.rb"
 
 cat > "$out/README.md" <<EOF
-# Homebrew tap for LiteDB
+# Homebrew tap for LiteDB desktop
 
 \`\`\`bash
 brew install --cask createdbyadham/tap/litedb
 \`\`\`
 
-[LiteDB](https://github.com/createdbyadham/LiteDB) is a desktop client for
-SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your Approve and can
-be undone. This tap is updated by LiteDB's release workflow; the current
-version is ${version}. Report problems in the
+[LiteDB desktop](https://github.com/createdbyadham/LiteDB) is a database client
+for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for you to
+click Approve, and can be undone. This tap is updated by LiteDB's release
+workflow; the current version is ${version}. Report problems in the
 [LiteDB issues](https://github.com/createdbyadham/LiteDB/issues).
 EOF
 echo "Rendered Casks/litedb.rb for ${version}"
