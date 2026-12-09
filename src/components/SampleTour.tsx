@@ -30,7 +30,7 @@ import {
 } from '@/lib/mcpAgentConfig';
 import type { OpenConnection } from '@/lib/db/connections';
 import { openSampleDatabase, SAMPLE_FRENCH_CUSTOMERS, SAMPLE_PROMPT, SAMPLE_SQL } from '@/lib/sampleDatabase';
-import { restartTour, trackEntry, updateTour, useSampleTour } from '@/lib/sampleTour';
+import { isSampleEntry, restartTour, trackEntry, updateTour, useSampleTour } from '@/lib/sampleTour';
 import { mascot } from '@/lib/mascot';
 
 type MarkState = 'done' | 'current' | 'next' | 'skipped';
@@ -170,20 +170,21 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
   // Entries the app writes (the editor, and agents through LiteDB --mcp), and
   // entries the npm server writes from its own process.
   useEffect(() => {
+    const sample = { id: conn.id, label: conn.label };
     const onRecorded = (event: Event) => {
-      const entry = (event as CustomEvent<AuditEntry>).detail;
-      if (entry?.connection === conn.label) trackEntry(entry);
+      const entry = (event as CustomEvent<AuditEntry | undefined>).detail;
+      if (isSampleEntry(entry, sample)) trackEntry(entry);
     };
     const onUndo = () => updateTour({ undone: true });
     window.addEventListener(AUDIT_RECORDED, onRecorded);
     window.addEventListener(UNDO_DONE, onUndo);
-    const stop = onAgentActivity((entries) => entries.filter((e) => e.connection === conn.label).forEach(trackEntry));
+    const stop = onAgentActivity((entries) => entries.filter((e) => isSampleEntry(e, sample)).forEach(trackEntry));
     return () => {
       window.removeEventListener(AUDIT_RECORDED, onRecorded);
       window.removeEventListener(UNDO_DONE, onUndo);
       stop();
     };
-  }, [conn.label]);
+  }, [conn.id, conn.label]);
 
   const navigate = useNavigate();
   const finished = !!tour.changedBy && tour.undone;

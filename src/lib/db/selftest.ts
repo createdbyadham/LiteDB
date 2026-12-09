@@ -11,7 +11,10 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatPostgresUrl, looksLikePostgresUrl, parsePostgresUrl } from './pgUrl';
-import { postgresConnectionId } from '../connectionId';
+import { postgresConnectionId, sqliteConnectionId } from '../connectionId';
+import { parseLog, setAuditSink, type AuditEntry } from '../auditLog';
+import { record as recordAgentAudit } from '../../../mcp/src/audit';
+import { changedRows, fromAgent, isSampleEntry } from '../sampleTour';
 import { pgSupabaseDirectHint } from '../pgSslHint';
 import { detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor } from './csv';
 import {
@@ -1727,11 +1730,56 @@ async function auditAuthorChecks(): Promise<void> {
     }
 }
 
+/**
+ * The guide ticks itself off from the audit log, so it has to recognise an
+ * agent's entries for the sample. The app's own entries carry the label
+ * (`sqlite:shop.db`); an agent's, written by LiteDB --mcp or litedb-mcp, carry
+ * the connection's full id.
+ */
+async function sampleGuideChecks(): Promise<void> {
+    process.stdout.write('\nsample guide\n');
+    // Where db_sample_path puts the sample, and the id and label openSqliteFile gives it.
+    const path = 'C:\\Users\\me\\AppData\\Local\\com.adhamehab.litedb\\samples\\shop.db';
+    const sample = { id: sqliteConnectionId(path), label: 'sqlite:shop.db' };
+    const lines: string[] = [];
+    setAuditSink({
+        append: async (line) => {
+            lines.push(line);
+        },
+        read: async () => lines.join(''),
+        location: () => 'memory',
+    });
+    try {
+        // As LiteDB --mcp stamps it, and litedb-mcp from mcp-handoff.json: the open connection's id.
+        await recordAgentAudit(
+            { config: { connectionId: sample.id, dialect: 'sqlite', policy: 'guarded' }, client: 'claude-code' },
+            { statements: [classifyStatement(SAMPLE_SQL)], decision: 'approved', outcome: 'ok', actualRows: SAMPLE_FRENCH_CUSTOMERS },
+        );
+    } finally {
+        setAuditSink(null);
+    }
+    const [agent] = parseLog(lines.join(''));
+    check(
+        "an agent's change to the sample counts for the guide",
+        isSampleEntry(agent, sample),
+        `entry for ${agent?.connection}, sample ${sample.label}`,
+    );
+    check("...and is read as the agent's change of rows", !!agent && fromAgent(agent) && changedRows(agent));
+    const own: AuditEntry = { ...agent, provenance: 'user', connection: sample.label, client: null };
+    check('a change run in the editor still counts', isSampleEntry(own, sample));
+    check(
+        "another database's entries do not",
+        !isSampleEntry({ ...agent, connection: sqliteConnectionId('C:\\Users\\me\\data\\shop.db') }, sample),
+    );
+    check('no entry does not', !isSampleEntry(undefined, sample));
+}
+
 definitionChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)
     .then(auditAuthorChecks)
+    .then(sampleGuideChecks)
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)

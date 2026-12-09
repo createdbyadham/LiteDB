@@ -62,6 +62,16 @@ export function useSampleTour(): TourState {
     );
 }
 
+/**
+ * An audit entry about the sample database. The app's own entries name it by
+ * its label (`sqlite:shop.db`); an agent's, from LiteDB --mcp or litedb-mcp,
+ * by the connection's full id, path and all. Every listener in the guide asks
+ * here, so neither kind is missed.
+ */
+export function isSampleEntry(entry: AuditEntry | undefined, conn: { id: string; label: string }): entry is AuditEntry {
+    return !!entry && (entry.connection === conn.id || entry.connection === conn.label);
+}
+
 /** An entry an agent sent over MCP, rather than Text to SQL or the editor. */
 export function fromAgent(entry: AuditEntry): boolean {
     return entry.provenance === 'ai' && (!!entry.client || !entry.model);
