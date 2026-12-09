@@ -1,7 +1,7 @@
 // The guide on the sample database: connect an agent, ask it to change rows,
-// approve the exact rows, undo. Each step ticks itself off from the audit log
-// and the Undo event, so it follows what actually happened rather than clicks
-// on the card.
+// approve the exact rows, undo. Each step ticks itself off from the audit log,
+// an agent's handshake with this window and the Undo event, so it follows what
+// actually happened rather than clicks on the card.
 //
 // It lives in the sidebar, under the navigation, so it never covers the
 // editor or its results. With the sidebar collapsed it shrinks to the current
@@ -17,7 +17,7 @@ import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { AUDIT_RECORDED, type AuditEntry } from '@/lib/auditLog';
-import { onAgentActivity } from '@/lib/agentActivity';
+import { onAgentActivity, onAgentConnected } from '@/lib/agentActivity';
 import { emitAppCommand } from '@/lib/commands';
 import { UNDO_DONE } from '@/lib/undoEvents';
 import {
@@ -178,11 +178,15 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
     const onUndo = () => updateTour({ undone: true });
     window.addEventListener(AUDIT_RECORDED, onRecorded);
     window.addEventListener(UNDO_DONE, onUndo);
-    const stop = onAgentActivity((entries) => entries.filter((e) => isSampleEntry(e, sample)).forEach(trackEntry));
+    const stopActivity = onAgentActivity((entries) => entries.filter((e) => isSampleEntry(e, sample)).forEach(trackEntry));
+    // An agent that connects now works on what is open here, which is the
+    // sample while this guide shows.
+    const stopConnected = onAgentConnected(() => updateTour({ connected: true }));
     return () => {
       window.removeEventListener(AUDIT_RECORDED, onRecorded);
       window.removeEventListener(UNDO_DONE, onUndo);
-      stop();
+      stopActivity();
+      stopConnected();
     };
   }, [conn.id, conn.label]);
 
@@ -300,8 +304,13 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
               <Step n={1} state={states[0]} note={states[0] === 'skipped' ? 'You ran the change yourself' : undefined}>
                 {/* Before the command, which writes this path into Claude Code's config. */}
                 {temporary && <p className="text-warning">{temporaryInstallWarning(temporary)}</p>}
-                <p>Run this once, then start a new Claude Code session. It follows whatever is open here.</p>
+                <p>
+                  Run this once in a terminal, then start a new Claude Code session. It works on whatever database is
+                  open in LiteDB.
+                </p>
                 <CopyLine text={command} label="Copy the Claude Code command" shell />
+                <p>Then paste this into the new session:</p>
+                <CopyLine text={SAMPLE_PROMPT} label="Copy the prompt" />
                 <p>
                   <TextLink onClick={() => window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'agents' } }))}>
                     Claude Desktop, Cursor or VS Code instead

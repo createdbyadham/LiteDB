@@ -5,6 +5,9 @@
 // app writes. Watching that file is the only channel between the two, and it
 // is enough: the log already says who, what and which table.
 //
+// Agents served from this window (`LiteDB --mcp`) also say when they connect,
+// before they have run anything: AGENT_CONNECTED, below.
+//
 // The file is polled rather than watched. A native watcher needs a Rust
 // feature flag and a rebuild for what is, at most, a check every second and a
 // half while the window is visible, and the poll costs one stat call when
@@ -66,6 +69,25 @@ async function poll(): Promise<void> {
     } finally {
         polling = false;
     }
+}
+
+/**
+ * Sent in the app's window when an agent finishes its MCP handshake with it
+ * through `LiteDB --mcp`, once per connection, before it has run anything.
+ * Detail: `{ client }`, the agent's name for itself, or null. Text to SQL
+ * never sends it: it does not go through MCP.
+ */
+export const AGENT_CONNECTED = 'litedb:agent-connected';
+
+export function announceAgentConnected(client: string | null): void {
+    window.dispatchEvent(new CustomEvent(AGENT_CONNECTED, { detail: { client } }));
+}
+
+/** Call `fn` when an agent connects to this window. Returns an unsubscribe. */
+export function onAgentConnected(fn: (client: string | null) => void): () => void {
+    const listener = (event: Event) => fn((event as CustomEvent<{ client?: string | null } | undefined>).detail?.client ?? null);
+    window.addEventListener(AGENT_CONNECTED, listener);
+    return () => window.removeEventListener(AGENT_CONNECTED, listener);
 }
 
 /** Call `fn` with each batch of statements an agent sends. Returns an unsubscribe. */

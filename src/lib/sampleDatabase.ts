@@ -11,7 +11,7 @@ import { dbClose, dbOpenSqlite, dbRun, inTauri } from './db/native';
 import { closeConnection, openSqliteFile, type OpenConnection } from './db/connections';
 import { sqliteConnectionId } from './connectionId';
 import { findSqliteConnection, saveConnection } from './db/savedConnections';
-import { SAMPLE_NAME, sampleStatements } from './sampleData';
+import { SAMPLE_NAME, SAMPLE_TABLE, sampleStatements } from './sampleData';
 
 export { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_NAME, SAMPLE_PROMPT, SAMPLE_SQL } from './sampleData';
 
@@ -62,5 +62,5 @@ export async function openSampleDatabase(options: { reset?: boolean } = {}): Pro
     const profile =
         findSqliteConnection(path) ??
         (await saveConnection({ name: SAMPLE_NAME, color: null, production: false, kind: 'sqlite', path }));
-    return openSqliteFile(path, { profile });
+    return openSqliteFile(path, { profile, firstTable: SAMPLE_TABLE });
 }

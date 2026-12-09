@@ -6,6 +6,8 @@
 export const SAMPLE_PROMPT = 'Move every customer in France to Germany.';
 export const SAMPLE_SQL = "UPDATE customers SET country = 'DE' WHERE country = 'FR';";
 export const SAMPLE_FRENCH_CUSTOMERS = 13;
+/** The table that change is in, which the sample opens on. */
+export const SAMPLE_TABLE = 'customers';
 export const SAMPLE_NAME = 'Sample shop';
 
 

@@ -47,7 +47,10 @@ export interface OpenConnection {
      * read-only, and nothing outside the app can change it.
      */
     dataFile: boolean;
-    /** A data file's first table in the file's own order (sheet, CSV, JSON key), to open on. */
+    /**
+     * The table to open on: a data file's first in the file's own order
+     * (sheet, CSV, JSON key), or the one the caller asked for.
+     */
     firstTable: string | null;
 }
 
@@ -217,10 +220,11 @@ function add(conn: OpenConnection): void {
 /**
  * Open a file: a SQLite database in place, or a CSV, Excel or JSON file as a
  * read-only copy (src/lib/db/dataFiles.ts), chosen by its extension.
+ * `firstTable` is a table to open on, if the database has it.
  */
 export async function openSqliteFile(
     path: string,
-    options: { create?: boolean; profile?: SavedConnection } = {},
+    options: { create?: boolean; profile?: SavedConnection; firstTable?: string } = {},
 ): Promise<OpenConnection> {
     const id = sqliteConnectionId(path);
     const existing = getOpenConnection(id);
@@ -242,6 +246,8 @@ export async function openSqliteFile(
             // The sidebar sorts by name; the file's first sheet is the one to show.
             const first = await client.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY rowid LIMIT 1");
             firstTable = first.rows[0]?.[0] == null ? null : String(first.rows[0][0]);
+        } else if (options.firstTable && client.tables.some((t) => t.name === options.firstTable)) {
+            firstTable = options.firstTable;
         }
     } catch (error) {
         await dbClose(id).catch(() => undefined);

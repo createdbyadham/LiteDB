@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react';
 import type { AuditEntry } from './auditLog';
 
 export interface TourState {
-    /** An agent has sent anything at all to the sample database. */
+    /** An agent connected while the guide was showing, or sent anything at all to the sample. */
     connected: boolean;
     /** A write changed rows in the sample: who sent it. */
     changedBy: 'agent' | 'you' | null;

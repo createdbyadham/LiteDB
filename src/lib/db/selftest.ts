@@ -33,7 +33,7 @@ import { recordDecision, setDefaultPolicy, setReadOnlyLock } from '../queryGate'
 import { canValidate } from '../sqlValidator';
 import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
-import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, sampleStatements } from '../sampleData';
+import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, SAMPLE_TABLE, sampleStatements } from '../sampleData';
 import { PG_ROW_LOCATOR_EXPR, parsePgRowAddress, pgLocatorWhere } from './pgClient';
 import { OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
@@ -1676,6 +1676,7 @@ async function sampleChecks(): Promise<void> {
     equal('the same statements every time', sampleStatements(), sampleStatements());
     const changed = db.prepare(SAMPLE_SQL.replace(/;\s*$/, '')).run();
     equal('the tour change moves the customers it names', Number(changed.changes), SAMPLE_FRENCH_CUSTOMERS);
+    equal('the table the sample opens on is the one the tour changes', classifyStatement(SAMPLE_SQL).table, SAMPLE_TABLE);
     db.close();
 }
 

@@ -24,6 +24,7 @@ import { DEFAULT_APPROVAL_WAIT_MS, type ToolConfig } from '../../../mcp/src/tool
 import type { ToolContext } from '../../../mcp/src/tools/query';
 import { registerTools, serverInstructions, type ToolSession } from '../../../mcp/src/tools/register';
 import { captureUndo } from '../../../mcp/src/undoCapture';
+import { announceAgentConnected } from '@/lib/agentActivity';
 import { approveInAppEnabled, askInWindow } from '@/lib/agentApprovals';
 import { directWritesFor } from '@/lib/agentDirectWrites';
 import { inTauri } from '@/lib/db/native';
@@ -269,6 +270,16 @@ function handle(event: McpEvent, version: string): void {
             const server = createServer(version);
             const transport = new BridgeTransport((message) => invoke('mcp_send', { session, message }));
             served.set(session, { server, transport });
+            // The sample guide ticks off "Connect your agent" from this, before
+            // the agent has run anything. Set here rather than in createServer,
+            // so describe() talking to itself never counts as an agent. Sent
+            // once per connection, however often a client repeats the notice.
+            let announced = false;
+            server.server.oninitialized = () => {
+                if (announced) return;
+                announced = true;
+                announceAgentConnected(server.server.getClientVersion()?.name ?? null);
+            };
             server.connect(transport).catch((error: unknown) => {
                 console.error('An agent could not be served:', error);
                 served.delete(session);

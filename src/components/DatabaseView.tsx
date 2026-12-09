@@ -87,7 +87,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const memory = remembered.get(conn.id);
   const client = conn.client;
   // A CSV, workbook or JSON file opens on its first table, as a spreadsheet
-  // opens on its first sheet.
+  // opens on its first sheet, and the sample on the table its guide changes.
   const [selectedTable, setSelectedTable] = useState<string>(
     memory?.table ?? conn.firstTable ?? '',
   );
