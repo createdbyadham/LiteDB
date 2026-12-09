@@ -4,6 +4,13 @@ An MCP server that lets Claude Desktop, Claude Code or any MCP client work
 against a local SQLite, PostgreSQL or MySQL database, through LiteDB's write-safety
 layer rather than around it.
 
+Part of [LiteDB desktop](https://github.com/createdbyadham/LiteDB), a free
+desktop database client. When this server follows the database open in the
+app, an agent's write waits in the LiteDB window with the rows shown, and Undo
+in the app puts changes back.
+[Download the app](https://github.com/createdbyadham/LiteDB/releases/latest).
+Not related to the LiteDB embedded database for .NET.
+
 The difference from pointing a model at a raw connection string is one
 sentence: **a write never runs on the first call.** `query` classifies the SQL,
 measures what it would do, and hands back a preview and a single-use token.

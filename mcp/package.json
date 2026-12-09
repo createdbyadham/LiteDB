@@ -2,7 +2,7 @@
   "name": "litedb-mcp",
   "version": "0.2.0",
   "mcpName": "io.github.createdbyadham/litedb",
-  "description": "MCP server exposing a local SQLite, PostgreSQL or MySQL database through LiteDB's write-safety layer",
+  "description": "MCP server for SQLite, PostgreSQL and MySQL from LiteDB desktop: an agent's writes are previewed with their row count and held for approval",
   "license": "MIT",
   "author": "Adham Ehab",
   "repository": {
@@ -13,15 +13,25 @@
   "homepage": "https://github.com/createdbyadham/LiteDB/tree/main/mcp#readme",
   "keywords": [
     "mcp",
+    "mcp-server",
+    "model-context-protocol",
     "modelcontextprotocol",
     "sqlite",
     "postgres",
     "postgresql",
-    "pgvector",
-    "text-to-sql",
-    "database",
     "mysql",
-    "mariadb"
+    "mariadb",
+    "pgvector",
+    "database",
+    "sql",
+    "text-to-sql",
+    "claude",
+    "claude-code",
+    "cursor",
+    "ai-agent",
+    "approval",
+    "audit-log",
+    "undo"
   ],
   "type": "module",
   "bin": {
