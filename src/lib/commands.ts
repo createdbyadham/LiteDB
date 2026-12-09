@@ -20,6 +20,7 @@ export type AppCommand =
     | { type: 'refresh' }
     | { type: 'newPostgres' }
     | { type: 'newMySql' }
+    | { type: 'openFile' }
     | { type: 'connectSaved'; id: string };
 
 const EVENT = 'appCommand';

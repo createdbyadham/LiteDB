@@ -7,10 +7,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { activateConnection, closeConnection, useConnections } from '@/lib/db/connections';
 import { colorSwatch } from '@/lib/db/savedConnections';
 import { inTauri } from '@/lib/db/native';
-import { openCommandPalette } from '@/lib/commands';
+import { emitAppCommand, openCommandPalette, shortcutLabel } from '@/lib/commands';
 import { cn } from '@/lib/utils';
-
-const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
 const TitleBar = () => {
   const { connections, activeId } = useConnections();
@@ -98,10 +96,11 @@ const TitleBar = () => {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => navigate('/')}
+          // On the Connections screen already, going there again would do nothing.
+          onClick={() => (onDatabase ? navigate('/') : emitAppCommand({ type: 'openFile' }))}
           className="h-7 w-7 ml-0.5 p-0 shrink-0 text-current opacity-70 hover:opacity-100 hover:bg-foreground/10"
-          title="Open another database"
-          aria-label="Open another database"
+          title={onDatabase ? 'Open another database' : 'Open a file'}
+          aria-label={onDatabase ? 'Open another database' : 'Open a file'}
         >
           <Plus className="h-3.5 w-3.5" />
         </Button>
@@ -125,7 +124,7 @@ const TitleBar = () => {
         >
           <Search className="h-3 w-3" />
           <span>Search</span>
-          <kbd className="font-sans opacity-70">{isMac ? '⌘P' : 'Ctrl P'}</kbd>
+          <kbd className="font-sans opacity-70">{shortcutLabel('Mod+P')}</kbd>
         </button>
         <ThemeToggle />
         <SettingsDialog />

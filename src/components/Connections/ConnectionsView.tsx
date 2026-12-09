@@ -23,7 +23,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Database, FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plus, Search, Server, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
+import { FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plug, Plus, Search, Server, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import icon from '/titlebaricon2.png';
@@ -193,9 +193,16 @@ const ConnectionsView = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const browse = async () => {
+    const path = await tauriService.openSqliteDialog();
+    if (path) await openFile(path);
+  };
+
   useAppCommand((command) => {
     if (command.type === 'newPostgres') setDialog({ initial: null, url: null });
     if (command.type === 'newMySql') setDialog({ initial: null, url: null, engine: 'mysql' });
+    // The title bar's + while this screen is up: there is nowhere to navigate to.
+    if (command.type === 'openFile') void browse();
     if (command.type === 'connectSaved') {
       const entry = saved.find((c) => c.id === command.id);
       if (entry) void connectSaved(entry);
@@ -243,11 +250,6 @@ const ConnectionsView = () => {
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
   }, []);
-
-  const browse = async () => {
-    const path = await tauriService.openSqliteDialog();
-    if (path) await openFile(path);
-  };
 
   const [openingSample, setOpeningSample] = useState(false);
   const trySample = async () => {
@@ -305,9 +307,11 @@ const ConnectionsView = () => {
         <div className="flex items-center gap-3 mb-8">
           <img src={icon} alt="" className="w-9 h-9" />
           <div className="flex-1">
-            <h1 className="text-lg font-semibold">Connections</h1>
+            <h1 className="text-lg font-semibold">{empty ? 'Welcome to LiteDB' : 'Connections'}</h1>
             <p className="text-sm text-muted-foreground">
-              Open a file or drop one here, or connect to PostgreSQL or MySQL. Your data stays on this machine.
+              {empty
+                ? 'Let AI agents work on your databases. By default, no change from an agent runs until you have seen it and approved it, and you can undo most changes afterwards.'
+                : 'Open a file or drop one here, or connect to PostgreSQL or MySQL.'}
             </p>
           </div>
         </div>
@@ -323,9 +327,10 @@ const ConnectionsView = () => {
               {openingSample ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShoppingBag className="h-4 w-4" />}
             </span>
             <span className="flex-1">
-              <span className="block text-sm font-medium">Try it with a sample database</span>
+              <span className="block text-sm font-medium">Try it on a sample shop database</span>
               <span className="block text-xs text-muted-foreground">
-                A small shop to point Claude Code at: approve the exact rows it changes, then undo them. About a minute.
+                Point Claude Code, Cursor or any MCP agent at it, approve the exact rows it changes, then undo them. About
+                a minute.
               </span>
             </span>
           </button>
@@ -379,13 +384,19 @@ const ConnectionsView = () => {
         </div>
 
         {empty ? (
-          <div className="rounded-xl border border-dashed p-10 text-center">
-            <Database strokeWidth={1.5} className="mx-auto h-8 w-8 text-muted-foreground/60" />
-            <p className="mt-3 text-sm font-medium">No saved connections yet</p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Files you open and connections you save appear here, ready to reopen in one click.
-            </p>
-          </div>
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'agents' } }))}
+            className="group flex w-full items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
+          >
+            <span className="rounded-lg bg-secondary p-2"><Plug className="h-4 w-4" /></span>
+            <span>
+              <span className="block text-sm font-medium">Connect your agent</span>
+              <span className="block text-xs text-muted-foreground">
+                One command for Claude Code, one click for Claude Desktop. Works with Cursor and VS Code too.
+              </span>
+            </span>
+          </button>
         ) : (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-3">
