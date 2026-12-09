@@ -297,6 +297,47 @@ export async function previewStatement(
     return estimate;
 }
 
+/** `4812` as `4,812` on any machine, as the agent is told it, so the card and its reply read the same. */
+const formatRows = (n: number): string => n.toLocaleString('en-US');
+
+/** What an impact line is made of, from an editor preview or an agent's request. */
+export interface ImpactCounts {
+    /** Rows it changes, counted exactly. Null when they were not counted. */
+    rows: number | null;
+    tableRows: number | null;
+    tableRowsCapped: boolean;
+    unbounded: boolean;
+    /** The table, for "in orders". Left out where the card names it already. */
+    table?: string | null;
+}
+
+export interface AffectedLine {
+    text: string;
+    /** It changes every row in the table, which the card says in red. */
+    everyRow: boolean;
+}
+
+/**
+ * The approval cards' line under a write: "Affects 12 of 4,210 rows in
+ * orders", or "Affects every row of 200+ rows" for one with no WHERE. Null
+ * when there is neither, for the card to fall back on the planner's estimate
+ * or say why it has no number.
+ */
+export function affectedLine({ rows, tableRows, tableRowsCapped: capped, unbounded, table }: ImpactCounts): AffectedLine | null {
+    const where = table ? ` in ${table}` : '';
+    const of =
+        tableRows !== null && tableRows > 0
+            ? ` of ${formatRows(tableRows)}${capped ? '+' : ''} ${tableRows === 1 && !capped ? 'row' : 'rows'}`
+            : '';
+    if (rows === null) {
+        // No WHERE, so every row. Said without a number: a probe that stopped
+        // short is not a count.
+        return unbounded && tableRows !== null ? { text: `Affects every row${of}${where}`, everyRow: true } : null;
+    }
+    const everyRow = unbounded || (tableRows !== null && !capped && tableRows > 0 && rows >= tableRows);
+    return { text: `Affects ${formatRows(rows)}${of}${where}${everyRow ? ', every row in the table' : ''}`, everyRow };
+}
+
 /**
  * Preview every statement that changes something. Reads are skipped: they have
  * no impact to approve, and previewing them would double the work of running

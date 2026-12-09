@@ -21,6 +21,7 @@ import { agentName } from '@/components/Mascot/narrate';
 import { columnIndex, type ApprovalDiff, type ApprovalRequest, type ApprovalStatement } from '@/lib/agentApproval';
 import { answerApproval, onApprovalsChange, pendingApprovals } from '@/lib/agentApprovals';
 import { useConnections } from '@/lib/db/connections';
+import { affectedLine } from '@/lib/impactPreview';
 import { mascot } from '@/lib/mascot';
 import { cn } from '@/lib/utils';
 
@@ -36,21 +37,10 @@ function connectionName(request: ApprovalRequest, names: Map<string, string>): s
 
 function ImpactLine({ statement }: { statement: ApprovalStatement }) {
   const { affectedRows, estimatedRows, tableRows, tableRowsCapped, table, unbounded } = statement;
-  const of =
-    tableRows !== null && tableRows > 0 ? ` of ${count(tableRows)}${tableRowsCapped ? '+' : ''} rows` : '';
+  const line = affectedLine({ rows: affectedRows, tableRows, tableRowsCapped, unbounded, table });
+  if (line) return <span className={line.everyRow ? 'font-medium text-destructive' : ''}>{line.text}</span>;
   const where = table ? ` in ${table}` : '';
-  if (affectedRows !== null) {
-    const all = unbounded || (tableRows !== null && !tableRowsCapped && tableRows > 0 && affectedRows >= tableRows);
-    return (
-      <span className={all ? 'font-medium text-destructive' : ''}>
-        Affects {count(affectedRows)}
-        {of}
-        {where}
-        {all ? ', every row in the table' : ''}
-      </span>
-    );
-  }
-  if (unbounded) return <span className="font-medium text-destructive">Affects every row{of}{where}</span>;
+  if (unbounded) return <span className="font-medium text-destructive">Affects every row{where}</span>;
   if (estimatedRows !== null) return <span>Planner estimates ~{count(estimatedRows)} rows{where}</span>;
   return <span className="text-muted-foreground">Rows affected could not be counted</span>;
 }

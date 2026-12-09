@@ -26,7 +26,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import type { ImpactEstimate } from '@/lib/impactPreview';
+import { affectedLine, type ImpactEstimate } from '@/lib/impactPreview';
 import { mascot } from '@/lib/mascot';
 import type { StatementKind } from '@/lib/sqlClassifier';
 import type { GateDecision } from '@/lib/sqlPolicy';
@@ -64,7 +64,7 @@ function unquoteName(name: string): string {
 }
 
 function formatCount(value: number): string {
-    return value.toLocaleString();
+    return value.toLocaleString('en-US');
 }
 
 /**
@@ -74,36 +74,12 @@ function formatCount(value: number): string {
  * differently. Collapsing them into one number would make a guess look like a
  * measurement at exactly the moment that distinction matters.
  */
-function formatTableRows(tableRows: number, capped: boolean): string {
-    return capped ? `${formatCount(tableRows)}+` : formatCount(tableRows);
-}
-
 function ImpactLine({ preview }: { preview: ImpactEstimate }) {
     const { exactRows, estimatedRows, tableRows, tableRowsCapped, error, statement } = preview;
-    const proportion =
-        tableRows !== null && tableRows > 0
-            ? ` of ${formatTableRows(tableRows, tableRowsCapped)} row${tableRows === 1 && !tableRowsCapped ? '' : 's'}`
-            : '';
-
-    if (statement.unbounded && exactRows === null && tableRows !== null && tableRowsCapped) {
-        return (
-            <span className="text-destructive font-medium">
-                Affects every row{proportion}
-            </span>
-        );
-    }
-
-    if (exactRows !== null) {
-        const all =
-            statement.unbounded ||
-            (tableRows !== null && !tableRowsCapped && tableRows > 0 && exactRows >= tableRows);
-        return (
-            <span className={all ? 'text-destructive font-medium' : ''}>
-                Affects {formatCount(exactRows)}
-                {proportion}
-                {all ? ', every row in the table' : ''}
-            </span>
-        );
+    // The table is named in the reason above the SQL, so the line leaves it out.
+    const line = affectedLine({ rows: exactRows, tableRows, tableRowsCapped, unbounded: statement.unbounded });
+    if (line) {
+        return <span className={line.everyRow ? 'text-destructive font-medium' : ''}>{line.text}</span>;
     }
 
     if (estimatedRows !== null) {

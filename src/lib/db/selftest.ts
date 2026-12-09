@@ -60,6 +60,7 @@ import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
+import { affectedLine } from '../impactPreview';
 import {
     currentStateQueries,
     decodeValue,
@@ -509,6 +510,23 @@ equal('a request reads back as written', parseRequest(serializeRequest(sample)),
 check('a request from a newer version is ignored', parseRequest(JSON.stringify({ ...sample, version: 2 })) === null);
 check('an answer for another token does not count', parseDecision(JSON.stringify({ token: 'x', decision: 'approved' }), 't1') === null);
 check('an answer must say approved or declined', parseDecision(JSON.stringify({ token: 't1', decision: 'yes' }), 't1') === null);
+
+process.stdout.write('\nWhat an approval says a write affects\n');
+{
+    // The agent's card names the table; the SQL editor's leaves it to the reason above.
+    const affects = (rows: number | null, tableRows: number | null, tableRowsCapped: boolean, table: string | null = 'users', unbounded = false) =>
+        affectedLine({ rows, tableRows, tableRowsCapped, unbounded, table });
+    equal('a count read against the table', affects(2, 4, false, 'orders')?.text, 'Affects 2 of 4 rows in orders');
+    equal('all of a counted table, in red', affects(4, 4, false, 'orders'), { text: 'Affects 4 of 4 rows in orders, every row in the table', everyRow: true });
+    equal('a table of one row', affects(1, 1, false)?.text, 'Affects 1 of 1 row in users, every row in the table');
+    equal('a count under the probed size', affects(12, 200, true), { text: 'Affects 12 of 200+ rows in users', everyRow: false });
+    equal('a count that reaches the probed size is read against it', affects(200, 200, true)?.text, 'Affects 200 of 200+ rows in users');
+    equal('so is a count past it', affects(1204, 200, true), { text: 'Affects 1,204 of 200+ rows in users', everyRow: false });
+    equal('the SQL editor leaves the table out', affects(1204, 200, true, null)?.text, 'Affects 1,204 of 200+ rows');
+    equal('a count with no size has no noun', affects(3, null, false)?.text, 'Affects 3 in users');
+    equal('no WHERE on a big table', affects(null, 200, true, 'users', true), { text: 'Affects every row of 200+ rows in users', everyRow: true });
+    check('rows not counted: the card falls back on the estimate', affects(null, 200, true) === null && affects(null, null, false) === null);
+}
 
 process.stdout.write('\nUndo for agent writes\n');
 const blob = decodeValue(encodeValue(new Uint8Array([1, 2, 255]))!);

@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { decisionFileName, parseRequest, requestFileName, serializeDecision } from '../../src/lib/agentApproval';
+import { affectedLine } from '../../src/lib/impactPreview';
 import {
     planChangeFrom,
     changeQueries,
@@ -48,6 +49,7 @@ import {
 import { mysqlConnectionId } from '../../src/lib/connectionId';
 import { mergeLiteDbMcp, temporaryInstall, temporaryInstallWarning } from '../../src/lib/mcpAgentConfig';
 import { CLAUDE_STORE_PACKAGE, windowsClaudeConfigPaths } from '../../src/lib/claudeDesktopMcp';
+import { buildRequest } from './approvalRequest';
 import * as approvals from './approvals';
 import { installFileAudit as installAudit } from './auditFile';
 import { ConfigError, IN_MEMORY_MESSAGE, NO_DATABASE_MESSAGE, defaultAuditPath, loadConfig, type ServerConfig } from './config';
@@ -872,6 +874,56 @@ async function main(): Promise<void> {
             'and the INSERT after it fires it',
             countRows(harness, 'orders', "id = 5 AND status = 'placed'") === 1 && countRows(harness, 'customers', "id = 2 AND country = 'big'") === 1,
         );
+    } finally {
+        await db.close();
+        rmSync(harness.dir, { recursive: true, force: true });
+    }
+
+    // ------------------------------------------------ past the row probe ---
+    process.stdout.write('\na table bigger than the row probe\n');
+
+    approvals.reset();
+    harness = buildFixture();
+    {
+        // More rows than the probe counts, so the table's size is a floor.
+        const writer = new DatabaseSync(harness.dbPath);
+        writer.exec('CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT)');
+        writer.exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) INSERT INTO events SELECT i, 'view' FROM n",
+        );
+        writer.close();
+    }
+    config = configFor(harness, 'guarded');
+    db = await openDatabase(config);
+    ctx = nodeToolContext(db, config);
+    installAudit(harness.auditPath);
+
+    try {
+        const affects = (text: string) => /affects: .*/.exec(text)?.[0] ?? text;
+        const few = await runQuery(ctx, 'DELETE FROM events WHERE id <= 12');
+        check(
+            'a count under the probe is read against it',
+            affects(few.text) === 'affects: 12 rows of at least 200 in events',
+            affects(few.text),
+        );
+        const most = await runQuery(ctx, 'DELETE FROM events WHERE id <= 1204');
+        check(
+            'so is a count past it',
+            affects(most.text) === 'affects: 1,204 rows of at least 200 in events',
+            affects(most.text),
+        );
+
+        // What the card in the LiteDB window makes of the same request.
+        const token = /token: ([0-9a-f-]{36})/.exec(most.text)?.[1] ?? '';
+        const [statement] = (await buildRequest(ctx, approvals.peek(token, config.connectionId, config.target))).statements;
+        const card = affectedLine({
+            rows: statement.affectedRows,
+            tableRows: statement.tableRows,
+            tableRowsCapped: statement.tableRowsCapped,
+            unbounded: statement.unbounded,
+            table: statement.table,
+        })?.text;
+        check('the window shows it the same way', card === 'Affects 1,204 of 200+ rows in events', card);
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
