@@ -156,10 +156,11 @@ please open an issue.
 | ERD | ✓ | ✓ | ✓ | paid | ✓ |
 | SQL notebooks | ✗ | ✓ | ✗ | ✗ | ✗ |
 | Text to SQL (local or cloud) | ✓ | ✓ | ✓ | paid | ✓ |
-| Write safety (classify, approve, audit) | ✓ | ✓ | partial | ✗ | partial |
+| Write safety (classify, approve, audit) | ✓ | ✓ | partial | read-only mode | partial |
 | MCP server for agents | ✓ | ✓ | macOS only | ✗ | PRO 26.3 |
-| An agent's write waits for Approve | ✓ | ✓ | macOS only | ✗ | asks per tool |
+| An agent's write waits for Approve | ✓ | ✓ | macOS only | ✗ | unclear |
 | Approval shows the row count and the rows it changes | ✓ | plan only | ✗ | ✗ | ✗ |
+| Write held to the approved row count as it runs | ✓ | ✗ | ✗ | ✗ | ✗ |
 | Undo a change after it ran, from the audit log | ✓ | ✗ | ✗ | ✗ | ✗ |
 | pgvector semantic search in the app | ✓ | ✗ | ✗ | ✗ | ✗ |
 | JDBC / every obscure driver | ✗ | ✗ | ✗ | ✗ | ✓ |
@@ -180,8 +181,8 @@ many rows a write changes and which ones, and Undo after it ran.
 read-only, an Activity window logs each request, and by default an agent's
 write waits on a sheet that shows its SQL.
 **DBeaver PRO** (Lite, Enterprise and Ultimate) runs a local MCP server from
-26.3, turned on per connection, and each of its AI tools can be set to ask
-before it runs.
+26.3, turned on per connection. Its docs do not say whether an outside
+agent's write waits for a person.
 
 ## Docs
 
