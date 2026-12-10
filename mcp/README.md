@@ -49,9 +49,9 @@ litedb-mcp sign in to Postgres and MySQL** in Settings → Agents first (see
 below). A crash or a killed process can leave that file until the next time
 the LiteDB window opens, which deletes it on startup. In the app:
 Settings → **Agents**, or the status-bar **MCP** chip. Step-by-step for each
-host: [Connect an agent](../docs/connect-an-agent.md). Requires **Node.js 22.5+**
-with `npx` on the PATH that Claude, Cursor, or VS Code uses. LiteDB does not
-install Node.
+host: [Connect an agent](https://github.com/createdbyadham/LiteDB/blob/main/docs/connect-an-agent.md).
+Requires **Node.js 22.5+** with `npx` on the PATH that Claude, Cursor, or
+VS Code uses. LiteDB does not install Node.
 
 Windows:
 
@@ -184,7 +184,8 @@ you want the picture rather than one table.
 
 ### Why `describe_table` returns values, not just names
 
-Because [the eval harness in this repo](../evals) measured what it is worth.
+Because [the eval harness in this repo](https://github.com/createdbyadham/LiteDB/tree/main/evals)
+measured what it is worth.
 Asked for "customers in Germany" against a column storing `'DE'`, a model with
 only column names and types has to guess. Sample values for low-cardinality
 columns are several points of execution accuracy on their own. They are drawn
