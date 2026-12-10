@@ -22,12 +22,28 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 SS = 8
 
-INTER = ROOT / 'node_modules/@fontsource/inter/files/inter-latin-{}-normal.woff'
 LOGO = ROOT / 'public/titlebaricon2.png'
+
+
+def package(name: str) -> Path:
+    """A package in node_modules, found as Node finds it: here or in a folder
+    above, so a git worktree inside the checkout uses the checkout's."""
+    for d in (ROOT, *ROOT.parents):
+        if (d / 'node_modules' / name).is_dir():
+            return d / 'node_modules' / name
+    sys.exit(f'{name} is not installed: run npm install first.')
+
+
+INTER = package('@fontsource/inter') / 'files/inter-latin-{}-normal.woff'
 
 # The app's graphite, top to bottom, and its light text.
 PANEL_TOP, PANEL_BOTTOM = (18, 18, 20), (28, 28, 30)
 LIGHT = (237, 237, 237)
+
+# The table's lines, in px. The installers stretch this art by the display's
+# scale, 125 or 150% on many laptops, and a 1px line then comes out 1 or 2px
+# wide by where it falls.
+GRID_LINE = 2
 
 # Star, in its own 64x64 units (art.ts).
 ARMS = [90, 30, -30, -90, -150, 150]
@@ -114,10 +130,11 @@ def star_layer(w: int, h: int, x: float, edge: float, scale: float, angle: float
 
 
 def hands_layer(w: int, h: int, x: float, edge: float, scale: float, color: str = 'white',
-                shade: float = 0.6) -> Image.Image:
+                shade: float = 0.6, ring: bool = True) -> Image.Image:
     """Star's fingertips over the edge, and their faint shadows on the surface
     below it: .star-hand and .star-shadow in index.css, at `scale` px per px.
-    The hairline round each fingertip stays 1px, as on screen."""
+    The hairline round each fingertip stays 1px, as on screen, unless `ring`
+    is off."""
     W, H = w * SS, h * SS
     k = scale * SS
     fill, (line, line_alpha) = STAR_COLORS[color]
@@ -139,14 +156,16 @@ def hands_layer(w: int, h: int, x: float, edge: float, scale: float, color: str 
         box = [cx - 4.5 * k, top, cx + 4.5 * k, bottom]
         pill = Image.new('L', (W, H), 0)
         ImageDraw.Draw(pill).rounded_rectangle(box, radius=3 * k, fill=255)
-        inner = Image.new('L', (W, H), 0)
-        ImageDraw.Draw(inner).rounded_rectangle([box[0] + SS, box[1] + SS, box[2] - SS, box[3] - SS], radius=3 * k - SS, fill=255)
         solid = Image.new('RGBA', (W, H), (*fill, 255))
         solid.putalpha(pill)
         layer = Image.alpha_composite(layer, solid)
-        ring = Image.new('RGBA', (W, H), (*line, 255))
-        ring.putalpha(ImageChops.subtract(pill, inner).point(lambda v: round(v * line_alpha)))
-        layer = Image.alpha_composite(layer, ring)
+        if not ring:
+            continue
+        inner = Image.new('L', (W, H), 0)
+        ImageDraw.Draw(inner).rounded_rectangle([box[0] + SS, box[1] + SS, box[2] - SS, box[3] - SS], radius=3 * k - SS, fill=255)
+        rim = Image.new('RGBA', (W, H), (*line, 255))
+        rim.putalpha(ImageChops.subtract(pill, inner).point(lambda v: round(v * line_alpha)))
+        layer = Image.alpha_composite(layer, rim)
     return layer.resize((w, h), Image.LANCZOS)
 
 
@@ -214,12 +233,15 @@ def table(header, rows, cols, row_h, head, line, bar, head_bar):
         left, top = box[0], box[1] + SS
         d.rectangle([left + SS, top, box[2] - SS, top + S(row_h) - 1], fill=head)
         edges = [0] + cols
+        # Each line straddles its edge, so the bars keep their place in the cells.
+        before, width = GRID_LINE // 2 * SS, GRID_LINE * SS
         for c in cols:
-            d.rectangle([left + S(c), top, left + S(c) + SS - 1, H], fill=line)
+            x = left + S(c) - before
+            d.rectangle([x, top, x + width - 1, H], fill=line)
         y = top + S(row_h)
         n = 0
         while y < H:
-            d.rectangle([left + SS, y, box[2] - SS, y + SS - 1], fill=line)
+            d.rectangle([left + SS, y - before, box[2] - SS, y - before + width - 1], fill=line)
             y += S(row_h)
             n += 1
         for r, widths in enumerate([header] + rows):
@@ -237,7 +259,7 @@ def panel(w: int, h: int) -> Image.Image:
     top, and Star leaning over the top of a table, holding its edge, looking
     across at the page's text, as it peeks over the edge of a panel in the app."""
     im = gradient(w, h, PANEL_TOP, PANEL_BOTTOM).convert('RGBA')
-    lockup(im, 20, 36, 26, 17, LIGHT)
+    lockup(im, 20, 36, 26, 18, LIGHT)
     edge = h - 106
     grid = table(
         header=[8, 26, 30],
@@ -249,7 +271,11 @@ def panel(w: int, h: int) -> Image.Image:
     im.alpha_composite(card_layer(w, h, 14, w + 12, edge, 8, (30, 30, 33), ((255, 255, 255), 0.11), grid))
     x, scale = 82, 2.2
     im.alpha_composite(star_layer(w, h, x, edge, scale, 8, 'white', gaze=(2.4, -1.2)))
-    im.alpha_composite(hands_layer(w, h, x, edge, scale, 'white'))
+    # Without the hairline round the fingertips: stretched to 125 or 150%, a
+    # 1px ring comes out uneven, and the shadows already set the white hands
+    # off the table. The strips keep it, as there it is what parts the
+    # graphite fingertips from the arms.
+    im.alpha_composite(hands_layer(w, h, x, edge, scale, 'white', ring=False))
     return im
 
 
