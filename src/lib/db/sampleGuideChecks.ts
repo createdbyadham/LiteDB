@@ -8,7 +8,7 @@
 import { parseLog, setAuditSink } from '../auditLog';
 import { record as recordAgentAudit } from '../../../mcp/src/audit';
 import { changedRows, fromAgent, isSampleEntry } from '../sampleTour';
-import { announceWhenInitialized } from '../agentActivity';
+import { agentsConnected, announceWhenInitialized } from '../agentActivity';
 import { classifyStatement } from '../sqlClassifier';
 import { sqliteConnectionId } from '../connectionId';
 import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, SAMPLE_TABLE } from '../sampleData';
@@ -72,8 +72,10 @@ async function auditChecks(check: Check, equal: Equal): Promise<void> {
 /**
  * The guide's first step also ticks when an agent connects to the window,
  * before it has run anything: LiteDB --mcp announces each connection once its
- * MCP handshake is done. Driven through the SDK's own client and server,
- * since the announcement hangs on the SDK calling `oninitialized`.
+ * MCP handshake is done. An agent that connected before the guide opened
+ * (Claude Desktop, say, which the bridge reconnects as the app starts) is in
+ * the count the guide reads when it mounts. Driven through the SDK's own
+ * client and server, since both hang on the SDK calling `oninitialized`.
  */
 async function connectedChecks(equal: Equal): Promise<void> {
     process.stdout.write('\nagent connected\n');
@@ -82,23 +84,30 @@ async function connectedChecks(equal: Equal): Promise<void> {
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
     const connect = async (name: string) => {
         const server = new McpServer({ name: 'litedb', version: 'self-test' });
-        announceWhenInitialized(server.server, (client) => heard.push(client));
+        const forget = announceWhenInitialized(server.server, (client) => heard.push(client));
         const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
         await server.connect(serverSide);
         await settle();
-        const before = heard.length;
+        const before = { heard: heard.length, connected: agentsConnected() };
         const client = new Client({ name, version: '1.0.0' });
         await client.connect(clientSide);
         await settle();
-        return { client, before };
+        return { client, before, forget };
     };
     const first = await connect('claude-code');
-    equal('nothing is announced before the handshake', first.before, 0);
+    equal('nothing is announced or counted before the handshake', [first.before.heard, first.before.connected], [0, 0]);
     equal('an agent is announced once its handshake is done, by its own name', heard, ['claude-code']);
+    equal('...and counted as connected', agentsConnected(), 1);
     await first.client.notification({ method: 'notifications/initialized' });
     await settle();
-    equal('...once, however often it repeats the notice', heard, ['claude-code']);
+    equal('...once, however often it repeats the notice', [heard, agentsConnected()], [['claude-code'], 1]);
     const second = await connect('cursor');
     equal('each connection is announced on its own', heard, ['claude-code', 'cursor']);
+    equal('...and counted on its own', agentsConnected(), 2);
+    first.forget();
+    first.forget();
+    equal('a closed connection leaves the count, once', agentsConnected(), 1);
+    second.forget();
+    equal('...down to none', agentsConnected(), 0);
     await Promise.all([first.client.close(), second.client.close()]);
 }

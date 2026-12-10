@@ -90,20 +90,38 @@ export function onAgentConnected(fn: (client: string | null) => void): () => voi
     return () => window.removeEventListener(AGENT_CONNECTED, listener);
 }
 
+/** Connections whose agent has finished its handshake and not gone since. */
+const connected = new Set<object>();
+
+/**
+ * How many agents are connected to this window now. The sample guide reads it
+ * when it opens: an agent that connected before (Claude Desktop, which the
+ * bridge reconnects as the app starts) has nothing left to announce.
+ */
+export function agentsConnected(): number {
+    return connected.size;
+}
+
 /**
  * Announce the agent on one MCP connection when its handshake is done, once,
- * however often the client repeats `notifications/initialized`. `announce` is
- * swapped out by the self-test, which has no window.
+ * however often the client repeats `notifications/initialized`, and count it
+ * as connected until the returned function is called, when the connection
+ * closes. `announce` is swapped out by the self-test, which has no window.
  */
 export function announceWhenInitialized(
     server: { oninitialized?: () => void; getClientVersion(): { name: string } | undefined },
     announce: (client: string | null) => void = announceAgentConnected,
-): void {
+): () => void {
+    const connection = {};
     let announced = false;
     server.oninitialized = () => {
         if (announced) return;
         announced = true;
+        connected.add(connection);
         announce(server.getClientVersion()?.name ?? null);
+    };
+    return () => {
+        connected.delete(connection);
     };
 }
 

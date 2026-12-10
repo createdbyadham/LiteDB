@@ -258,7 +258,7 @@ async function describe(version: string): Promise<string> {
     }
 }
 
-const served = new Map<number, { server: McpServer; transport: BridgeTransport }>();
+const served = new Map<number, { server: McpServer; transport: BridgeTransport; forget: () => void }>();
 /** Held so the channel is not collected while Rust still sends on it. */
 let channel: Channel<McpEvent> | null = null;
 let starting: Promise<void> | null = null;
@@ -269,13 +269,14 @@ function handle(event: McpEvent, version: string): void {
             const session = event.session;
             const server = createServer(version);
             const transport = new BridgeTransport((message) => invoke('mcp_send', { session, message }));
-            served.set(session, { server, transport });
             // The sample guide ticks off "Connect your agent" from this, before
             // the agent has run anything. Set here rather than in createServer,
             // so describe() talking to itself never counts as an agent.
-            announceWhenInitialized(server.server);
+            const forget = announceWhenInitialized(server.server);
+            served.set(session, { server, transport, forget });
             server.connect(transport).catch((error: unknown) => {
                 console.error('An agent could not be served:', error);
+                forget();
                 served.delete(session);
                 void invoke('mcp_close', { session }).catch(() => undefined);
             });
@@ -286,6 +287,7 @@ function handle(event: McpEvent, version: string): void {
             break;
         case 'close': {
             const gone = served.get(event.session);
+            gone?.forget();
             served.delete(event.session);
             void gone?.server.close().catch(() => undefined);
             break;

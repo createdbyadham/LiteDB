@@ -17,7 +17,7 @@ import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { AUDIT_RECORDED, type AuditEntry } from '@/lib/auditLog';
-import { onAgentActivity, onAgentConnected } from '@/lib/agentActivity';
+import { agentsConnected, onAgentActivity, onAgentConnected } from '@/lib/agentActivity';
 import { emitAppCommand } from '@/lib/commands';
 import { UNDO_DONE } from '@/lib/undoEvents';
 import {
@@ -189,6 +189,12 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
       stopConnected();
     };
   }, [conn.id, conn.label]);
+
+  // An agent that connected before the guide opened, or before Start over,
+  // has nothing left to announce. It is still here, working on the sample.
+  useEffect(() => {
+    if (!tour.connected && agentsConnected() > 0) updateTour({ connected: true });
+  }, [tour.connected]);
 
   const navigate = useNavigate();
   const finished = !!tour.changedBy && tour.undone;
