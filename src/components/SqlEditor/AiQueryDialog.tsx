@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
+import type { TextToSqlReadiness } from '@/lib/aiReadiness';
 import { aiService, describeAIError } from '@/lib/aiService';
 import { ToastAction } from '@/components/ui/toast';
 import { mascot } from '@/lib/mascot';
@@ -54,6 +55,79 @@ function caretPoint(textarea: HTMLTextAreaElement): { x: number; y: number } {
     x: r.left + 12 + Math.min(r.width - 24, last * charWidth),
     y: Math.min(r.bottom - 10, r.top + 10 + (wrapped - 1) * 20),
   };
+}
+
+/** What to do about a missing model, with a command to run, if any, set as code. */
+function MissingDetail({ detail, command }: { detail: string; command?: string }) {
+  const at = command ? detail.indexOf(command) : -1;
+  if (!command || at < 0) return <>{detail}</>;
+  return (
+    <>
+      {detail.slice(0, at)}
+      <code className="font-mono text-foreground">{command}</code>
+      {detail.slice(at + command.length)}
+    </>
+  );
+}
+
+/**
+ * Is there a model to ask? Said above the question as the dialog opens, so a
+ * fresh install without Ollama hears what to set up before typing a question,
+ * not after. Asked again when the window gets focus back, in case Ollama was
+ * just started. Mounted with the dialog's content, so every opening asks
+ * afresh and never shows the last one's answer.
+ */
+function ModelCheck({ onOpenSettings }: { onOpenSettings: () => void }) {
+  const [readiness, setReadiness] = useState<TextToSqlReadiness | null>(null);
+  useEffect(() => {
+    let latest = 0;
+    let lacking = false;
+    const check = () => {
+      const mine = ++latest;
+      void aiService.readiness().then(
+        (answer) => {
+          if (mine !== latest) return;
+          lacking = answer.status === 'missing';
+          setReadiness(answer);
+        },
+        () => undefined,
+      );
+    };
+    // Once it is ready, there is nothing more to say.
+    const recheck = () => {
+      if (lacking) check();
+    };
+    check();
+    window.addEventListener('focus', recheck);
+    return () => {
+      latest = -1;
+      window.removeEventListener('focus', recheck);
+    };
+  }, []);
+  const missing = readiness?.status === 'missing' ? readiness : null;
+
+  return (
+    <>
+      {/* Read out when the check finds something missing, which is after the
+          dialog opened: a live region has to be in the page before its text. */}
+      <p role="status" aria-live="polite" className="sr-only">
+        {missing ? `${missing.title}. ${missing.detail}` : ''}
+      </p>
+      {missing && (
+        <div className="flex items-start justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
+          <div className="space-y-0.5" aria-hidden>
+            <p className="font-medium">{missing.title}</p>
+            <p className="text-muted-foreground">
+              <MissingDetail detail={missing.detail} command={missing.command} />
+            </p>
+          </div>
+          <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs" onClick={onOpenSettings}>
+            Open Settings
+          </Button>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function AiQueryDialog({
@@ -117,6 +191,13 @@ export function AiQueryDialog({
     onOpenChange(next);
   };
 
+  // This dialog sits above Settings (z-61), so it has to close first or it
+  // covers it. The question stays for when it reopens.
+  const openAiSettings = () => {
+    handleOpenChange(false);
+    window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'ai' } }));
+  };
+
   const handleGenerate = async () => {
     if (!prompt.trim() || isLoading) return;
 
@@ -144,15 +225,7 @@ export function AiQueryDialog({
         title: "SQL not generated",
         description: describeAIError(error),
         action: (
-          <ToastAction
-            altText="Open AI settings"
-            onClick={() => {
-              // This dialog sits above Settings (z-61), so it has to close
-              // first or it covers it. The question stays for when it reopens.
-              handleOpenChange(false);
-              window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'ai' } }));
-            }}
-          >
+          <ToastAction altText="Open AI settings" onClick={openAiSettings}>
             AI settings
           </ToastAction>
         ),
@@ -169,7 +242,7 @@ export function AiQueryDialog({
         data-mascot-perch="ai"
         className="z-[61] sm:max-w-[480px]"
         onCloseAutoFocus={(event) => {
-          // Not when Settings opened from the error toast: focus belongs there.
+          // Not when Settings opened from here or from the error toast: focus belongs there.
           if (!onClosed || document.querySelector('[role="dialog"]')) return;
           event.preventDefault();
           onClosed();
@@ -184,6 +257,7 @@ export function AiQueryDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 pt-2">
+          <ModelCheck onOpenSettings={openAiSettings} />
           <Textarea
             ref={textareaRef}
             placeholder="e.g. customers who signed up in the last month"

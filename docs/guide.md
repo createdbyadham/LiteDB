@@ -96,10 +96,10 @@ one since, nothing is saved and the grid shows their value. Every change goes in
    ready to run. **Explain** describes the statement under the cursor and its
    plan (plain `EXPLAIN`, so nothing runs). A failed query offers **Explain**
    and **Fix with AI**.
-4. **Inline suggestions** (Settings → AI, off by default): pause while typing
-   and the model's continuation appears in grey after the cursor. `Tab`
-   accepts it, `Esc` dismisses it, and typing its next characters keeps the
-   rest. They wait while the column popup is open.
+4. **Inline suggestions** (Settings → AI provider, off by default): pause
+   while typing and the model's continuation appears in grey after the cursor.
+   `Tab` accepts it, `Esc` dismisses it, and typing its next characters keeps
+   the rest. They wait while the column popup is open.
    - Each pause sends the statement you are writing, your table names and the
      columns of the tables it reads to the provider, capped to a few hundred
      tokens. A connection tagged production never sends anything.

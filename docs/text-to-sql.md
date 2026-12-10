@@ -1,9 +1,17 @@
 # Text to SQL
 
 **Ask AI** (`Ctrl/Cmd+K`) in the SQL editor turns a sentence into SQL against
-the database you have open. Settings → **AI** chooses the provider: OpenAI,
-Anthropic (Claude), Google Gemini, any OpenAI-compatible endpoint (LM Studio,
-vLLM, GitHub Models, Azure), or Ollama running locally, which is the default.
+the database you have open. Choose the provider in Settings → **AI provider**:
+OpenAI, Anthropic (Claude), Google Gemini, any OpenAI-compatible endpoint (LM
+Studio, vLLM, GitHub Models, Azure), or Ollama running locally, which is the
+default.
+
+When there is no model to ask, the dialog says so as it opens, before you type
+a question: a hosted provider with no key saved; Ollama, or an
+OpenAI-compatible server at an `http://` address (LM Studio, say), that does
+not answer within 1.5 seconds; or Ollama without the model you chose, with the
+`ollama pull` command that downloads it. **Open Settings** goes straight to the
+AI provider tab.
 
 ## How the prompt is built
 

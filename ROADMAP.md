@@ -25,7 +25,7 @@ order changes: if something here matters to you, say so there.
   benchmark in [`evals/`](./evals) is rerunnable and has a held-out split, and
   `npm run eval:leaderboard` ranks models by GPU memory ("best for 8 GB"). Next:
   score the models people run, rerun when a big open model ships, and let
-  Settings → AI recommend one.
+  Settings → AI provider recommend one.
 - **MySQL in the benchmark.** Its cases run on SQLite and Postgres today.
 
 ## Later

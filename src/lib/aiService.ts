@@ -13,6 +13,7 @@ import {
   withoutThinking,
   type ChatMessage,
 } from './promptBuilder';
+import { textToSqlReadiness, type ServerAnswer, type TextToSqlReadiness } from './aiReadiness';
 import { attachSampleValues, type QueryRunner } from './schemaSamples';
 import type { DatabaseSchema } from './schemaTypes';
 import { FEW_SHOT, REPLY_TOKENS, knownContextWindow, withoutSampleValues } from './contextBudget';
@@ -364,13 +365,13 @@ export function describeAIError(
   const unreachable = error instanceof OpenAI.APIConnectionError || /^connection error\.?$/i.test(message.trim());
   if (unreachable && provider === 'ollama') {
     const endpoint = target.endpoint || getSettings().configs.ollama.endpoint || defaultSettings.configs.ollama.endpoint;
-    return `Could not reach Ollama at ${endpoint}. Start Ollama, or choose OpenAI, Claude or Gemini in Settings → AI and paste an API key.`;
+    return `Could not reach Ollama at ${endpoint}. Start Ollama, or choose OpenAI, Claude or Gemini in Settings → AI provider and paste an API key.`;
   }
-  if (unreachable) return `Could not reach ${PROVIDER_NAMES[provider]}. Check your network and the provider in Settings → AI.`;
+  if (unreachable) return `Could not reach ${PROVIDER_NAMES[provider]}. Check your network and Settings → AI provider.`;
   if (error instanceof OpenAI.APIError && typeof error.status === 'number') {
     return describeStatus(PROVIDER_NAMES[provider], error.status, serverMessage(error.message));
   }
-  return message || 'Check your AI provider in Settings → AI and try again.';
+  return message || 'Check Settings → AI provider and try again.';
 }
 
 /**
@@ -393,8 +394,8 @@ function serverMessage(message: string): string {
 function describeStatus(name: string, status: number, said: string): string {
   const who = name.charAt(0).toUpperCase() + name.slice(1);
   const detail = said ? ` It said: ${said.replace(/\.?$/, '.')}` : '';
-  if (status === 401 || status === 403) return `${who} refused the API key (${status}).${detail} Check the key in Settings → AI.`;
-  if (status === 404) return `${who} could not find the model or the address (404).${detail} Check the model name and endpoint in Settings → AI.`;
+  if (status === 401 || status === 403) return `${who} refused the API key (${status}).${detail} Check the key in Settings → AI provider.`;
+  if (status === 404) return `${who} could not find the model or the address (404).${detail} Check the model name and endpoint in Settings → AI provider.`;
   if (status === 408 || status === 504) return `${who} took too long to answer (${status}). Try again, or try a smaller model.`;
   if (status === 413) return `The request is too large for ${name} (413). Turn on Compact in the context meter and try again.`;
   if (status === 429) return `${who} is limiting requests (429).${detail} Wait a moment and try again.`;
@@ -412,8 +413,8 @@ function sqlFrom(reply: ChatReply): string {
   if (!sql) {
     throw new Error(
       spentOnThinking(reply)
-        ? 'The model spent its whole reply reasoning and wrote no SQL. Try again, or choose a model without thinking in Settings → AI.'
-        : 'The model sent back an empty reply. Try again, or try another model in Settings → AI.',
+        ? 'The model spent its whole reply reasoning and wrote no SQL. Try again, or choose a model without thinking in Settings → AI provider.'
+        : 'The model sent back an empty reply. Try again, or try another model in Settings → AI provider.',
     );
   }
   if (!looksLikeSql(sql)) {
@@ -429,7 +430,7 @@ function proseFrom(reply: ChatReply): string {
   if (text) return text;
   throw new Error(
     spentOnThinking(reply)
-      ? 'The model spent its whole reply reasoning and wrote no explanation. Try again, or choose a model without thinking in Settings → AI.'
+      ? 'The model spent its whole reply reasoning and wrote no explanation. Try again, or choose a model without thinking in Settings → AI provider.'
       : 'The model returned an empty explanation.',
   );
 }
@@ -482,18 +483,27 @@ export interface ConnectionTestResult {
   model?: string;
 }
 
+/**
+ * Settles once the saved settings and their keys, which come from the OS
+ * keychain, are loaded: at start, and again after each save. Until then
+ * getSettings() has no keys, so a check that needs them waits for this.
+ */
+let settingsLoaded: Promise<void>;
+
+function reloadSettings(): void {
+  settingsLoaded = loadAISettingsAsync().then(() => {
+    client = createClient();
+  });
+}
+
 // Re-create client when settings change
 window.addEventListener('aiSettingsChanged', () => {
   noFillInMiddle.clear();
   reasoningModels.clear();
-  void loadAISettingsAsync().then(() => {
-    client = createClient();
-  });
+  reloadSettings();
 });
 
-void loadAISettingsAsync().then(() => {
-  client = createClient();
-});
+reloadSettings();
 
 let client = createClient();
 
@@ -677,6 +687,32 @@ function refusedRequest(error: unknown): boolean {
  */
 const reasoningModels = new Set<string>();
 
+/** How long a server gets to list its models before Text to SQL says it did not answer, ms. */
+const SERVER_WAIT = 1500;
+
+/**
+ * Ask a server for its models, once, and wait at most SERVER_WAIT. Requests
+ * go through the Tauri proxy, which cannot be cancelled, so this is a race:
+ * an answer that comes later is dropped.
+ */
+async function askServer(provider: AIProvider, config: AIProviderConfig): Promise<ServerAnswer> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<ServerAnswer>((resolve) => {
+    timer = setTimeout(() => resolve({ reached: false }), SERVER_WAIT);
+  });
+  const asked = aiService.listModels(provider, config, { maxRetries: 0 }).then(
+    (models): ServerAnswer => ({ reached: true, models }),
+    // A status code is an answer, a 401 or a 404 included. A refused connection is not.
+    (error): ServerAnswer =>
+      error instanceof OpenAI.APIError && typeof error.status === 'number' ? { reached: true, models: null } : { reached: false },
+  );
+  try {
+    return await Promise.race([asked, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** An inline suggestion through chat, for providers and models without fill-in-the-middle. */
 async function chatSuggestion(prompt: InlinePrompt, model: string, key: string): Promise<string | null> {
   const messages = inlineChatMessages(prompt);
@@ -816,14 +852,33 @@ export const aiService = {
    * Uses the OpenAI-compatible `/models` endpoint. A host that does not
    * implement it leaves the field typeable; an empty list is a normal
    * outcome, not an error the user has to interpret.
+   *
+   * `maxRetries: 0` asks once: a server that is not running refuses at once,
+   * and the SDK's retries would only make that answer late.
    */
-  async listModels(provider: AIProvider, config: AIProviderConfig): Promise<string[]> {
+  async listModels(provider: AIProvider, config: AIProviderConfig, options?: { maxRetries?: number }): Promise<string[]> {
     const client = clientFor(provider, config);
-    const response = await client.models.list();
+    const response = await client.models.list(options);
     return response.data
       .map((model) => model.id)
       .filter(Boolean)
       .sort((a, b) => a.localeCompare(b));
+  },
+  /**
+   * Whether Text to SQL can work as set up, asked when its dialog opens so it
+   * can say what is missing before a question is typed: a hosted provider's
+   * key, or for Ollama and servers you run, an answer within 1.5 s, and
+   * Ollama's model. The decision is textToSqlReadiness (aiReadiness.ts).
+   */
+  async readiness(): Promise<TextToSqlReadiness> {
+    // Without the keys from the keychain, every hosted provider looks unset.
+    await settingsLoaded.catch(() => undefined);
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    const config = settings.configs[provider];
+    const setup = { provider, apiKey: config.apiKey, endpoint: config.endpoint, model: config.modelName || defaultModelFor(provider) };
+    const first = textToSqlReadiness(setup);
+    return first.status === 'ask' ? textToSqlReadiness(setup, await askServer(provider, config)) : first;
   },
   /**
    * Check that the configured provider, key and model actually work, by
