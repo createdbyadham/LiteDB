@@ -61,7 +61,9 @@ SQLite opened read-only, Postgres reads inside a `BEGIN READ ONLY` that is
 always rolled back, and MySQL the same with the session read-only too, since it
 commits DDL outside any transaction. MySQL's read-only does not cover files the
 server writes, so `SELECT ... INTO` is held by the classifier. A statement that beats the parser still meets
-`cannot execute UPDATE in a read-only transaction`.
+`cannot execute UPDATE in a read-only transaction`. Below all of it, the
+database checks every statement, writes included, against the account it runs
+as: [Least privilege for agents](least-privilege.md).
 
 Semantic search embeds your query text with MiniLM or BGE **in the server
 process**, so searching a pgvector column by meaning sends nothing to an

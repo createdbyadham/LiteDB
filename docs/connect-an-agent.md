@@ -133,3 +133,8 @@ by a SELECT, and anything over the limit. `write` returns those as a preview
 with a token and the reason, and `query` never writes at all. To run those
 unattended too, turn *Ask in LiteDB* off and let the host run
 `execute_approved` without asking.
+
+Whatever LiteDB lets through, the database still checks the account the
+connection signs in as. For an agent that works on its own, make that an
+account that can do only what its task needs:
+[Least privilege for agents](least-privilege.md).

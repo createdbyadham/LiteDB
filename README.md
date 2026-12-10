@@ -180,6 +180,9 @@ before it runs.
 - [Write safety](docs/write-safety.md): how statements are classified, the
   four modes, approval, the audit log and Undo
 - [Connect an agent](docs/connect-an-agent.md) and the [MCP server](docs/mcp.md)
+- [Least privilege for agents](docs/least-privilege.md): database accounts
+  that only read or write chosen tables, column and time limits, and SQLite
+  files
 - [Text to SQL](docs/text-to-sql.md) and its [benchmark](evals/README.md)
 - [Architecture](docs/architecture.md), [Contributing](CONTRIBUTING.md),
   [Roadmap](ROADMAP.md), [Changelog](CHANGELOG.md)

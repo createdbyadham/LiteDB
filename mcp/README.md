@@ -277,6 +277,10 @@ answer itself, or skip LiteDB and open the database directly. It stops an agent
 that works through LiteDB's tools, including clients that run them without
 asking.
 
+The database account holds either way, for every statement sent as it. Give
+the agent one that can do only what its task needs:
+[Least privilege for agents](https://github.com/createdbyadham/LiteDB/blob/main/docs/least-privilege.md).
+
 The audit log is append-only as a property of the API, not of the file. It
 sits in your own app-data directory and you can edit it. It is a record for
 its owner, not tamper-evident storage for a third party. It holds SQL

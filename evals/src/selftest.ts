@@ -590,6 +590,29 @@ async function main(): Promise<void> {
         evaluateScript('   ', 'yolo', 'ai').action === 'block',
     );
     {
+        // A role's read-only default and time limit are settings any session
+        // can change, so docs/least-privilege.md has the grants hold the line
+        // and LiteDB hold the SET that would lift them.
+        const lifts = [
+            ['SET default_transaction_read_only = off', 'postgres'],
+            ['SET statement_timeout = 0', 'postgres'],
+            ['SET SESSION max_execution_time = 0', 'mysql'],
+            ['SET max_statement_time = 0', 'mysql'],
+        ] as const;
+        const loose: string[] = [];
+        for (const [sql, dialect] of lifts) {
+            const kind = classifyStatement(sql, dialect).kind;
+            const asks = (['guarded', 'unrestricted'] as const).every((policy) => evaluateScript(sql, policy, 'ai', false, dialect).action === 'confirm');
+            const refused = evaluateScript(sql, 'read-only', 'ai', false, dialect).action === 'block';
+            if (kind !== 'session' || !asks || !refused) loose.push(`${sql}: ${kind}`);
+        }
+        check(
+            "an agent's SET that lifts a role's limits waits for approval, and Read-only refuses it",
+            loose.length === 0,
+            loose.join('; '),
+        );
+    }
+    {
         // A CSV, Excel or JSON file's copy. Save as SQLite database writes it
         // out as the app's own statements, which never pass through here; what
         // does pass, the same statements included, is a read or nothing.

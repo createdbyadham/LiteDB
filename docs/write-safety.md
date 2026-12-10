@@ -75,7 +75,9 @@ author.
 
 A connection tagged **production** opens read-only, for you and for any agent
 following the app, and turns the title bar red while it is on screen. Leaving
-read-only asks first.
+read-only asks first. The database can hold the same line on its own, when the
+agent signs in as a role that can only read:
+[Least privilege for agents](least-privilege.md).
 
 > **Deviation from the original plan, stated plainly:** this was specified as
 > "read-only by default". Read-only by default would make the table editor,
