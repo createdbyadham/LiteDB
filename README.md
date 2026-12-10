@@ -179,8 +179,10 @@ pgvector is the point.
 **Tabularis** is the closest: an open-source Tauri client whose MCP server
 also classifies an agent's SQL, has a read-only mode, and holds writes for
 approval with the SQL and its query plan. It has more drivers through
-plugins, and SQL notebooks. What LiteDB adds is an approval that shows how
-many rows a write changes and which ones, and Undo after it ran.
+plugins, and SQL notebooks, and its editor can preview a sample of the rows a
+PostgreSQL write would hit. What LiteDB adds is an approval with the exact
+count and the rows a write changes, a write held to that count as it runs,
+and Undo after it ran.
 **TablePlus** on macOS has a built-in MCP server. Its tokens can be
 read-only, an Activity window logs each request, and by default an agent's
 write waits on a sheet that shows its SQL.
