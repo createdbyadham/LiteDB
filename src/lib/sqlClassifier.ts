@@ -22,6 +22,8 @@
 //   5. The engines disagree on where strings and comments end (see
 //      sqlTokenizer.ts), so a classification is made for one dialect. Where
 //      MySQL's sql_mode could change the reading, the worst reading counts.
+//      Without a dialect it is made for each engine, and the worst counts;
+//      where they end statements in different places, none is trusted.
 //
 // Kept free of browser, Tauri and network imports so the eval harness can
 // exercise it directly.
@@ -296,6 +298,7 @@ function sliceEnclosingGroup(sql: string, tokens: SqlToken[], index: number): st
  */
 export function classifyStatement(sql: string, dialect?: SqlDialect): StatementClassification {
     const first = { ...classifyReading(sql, { dialect }, 0), dialect };
+    if (!dialect) return worstOfEngines(sql, first);
     if (dialect !== 'mysql' || !sql.includes('\\')) return first;
     // A backslash next to a quote means one thing or another by the server's
     // sql_mode, which can change under the session. The worst reading counts.
@@ -317,6 +320,44 @@ export function classifyStatement(sql: string, dialect?: SqlDialect): StatementC
         }
     }
     return first;
+}
+
+/** Why nothing in a script is trusted when the engines would split it differently. */
+const ENGINES_DISAGREE = 'without knowing the database, LiteDB cannot tell where these statements end';
+
+/** Readings besides SQLite's, the tokenizer's own, for text whose engine is not known. */
+function otherEngines(text: string): Reading[] {
+    return [{ dialect: 'postgres' }, { dialect: 'mysql' }, ...(text.includes('\\') ? OTHER_MYSQL_READINGS : [])];
+}
+
+/** Where each statement of a reading starts and ends, to compare readings by. */
+function boundaries(script: string, reading: Reading): string {
+    return splitStatements(script, reading)
+        .map((s) => `${s.start}+${s.sql.length}`)
+        .join(' ');
+}
+
+/**
+ * A statement whose engine is not known, as the worst of SQLite's reading,
+ * `first`, and each other engine's. Unknown when one engine would find more
+ * statements in it than another: the gate would see one, and the engine run
+ * another.
+ */
+function worstOfEngines(sql: string, first: StatementClassification): StatementClassification {
+    const own = boundaries(sql, {});
+    let worst = first;
+    for (const reading of otherEngines(sql)) {
+        if (boundaries(sql, reading) !== own) {
+            return { ...first, kind: 'unknown', unbounded: true, predicate: null, reason: ENGINES_DISAGREE };
+        }
+        const other = classifyReading(sql, reading, 0);
+        if (KIND_SEVERITY[other.kind] > KIND_SEVERITY[worst.kind]) {
+            worst = { ...other, dialect: undefined };
+        } else if (other.unbounded && !worst.unbounded) {
+            worst = { ...worst, unbounded: true, predicate: null };
+        }
+    }
+    return worst;
 }
 
 /** Verbs whose statement starts at `at`, not `FOR UPDATE` or `REPLACE(...)`. */
@@ -740,6 +781,15 @@ export interface ScriptClassification {
 /** Classify every statement in a script and report the worst of them. */
 export function classifyScript(script: string, dialect?: SqlDialect): ScriptClassification {
     let statements = splitStatements(script, { dialect }).map((s) => classifyStatement(s.sql, dialect));
+
+    // Without a dialect each statement is already the worst of every engine's
+    // reading of it, which holds only while they agree on where it ends.
+    if (!dialect) {
+        const own = boundaries(script, {});
+        if (otherEngines(script).some((reading) => boundaries(script, reading) !== own)) {
+            statements = statements.map((s) => ({ ...s, kind: 'unknown', unbounded: true, predicate: null, reason: ENGINES_DISAGREE }));
+        }
+    }
 
     // A string that ends elsewhere under another sql_mode can join or split
     // statements, so the whole script is read again each way.

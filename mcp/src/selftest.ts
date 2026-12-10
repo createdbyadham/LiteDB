@@ -831,6 +831,16 @@ async function main(): Promise<void> {
             countRows(harness, 'customers', "country = 'FR'") === 0,
             'nothing in a script needing approval may execute before approval',
         );
+
+        // SQLite has no dollar quoting: $x$ is a parameter, and the DELETE
+        // between two of them is a statement of its own.
+        const orders = countRows(harness, 'orders');
+        const dollars = await runQuery(ctx, 'SELECT $x$; DELETE FROM orders; SELECT $x$');
+        check(
+            'a DELETE between dollar signs is held for approval',
+            dollars.text.startsWith('APPROVAL REQUIRED') && countRows(harness, 'orders') === orders,
+            dollars.text,
+        );
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
@@ -1808,10 +1818,17 @@ async function mysqlChecks(): Promise<void> {
         await undoLast();
         check('a row with a generated column comes back', (await count('SELECT twice FROM litedb_gen WHERE id = 1')) === 42);
 
-        for (const hidden of ["SELECT 1 # it's\n; DELETE FROM litedb_orders", 'SELECT 1 /*! ; DELETE FROM litedb_orders */', 'WITH x AS (SELECT 1) DELETE FROM litedb_orders', "SELECT 1 INTO OUTFILE '/tmp/litedb'", 'ANALYZE DELETE FROM litedb_orders']) {
+        for (const hidden of ["SELECT 1 # it's\n; DELETE FROM litedb_orders", 'SELECT 1 /*! ; DELETE FROM litedb_orders */', 'WITH x AS (SELECT 1) DELETE FROM litedb_orders', "SELECT 1 INTO OUTFILE '/tmp/litedb'", 'ANALYZE DELETE FROM litedb_orders', "SELECT 1 --\x7F'\n; DELETE FROM litedb_orders; -- '", 'SELECT 1 AS $x$; DELETE FROM litedb_orders; SELECT 1 AS $x$']) {
             const r = await runQuery(ctx, hidden);
             check(`held for approval: ${JSON.stringify(hidden)}`, /APPROVAL REQUIRED/.test(r.text));
         }
+        // MySQL starts a comment at -- and DEL, so this WHERE is never read.
+        const unbounded = await runQuery(ctx, 'DELETE FROM litedb_orders --\x7FWHERE id = 1');
+        check(
+            'a WHERE after -- and DEL is shown as no WHERE at all',
+            /APPROVAL REQUIRED/.test(unbounded.text) && unbounded.text.includes('unbounded (no WHERE clause)'),
+            unbounded.text,
+        );
         const estimate = await runQuery(ctx, 'UPDATE litedb_orders SET total = 1');
         check('an UPDATE with no WHERE has a row estimate or a table size', /\d+ rows?|\d+ of/.test(estimate.text), estimate.text);
 

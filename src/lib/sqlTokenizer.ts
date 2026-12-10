@@ -21,7 +21,9 @@ import type { SqlDialect } from './schemaTypes';
 /**
  * How to read the text. The engines disagree on where a comment or a string
  * ends, and reading one engine's SQL by another's rules can hide a statement
- * inside what looks like a string. Without a dialect, SQLite's rules apply.
+ * inside what looks like a string. Without a dialect, SQLite's rules apply:
+ * a caller that gates on the reading and does not know the engine reads it
+ * every way, as classifyScript does.
  */
 export interface Reading {
     dialect?: SqlDialect;
@@ -47,7 +49,10 @@ export type TokenKind =
     | 'word'
     /** A quoted identifier: "col", `col`, [col]. Never matched as a keyword. */
     | 'ident'
-    /** A string literal, including Postgres dollar-quoted bodies. */
+    /**
+     * A string literal, including Postgres dollar-quoted bodies. Also a
+     * SQLite parameter, $name, :name, @name or #name, which stands for one.
+     */
     | 'string'
     | 'number'
     | 'punct';
@@ -65,13 +70,22 @@ export interface SqlToken {
     end: number;
 }
 
-const WORD_START = /[A-Za-z_]/;
-const WORD_CHAR = /[A-Za-z0-9_$]/;
-/** MySQL names may also hold $ first, and letters beyond ASCII. */
+// Every engine takes any character past ASCII as part of a name, a no-break
+// space included: `t AS a\u00A0WHERE` names an alias and has no WHERE, and in
+// Postgres `é$x$` is a name, where `$x$` alone would open a string.
+const WORD_START = /[A-Za-z_\u0080-\uffff]/;
+const WORD_CHAR = /[A-Za-z0-9_$\u0080-\uffff]/;
+/** MySQL names may also start with $. */
 const MYSQL_WORD_START = /[A-Za-z_$\u0080-\uffff]/;
-const MYSQL_WORD_CHAR = /[A-Za-z0-9_$\u0080-\uffff]/;
 const DIGIT = /[0-9]/;
-const WHITESPACE = /\s/;
+/** Space between tokens, ASCII alone for the same reason. */
+const SPACE = /[ \t\n\v\f\r]/;
+/** SQLite skips a byte order mark as space, and refuses a vertical tab. */
+const SQLITE_SPACE = /[ \t\n\f\r\uFEFF]/;
+/** What ends a SQLite parameter's (...): space as its isspace() has it. */
+const SQLITE_PARAMETER_STOP = /[ \t\n\v\f\r)]/;
+/** A Postgres $tag$: letters, past ASCII too, digits after the first, and _. Sticky, set lastIndex. */
+const DOLLAR_TAG = /\$([A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/y;
 
 /** Opening quote character -> closing quote character, for identifiers. */
 const IDENT_QUOTES: Record<string, string> = { '"': '"', '`': '`', '[': ']' };
@@ -87,9 +101,10 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
     const reading: Reading = typeof how === 'string' ? { dialect: how } : how;
     const mysql = reading.dialect === 'mysql';
     const postgres = reading.dialect === 'postgres';
+    const sqlite = !mysql && !postgres;
     const escapes = reading.backslash ?? 'both';
     const wordStart = mysql ? MYSQL_WORD_START : WORD_START;
-    const wordChar = mysql ? MYSQL_WORD_CHAR : WORD_CHAR;
+    const space = sqlite ? SQLITE_SPACE : SPACE;
     const tokens: SqlToken[] = [];
     const n = sql.length;
     let i = 0;
@@ -98,15 +113,16 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
     while (i < n) {
         const ch = sql[i];
 
-        if (WHITESPACE.test(ch)) {
+        if (space.test(ch)) {
             i++;
             continue;
         }
 
-        // -- line comment. MySQL wants a space or control character after it:
-        // `5 --1` there is 5 minus -1.
-        if (ch === '-' && sql[i + 1] === '-' && (!mysql || i + 2 >= n || sql.charCodeAt(i + 2) <= 32)) {
-            while (i < n && sql[i] !== '\n') i++;
+        // -- line comment. MySQL wants a space or control character after it,
+        // DEL included: `5 --1` there is 5 minus -1. Postgres ends one at a
+        // carriage return too, the others at a line feed alone.
+        if (ch === '-' && sql[i + 1] === '-' && (!mysql || i + 2 >= n || sql.charCodeAt(i + 2) <= 32 || sql.charCodeAt(i + 2) === 127)) {
+            while (i < n && sql[i] !== '\n' && !(postgres && sql[i] === '\r')) i++;
             continue;
         }
 
@@ -145,14 +161,28 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
             continue;
         }
 
-        // $tag$ dollar-quoted string $tag$ (Postgres). Checked before the
+        // $tag$ dollar-quoted string $tag$, Postgres alone. Checked before the
         // number and word branches because the tag may be empty ($$...$$).
-        if (ch === '$' && !mysql) {
-            const opener = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+        // SQLite reads $x$ as a parameter and MySQL as a name, and both run
+        // whatever comes between two of them.
+        if (ch === '$' && postgres) {
+            DOLLAR_TAG.lastIndex = i;
+            const opener = DOLLAR_TAG.exec(sql);
             if (opener) {
                 const tag = opener[0];
                 const close = sql.indexOf(tag, i + tag.length);
                 const end = close === -1 ? n : close + tag.length;
+                tokens.push({ value: sql.slice(i, end), kind: 'string', depth, start: i, end });
+                i = end;
+                continue;
+            }
+        }
+
+        // A SQLite parameter. Written the TCL way, $name(...) runs on to the
+        // next ) or space, over quotes, parentheses and semicolons.
+        if (sqlite && (ch === '$' || ch === ':' || ch === '@' || ch === '#')) {
+            const end = sqliteParameterEnd(sql, i);
+            if (end > i) {
                 tokens.push({ value: sql.slice(i, end), kind: 'string', depth, start: i, end });
                 i = end;
                 continue;
@@ -178,6 +208,13 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
                 if (sql[i] === ch) {
                     if (sql[i + 1] === ch) {
                         i += 2;
+                        continue;
+                    }
+                    // Postgres carries a string on over a line break to the
+                    // next quote, still an E string: E'a'<newline>'\'' is open.
+                    const next = eString ? continuedAt(sql, i + 1) : -1;
+                    if (next !== -1) {
+                        i = next + 1;
                         continue;
                     }
                     i++;
@@ -244,7 +281,7 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
 
         if (wordStart.test(ch)) {
             const start = i;
-            while (i < n && wordChar.test(sql[i])) i++;
+            while (i < n && WORD_CHAR.test(sql[i])) i++;
             tokens.push({
                 value: sql.slice(start, i).toUpperCase(),
                 kind: 'word',
@@ -260,6 +297,62 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
     }
 
     return tokens;
+}
+
+/** Name characters in a SQLite parameter: its IdChar(), with $ and all past ASCII. */
+const SQLITE_NAME_CHAR = /[A-Za-z0-9_$\u0080-\uffff]/;
+
+/**
+ * Where the SQLite parameter starting at `at` ends, as SQLite's tokenizer
+ * reads it, or `at` when none starts there. Past the name, `(` takes in
+ * everything up to the next `)` or space, and `::` joins two names.
+ */
+function sqliteParameterEnd(sql: string, at: number): number {
+    let name = 0;
+    let i = at + 1;
+    while (i < sql.length) {
+        if (SQLITE_NAME_CHAR.test(sql[i])) {
+            name++;
+            i++;
+        } else if (sql[i] === '(' && name > 0) {
+            i++;
+            while (i < sql.length && !SQLITE_PARAMETER_STOP.test(sql[i])) i++;
+            // Ended by a space, SQLite refuses the whole statement.
+            return sql[i] === ')' ? i + 1 : i;
+        } else if (sql[i] === ':' && sql[i + 1] === ':') {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    // A lone $, :, @ or # is an error to SQLite; read it as punctuation.
+    return name > 0 ? i : at;
+}
+
+/**
+ * Where a Postgres string closed just before `at` goes on, or -1. Space with
+ * a line break in it, and -- comments, may come between its quote and the
+ * next, and the two are one string.
+ */
+function continuedAt(sql: string, at: number): number {
+    let i = at;
+    const comment = () => {
+        if (sql[i] !== '-' || sql[i + 1] !== '-') return false;
+        while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i++;
+        return true;
+    };
+    // Before the first line break: spaces, tabs, form feeds and a comment.
+    for (;;) {
+        if (sql[i] === ' ' || sql[i] === '\t' || sql[i] === '\f') i++;
+        else if (!comment()) break;
+    }
+    if (sql[i] !== '\n' && sql[i] !== '\r') return -1;
+    // After it, any space, and comments.
+    for (;;) {
+        while (i < sql.length && SPACE.test(sql[i])) i++;
+        if (!comment()) break;
+    }
+    return sql[i] === "'" ? i : -1;
 }
 
 export interface SplitStatement {

@@ -166,7 +166,7 @@ function ghostPlugin(options: GhostTextOptions) {
         if (ranges.length > 1 || !main.empty) return null;
         // The column popup has the floor.
         if (completionStatus(state) !== null) return null;
-        return inlineContext(state.doc.toString(), main.head);
+        return inlineContext(state.doc.toString(), main.head, options.dialect());
       }
 
       private async ask() {

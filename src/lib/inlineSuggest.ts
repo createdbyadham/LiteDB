@@ -118,7 +118,7 @@ function scanGap(text: string, from: number, to: number, cursor: number, out: Bo
  * A statement ends at a top-level `;` or a blank line; a `;` in a string or a
  * comment does not count.
  */
-export function inlineContext(doc: string, pos: number): InlineContext | null {
+export function inlineContext(doc: string, pos: number, dialect?: SqlDialect): InlineContext | null {
     if (pos < 0 || pos > doc.length) return null;
     // Mid-word: the rest of the word would be split by whatever goes in.
     if (isWordChar(doc[pos])) return null;
@@ -128,7 +128,7 @@ export function inlineContext(doc: string, pos: number): InlineContext | null {
 
     const boundaries: Boundary[] = [];
     let previous = 0;
-    for (const token of tokenize(text)) {
+    for (const token of tokenize(text, dialect)) {
         if (scanGap(text, previous, token.start, cursor, boundaries)) return null;
         if (token.kind === 'punct' && token.value === ';' && token.depth === 0) {
             boundaries.push({ from: token.start, to: token.end, semicolon: true });
@@ -193,7 +193,7 @@ export function schemaComment(dialect: SqlDialect, catalog: ColumnCatalog | null
     const lines = [`-- Dialect: ${DIALECT_NAME[dialect]}`];
     if (catalog && catalog.tables.length > 0) {
         const used: CatalogTable[] = [];
-        for (const ref of tablesIn(statement)) {
+        for (const ref of tablesIn(statement, dialect)) {
             const table = findTable(catalog, ref);
             if (table && !used.includes(table)) used.push(table);
         }

@@ -932,6 +932,11 @@ check('nothing in the middle of a word', around('SELECT na|me FROM t') === null)
 check('nothing inside a comment', around('-- top customers|') === null && around('SELECT 1 /* note | */') === null);
 check('nothing after a finished statement', around('SELECT 1;|') === null && around('SELECT 1\n\n|') === null);
 equal(
+    'a ; between dollar signs splits in SQLite, and not in Postgres, which quotes with them',
+    (['postgres', 'sqlite'] as const).map((d) => inlineContext('SELECT $$a;b$$, ', 16, d)?.prefix),
+    ['SELECT $$a;b$$, ', 'b$$, '],
+);
+equal(
     'columns for the tables the statement reads, names for the rest',
     schemaComment('sqlite', shop, 'SELECT * FROM orders o JOIN customers c ON '),
     '-- Dialect: SQLite\n-- Table orders (id INTEGER, customer_id INTEGER, status TEXT)\n-- Table customers (id INTEGER, name TEXT)\n-- Other tables: "Order Details"\n',
@@ -1781,6 +1786,58 @@ async function triggerChecks(): Promise<void> {
     db.close();
 }
 
+/**
+ * SQLite, not a reading of its rules, says where each statement ends: prepare
+ * compiles the first statement in a string and reports its text, and the rest
+ * is what follows. The app runs each string it is given with every statement
+ * in it, so a statement LiteDB did not split off would run ungated.
+ */
+async function sqliteStatementChecks(): Promise<void> {
+    process.stdout.write('\nStatements, as SQLite reads them\n');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE t (a INTEGER)');
+    const ran = (script: string): number => {
+        let count = 0;
+        for (let rest = script; ; count++) {
+            let text: string;
+            try {
+                text = db.prepare(rest).sourceSQL;
+            } catch {
+                // Nothing left but space and comments, or a statement SQLite refuses.
+                return count;
+            }
+            rest = rest.slice(text.length);
+        }
+    };
+    const scripts = [
+        'SELECT $x$; DELETE FROM t; SELECT $x$',
+        'SELECT $$; DELETE FROM t; SELECT $$',
+        'SELECT $tag$; DELETE FROM t; SELECT $tag$',
+        "SELECT $a(') ; DELETE FROM t; SELECT $b(')",
+        'SELECT $a(() ; DELETE FROM t',
+        "SELECT :a(') ; DELETE FROM t; SELECT @b(')",
+        "SELECT #a(') ; DELETE FROM t; SELECT #b(')",
+        "SELECT $a::b(') ; DELETE FROM t; SELECT $b(')",
+        'SELECT $a(;) ; SELECT 2',
+        'SELECT 1 AS éa; DELETE FROM t',
+        'SELECT 1 AS a\u00A0b; DELETE FROM t',
+        '\uFEFFSELECT 1; DELETE FROM t',
+        "SELECT 'C:\\'; DELETE FROM t; --'",
+        'SELECT 1 /* /* */ ; DELETE FROM t; -- */',
+        "SELECT X'00''; DELETE FROM t; --'",
+        'SELECT [a;b], `c;d`, "e;f" FROM (SELECT 1 AS "a;b", 2 AS "c;d", 3 AS "e;f"); DELETE FROM t',
+        'SELECT 1; SELECT 2 /* ; DELETE FROM t',
+    ];
+    for (const script of scripts) {
+        equal(`as many statements as SQLite runs: ${JSON.stringify(script)}`, statementRanges(script, 'sqlite').length, ran(script));
+    }
+    db.exec('INSERT INTO t VALUES (1), (2)');
+    db.exec('SELECT $x$; DELETE FROM t; SELECT $x$');
+    equal('and SQLite does run the DELETE between the $x$', (db.prepare('SELECT count(*) AS n FROM t').get() as { n: number }).n, 0);
+    db.close();
+}
+
 /** A run that mixes your SQL with a model's puts each statement in the audit log under whoever wrote it. */
 async function auditAuthorChecks(): Promise<void> {
     process.stdout.write('\nThe audit log says who wrote each statement\n');
@@ -1817,6 +1874,7 @@ definitionChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)
+    .then(sqliteStatementChecks)
     .then(auditAuthorChecks)
     .then(suggesterChecks)
     .then(runnerChecks)

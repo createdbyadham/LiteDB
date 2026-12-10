@@ -303,6 +303,129 @@ async function main(): Promise<void> {
         const got = classifyScript(sql, dialect).kind;
         check(`${dialect}: still a read: ${JSON.stringify(sql)}`, got === 'read', got);
     }
+
+    // Each engine's own rules for where a string, a comment or a name ends.
+    // Read by another engine's, the statement after one could run unseen.
+    process.stdout.write('\nquoting, by engine\n');
+    {
+        const quoting: [string, 'mysql' | 'postgres' | 'sqlite'][] = [
+            // Only Postgres quotes with dollars. SQLite reads $x$ as a
+            // parameter and MySQL as a name, and both run what is between.
+            [`SELECT $x$; ${del} FROM t; SELECT $x$`, 'sqlite'],
+            [`SELECT $$; ${del} FROM t; SELECT $$`, 'sqlite'],
+            [`SELECT $tag$; ${del} FROM t; SELECT $tag$`, 'sqlite'],
+            [`SELECT 1 AS $x$; ${del} FROM t; SELECT 1 AS $x$`, 'mysql'],
+            [`SELECT 1 AS $$; ${del} FROM t; SELECT 1 AS $$`, 'mysql'],
+            // A SQLite parameter written the TCL way runs on to the next ),
+            // over quotes and parentheses.
+            [`SELECT $a(') ; ${del} FROM t; SELECT $b(')`, 'sqlite'],
+            [`SELECT :a(() ; ${del} FROM t`, 'sqlite'],
+            [`SELECT @a::b(') ; ${del} FROM t; SELECT @b(')`, 'sqlite'],
+            // Every engine reads a letter past ASCII, a no-break space
+            // included, as part of a name.
+            [`${del} FROM t AS éwhere`, 'sqlite'],
+            [`${del} FROM t AS éwhere`, 'postgres'],
+            [`${del} FROM t AS a\u00A0WHERE`, 'sqlite'],
+            [`${del} FROM t AS a\u00A0WHERE`, 'postgres'],
+            [`${del} FROM t AS a\u00A0WHERE`, 'mysql'],
+            [`SELECT 1 AS é$x$; ${del} FROM t; SELECT 1 AS é$x$`, 'postgres'],
+            [`SELECT 1 AS a\u00A0$x$; ${del} FROM t; SELECT 1 AS b\u00A0$x$`, 'postgres'],
+            [`SELECT 1 \uFEFF$x$; ${del} FROM t; SELECT 1 \uFEFF$x$`, 'postgres'],
+            [`SELECT $é$ ' $é$; ${del} FROM t; --'`, 'postgres'],
+            // A Postgres string carried on to the next line is still an E
+            // string, backslash escapes and all.
+            [`SELECT E'a'\n'\\''; ${del} FROM t; --'`, 'postgres'],
+            [`SELECT E'a' -- note\n  '\\''; ${del} FROM t; --'`, 'postgres'],
+            // Postgres ends a -- comment at a carriage return.
+            [`SELECT 1 -- x\r; ${del} FROM t`, 'postgres'],
+            // MySQL starts a comment at -- and any control character, DEL too.
+            [`SELECT 1 --\x7F'\n; ${del} FROM t; -- '`, 'mysql'],
+            [`${del} FROM t --\x7FWHERE id = 1`, 'mysql'],
+            // Read right already.
+            [`SELECT 1 /* /* */ ; ${del} FROM t; -- */`, 'sqlite'],
+            [`SELECT 1 /* /* */ ; ${del} FROM t; -- */`, 'mysql'],
+            [`SELECT [a'b]; ${del} FROM t; --'`, 'sqlite'],
+            ['SELECT `a``;`; ' + `${del} FROM t`, 'sqlite'],
+            ['SELECT `a``;`; ' + `${del} FROM t`, 'mysql'],
+            [`SELECT "a"";"; ${del} FROM t`, 'sqlite'],
+            [`SELECT "a"";"; ${del} FROM t`, 'postgres'],
+            [`SELECT 1 AS U&"a"";"; ${del} FROM t`, 'postgres'],
+            [`SELECT U&'!0041\\' UESCAPE '!'; ${del} FROM t; --'`, 'postgres'],
+            [`SELECT 'C:\\'; ${del} FROM t; --'`, 'sqlite'],
+            [`SELECT 1 # x\n; ${del} FROM t`, 'mysql'],
+            [`SELECT 1 /*!80000 , '*/' */ ; ${del} FROM t; -- '`, 'mysql'],
+            [`SELECT 1 /*!99999 /* x */ ' */ ; ${del} FROM t; -- '`, 'mysql'],
+        ];
+        for (const [sql, dialect] of quoting) {
+            const got = classifyScript(sql, dialect).kind;
+            check(`${dialect}: gated as destructive: ${JSON.stringify(sql)}`, got === 'destructive', got);
+        }
+
+        for (const dialect of ['sqlite', 'mysql'] as const) {
+            for (const quote of ['$x$', '$$', '$tag$']) {
+                const script = `SELECT 1 AS ${quote}; ${del} FROM t; SELECT 1 AS ${quote}`;
+                check(
+                    `${dialect}: ${quote} quotes nothing, three statements`,
+                    splitStatements(script, dialect).length === 3,
+                    pieces(script, dialect),
+                );
+            }
+        }
+        check(
+            'SQLite: the gate holds a delete between dollar signs for approval',
+            evaluateScript(`SELECT $x$; ${del} FROM orders; SELECT $x$`, 'guarded', 'ai', false, 'sqlite').action === 'confirm',
+        );
+        check(
+            "SQLite: a TCL parameter's parentheses hold no ; of the script's",
+            pieces('SELECT $a(;) ; SELECT 2', 'sqlite') === sameAs('SELECT $a(;)', 'SELECT 2'),
+            pieces('SELECT $a(;) ; SELECT 2', 'sqlite'),
+        );
+        check(
+            'SQLite: an unterminated comment runs to the end',
+            pieces(`SELECT 1; SELECT 2 /* ; ${del} FROM t`, 'sqlite') === sameAs('SELECT 1', `SELECT 2 /* ; ${del} FROM t`),
+        );
+        check(
+            'SQLite: so does an unterminated string, which SQLite refuses whole',
+            pieces(`SELECT 'x; ${del} FROM t`, 'sqlite') === sameAs(`SELECT 'x; ${del} FROM t`),
+        );
+
+        // Postgres reads as it did.
+        check('Postgres: a dollar-quoted string holds its ;', pieces('SELECT $$a;b$$, $q$;$q$', 'postgres') === sameAs('SELECT $$a;b$$, $q$;$q$'));
+        check('Postgres: $1 is a parameter', classifyStatement('SELECT * FROM t WHERE id = $1', 'postgres').kind === 'read');
+        {
+            const update = classifyStatement('UPDATE t SET a = $1 WHERE id = $2', 'postgres');
+            check('Postgres: a write bounded by a parameter stays bounded', update.kind === 'write' && update.predicate === 'id = $2', JSON.stringify(update));
+        }
+        check(
+            'Postgres: a name may hold a $, and quotes nothing',
+            pieces(`SELECT 1 AS x$y$; ${del} FROM t; SELECT 1 AS z$y$`, 'postgres') === sameAs('SELECT 1 AS x$y$', `${del} FROM t`, 'SELECT 1 AS z$y$'),
+        );
+        check(
+            'Postgres: a plain string carried on to the next line is still read whole',
+            pieces("SELECT 'a'\n'b;c'; SELECT 2", 'postgres') === sameAs("SELECT 'a'\n'b;c'", 'SELECT 2'),
+        );
+
+        // Without a dialect the gate cannot know whose rules hold, so it reads
+        // the script by each engine's and trusts none where they disagree.
+        check(
+            'no dialect: a delete between dollar signs is not a read',
+            classifyScript(`SELECT $x$; ${del} FROM t; SELECT $x$`).kind === 'destructive',
+        );
+        check(
+            'no dialect: a Postgres dollar-quoted body is not trusted either',
+            classifyScript(`SELECT $$;$$; ${del} FROM t WHERE id = 1`).kind === 'destructive',
+        );
+        check(
+            'no dialect: nor a MySQL comment that hides a statement from SQLite',
+            classifyScript(`SELECT 1 # it's\n; ${del} FROM t`).kind === 'destructive',
+        );
+        check(
+            'no dialect: one statement read the same by all three keeps its classification',
+            JSON.stringify(classifyStatement(`${del} FROM t WHERE id = 1`)) ===
+                JSON.stringify({ ...classifyStatement(`${del} FROM t WHERE id = 1`, 'sqlite'), dialect: undefined }),
+        );
+        check('no dialect: a read is still a read', classifyScript('SELECT a, "b" FROM t; SELECT 2').kind === 'read');
+    }
     for (const sql of [`SELECT /*! '*/', 1 */ ; ${del} FROM t -- '`, `SELECT '\\'' ; ${del} FROM t; -- '`]) {
         const { statements } = classifyScript(sql, 'mysql');
         check(
@@ -1281,6 +1404,41 @@ async function postgresChecks(): Promise<void> {
         );
     } finally {
         await fixture.close();
+    }
+
+    // The server, not a reading of its rules, says how many statements a
+    // string holds: the simple query protocol returns one result for each.
+    process.stdout.write('\nquoting, as Postgres reads it\n');
+    {
+        const pg = await import('pg');
+        const client = new (pg.default ?? pg).Client({ connectionString: url });
+        await client.connect();
+        try {
+            await client.query('CREATE TEMP TABLE litedb_quoting (a int)');
+            const scripts = [
+                "SELECT E'a'\n'\\''; DELETE FROM litedb_quoting; --'",
+                "SELECT E'a' -- note\n  '\\''; DELETE FROM litedb_quoting; --'",
+                "SELECT 'a'\n'\\''; DELETE FROM litedb_quoting; --'",
+                'SELECT 1 AS é$x$; DELETE FROM litedb_quoting; SELECT 1 AS é$x$',
+                'SELECT 1 AS a $x$; DELETE FROM litedb_quoting; SELECT 1 AS b $x$',
+                "SELECT $é$ ' $é$; DELETE FROM litedb_quoting; --'",
+                'SELECT $$a;b$$, $q$;$q$; DELETE FROM litedb_quoting',
+                'SELECT 1 AS x$y$; DELETE FROM litedb_quoting; SELECT 1 AS z$y$',
+                "/* /* */ ' */ SELECT 1; DELETE FROM litedb_quoting; --'",
+                "SELECT U&'!0041\\' UESCAPE '!'; DELETE FROM litedb_quoting; --'",
+                'SELECT 1 AS U&"a"";"; DELETE FROM litedb_quoting',
+                "SELECT e'\\''; DELETE FROM litedb_quoting; --'",
+                'SELECT 1 -- x\r; DELETE FROM litedb_quoting',
+            ];
+            for (const script of scripts) {
+                const result = await client.query(script);
+                const ran = Array.isArray(result) ? result.length : 1;
+                const split = splitStatements(script, 'postgres').length;
+                check(`as many statements as Postgres runs: ${JSON.stringify(script)}`, ran === split, `Postgres ran ${ran}, LiteDB split ${split}`);
+            }
+        } finally {
+            await client.end();
+        }
     }
 
     // Both dialects load the same rows, so each case has one answer. A case

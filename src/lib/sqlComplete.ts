@@ -11,6 +11,7 @@
 // never read as names. Free of CodeMirror and browser imports so the
 // self-test can run it.
 
+import type { SqlDialect } from './schemaTypes';
 import { tokenize, type SqlToken } from './sqlTokenizer';
 import { completionName } from './types';
 
@@ -114,8 +115,8 @@ function readTableRef(tokens: SqlToken[], start: number, sql: string, callIsNotT
 }
 
 /** The tables a statement reads, in the order it names them. */
-export function tablesIn(sql: string): TableRef[] {
-    return readTables(tokenize(sql), sql);
+export function tablesIn(sql: string, dialect?: SqlDialect): TableRef[] {
+    return readTables(tokenize(sql, dialect), sql);
 }
 
 function readTables(tokens: SqlToken[], sql: string): TableRef[] {
@@ -218,7 +219,7 @@ function everyColumn(catalog: ColumnCatalog, key: (name: string) => string): Col
  * a column does not belong. `offset` is where the word being typed starts.
  */
 export function columnOptions(catalog: ColumnCatalog, statement: string, offset: number): ColumnOption[] | null {
-    const tokens = tokenize(statement);
+    const tokens = tokenize(statement, catalog.dialect);
     // Column definitions name new columns.
     if (tokens[0]?.kind === 'word' && tokens[0].value === 'CREATE') return null;
     if (positionAt(tokens, offset) !== 'column') return null;
