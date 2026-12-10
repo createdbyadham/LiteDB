@@ -151,19 +151,20 @@ please open an issue.
 | --- | :---: | :---: | :---: | :---: | :---: |
 | SQLite + PostgreSQL | ✓ | ✓ | ✓ | ✓ | ✓ |
 | MySQL / MariaDB | ✓ | ✓ | ✓ | ✓ | ✓ |
-| SQL Server, Oracle and the rest | ✗ | plugins | ✓ | ✓ | ✓ |
+| SQL Server, Oracle and the rest | ✗ | plugins | ✓ | SQL Server free, Oracle paid | ✓ |
 | SSH tunnel / jump host | ✓ | ✓ | ✓ | ✓ | ✓ |
-| ERD | ✓ | ✓ | paid | plugins | ✓ |
+| ERD | ✓ | ✓ | ✓ | paid | ✓ |
 | SQL notebooks | ✗ | ✓ | ✗ | ✗ | ✗ |
-| Text to SQL (local or cloud) | ✓ | ✓ | ✗ | ✗ | Pro AI |
-| Write safety (classify, approve, audit) | ✓ | ✓ | ✗ | ✗ | ✗ |
-| MCP server for agents | ✓ | ✓ | ✗ | ✗ | PRO 26.3 |
-| An agent's write waits for Approve | ✓ | ✓ | ✗ | ✗ | asks per tool |
+| Text to SQL (local or cloud) | ✓ | ✓ | ✓ | paid | ✓ |
+| Write safety (classify, approve, audit) | ✓ | ✓ | partial | ✗ | partial |
+| MCP server for agents | ✓ | ✓ | macOS only | ✗ | PRO 26.3 |
+| An agent's write waits for Approve | ✓ | ✓ | macOS only | ✗ | asks per tool |
 | Approval shows the row count and the rows it changes | ✓ | plan only | ✗ | ✗ | ✗ |
 | Undo a change after it ran, from the audit log | ✓ | ✗ | ✗ | ✗ | ✗ |
 | pgvector semantic search in the app | ✓ | ✗ | ✗ | ✗ | ✗ |
 | JDBC / every obscure driver | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Native polish / years of query UX | ✗ | ✗ | ✓ | ✗ | ✗ |
+| Free and open source | ✓ | ✓ | ✗ | Community edition | Community edition |
 
 The loss that matters in practice is **three dialects**. If you need SQL Server
 or Oracle, use those tools. Use this one when a model is allowed near the
@@ -175,6 +176,9 @@ also classifies an agent's SQL, has a read-only mode, and holds writes for
 approval with the SQL and its query plan. It has more drivers through
 plugins, and SQL notebooks. What LiteDB adds is an approval that shows how
 many rows a write changes and which ones, and Undo after it ran.
+**TablePlus** on macOS has a built-in MCP server. Its tokens can be
+read-only, an Activity window logs each request, and by default an agent's
+write waits on a sheet that shows its SQL.
 **DBeaver PRO** (Lite, Enterprise and Ultimate) runs a local MCP server from
 26.3, turned on per connection, and each of its AI tools can be set to ask
 before it runs.
