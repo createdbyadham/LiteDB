@@ -62,6 +62,13 @@ export type Provenance =
 export const DEFAULT_POLICY: SafetyPolicy = 'guarded';
 
 /**
+ * The way to edit a CSV, Excel or JSON file's read-only copy. No mode opens
+ * one up, so a refusal there names the action that does instead.
+ */
+export const FILE_COPY_EDIT_HINT =
+    'To change the data, use Save as SQLite database… in the table editor or the command palette, then work in the new database it opens.';
+
+/**
  * The most permissive policy generated SQL may run under, regardless of the
  * connection's setting. Raising a connection to `unrestricted` speeds up your
  * own work; it does not hand that latitude to the model.
@@ -104,7 +111,7 @@ export interface GateDecision {
      * bounding them, the class where a mis-click is unrecoverable.
      */
     requireTypedConfirmation: boolean;
-    /** The policy actually applied, after the AI floor. */
+    /** The policy actually applied, after the AI floor and a file copy's lock. */
     appliedPolicy: SafetyPolicy;
 }
 
@@ -146,11 +153,15 @@ export function evaluateStatements(
 ): GateDecision {
     // YOLO opts out of the floor. Every other policy applies it to generated
     // SQL: raising a connection to `unrestricted` speeds up your own work
-    // without handing that latitude to the model.
-    const appliedPolicy =
-        provenance === 'ai' && connectionPolicy !== 'yolo'
-            ? strictest(connectionPolicy, AI_POLICY_FLOOR)
-            : connectionPolicy;
+    // without handing that latitude to the model. A file's copy is read-only
+    // whatever policy arrives here, YOLO included: the app's own Save as
+    // SQLite database is the one thing that writes it out, and it does not
+    // come through this gate.
+    const appliedPolicy = locked
+        ? 'read-only'
+        : provenance === 'ai' && connectionPolicy !== 'yolo'
+          ? strictest(connectionPolicy, AI_POLICY_FLOOR)
+          : connectionPolicy;
 
     const shared = { kind, worst, statements, appliedPolicy };
     const authored = provenance === 'ai' ? 'Generated SQL' : 'This script';
@@ -193,7 +204,7 @@ export function evaluateStatements(
             reason:
                 `${authored} contains a ${KIND_LABEL[kind]} and this connection is read-only. ` +
                 (locked
-                    ? 'It is a read-only copy of a file; import the file into a SQLite database to change the data.'
+                    ? `It is a read-only copy of a file. ${FILE_COPY_EDIT_HINT}`
                     : floored
                       ? 'Generated SQL is never run unattended.'
                       : 'Switch the connection out of read-only mode to run it.'),

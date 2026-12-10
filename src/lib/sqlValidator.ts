@@ -65,7 +65,8 @@ const POSTGRES_EXPLAINABLE = new Set([
 /**
  * Whether a statement can be compiled by EXPLAIN on this dialect.
  *
- * SQLite explains anything, including DDL, so everything is checked there.
+ * SQLite explains anything, including DDL, so everything is checked there
+ * except a PRAGMA that sets something, which compiling alone applies.
  *
  * `unknown` statements are deliberately included on both dialects. The first
  * version excluded them, which silently skipped the most basic failure there
@@ -81,6 +82,9 @@ export function canValidate(statement: StatementClassification, dialect: SqlDial
     if (statement.verb === 'EXPLAIN') return false;
     // Text whose end LiteDB cannot be sure of is not sent anywhere unapproved.
     if (statement.kind === 'unknown' && statement.unbounded) return false;
+    // SQLite applies most PRAGMA settings while it compiles the statement, so
+    // EXPLAIN PRAGMA query_only = 0 would make the change it was to check.
+    if (statement.verb === 'PRAGMA' && statement.kind !== 'read') return false;
     if (dialect === 'sqlite') return true;
     if (dialect === 'mysql') return (statement.kind === 'read' && MYSQL_EXPLAINABLE.has(statement.verb)) || statement.kind === 'unknown';
     return POSTGRES_EXPLAINABLE.has(statement.verb) || statement.kind === 'unknown';

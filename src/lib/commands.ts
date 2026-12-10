@@ -15,6 +15,8 @@ export type AppCommand =
     | { type: 'export' }
     | { type: 'insertRow' }
     | { type: 'newTable' }
+    /** A CSV, Excel or JSON file's read-only copy, written to a new SQLite database. */
+    | { type: 'saveAsSqlite' }
     | { type: 'refresh' }
     | { type: 'newPostgres' }
     | { type: 'newMySql' }

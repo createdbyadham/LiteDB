@@ -1,8 +1,8 @@
 // File dialogs and file writes. Database access lives in src/lib/db.
 
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { readTextFile, writeFile } from '@tauri-apps/plugin-fs';
-import { DATA_FILE_EXTENSIONS } from '@/lib/db/dataFiles';
+import { exists, open as openFile, readTextFile, remove, writeFile } from '@tauri-apps/plugin-fs';
+import { DATA_FILE_EXTENSIONS, savedCopyPath, type NewFileSystem } from '@/lib/db/dataFiles';
 
 const SQLITE_EXTENSIONS = ['db', 'sqlite', 'sqlite3', 'db3', 's3db', 'sl3'];
 
@@ -78,6 +78,35 @@ export const tauriService = {
       return null;
     }
   },
+
+  /** Choose where a CSV, Excel or JSON file's copy is saved as a SQLite database. */
+  saveCopyDialog: async (source: string): Promise<string | null> => {
+    try {
+      const selected = await save({
+        defaultPath: savedCopyPath(source),
+        filters: [{ name: 'SQLite Database', extensions: SQLITE_EXTENSIONS }],
+      });
+      return selected ?? null;
+    } catch (e) {
+      console.error('Error opening save dialog:', e);
+      return null;
+    }
+  },
+
+  /**
+   * A new file for LiteDB to fill, at a path the save dialog returned. The
+   * check for an existing file gives the plain answer; createNew still
+   * refuses one that appears in between.
+   */
+  newFiles: {
+    claim: async (path: string): Promise<boolean> => {
+      if (await exists(path)) return false;
+      const file = await openFile(path, { write: true, createNew: true });
+      await file.close();
+      return true;
+    },
+    remove: (path: string) => remove(path),
+  } satisfies NewFileSystem,
 
   /** Pick any file, for certificates and SSH keys. */
   pickFile: async (title: string, extensions?: string[]): Promise<string | null> => {

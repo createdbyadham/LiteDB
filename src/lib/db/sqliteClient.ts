@@ -2,7 +2,9 @@
 
 import { quoteIdent } from '@/lib/types';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencingKey, TableInfo } from '@/lib/types';
+import { isReadOnlyLocked } from '@/lib/queryGate';
 import { DbClient } from './client';
+import { SAVE_COPY_STATEMENT, saveCopyStatements } from './dataFiles';
 import type { StructureContext } from './structure';
 import { sqlLiteral } from './sqlLiteral';
 
@@ -138,6 +140,36 @@ export class SqliteClient extends DbClient {
 
     qualified(table: string): string {
         return quoteIdent(table, 'table');
+    }
+
+    /**
+     * Write a CSV, Excel or JSON file's read-only copy to a new SQLite
+     * database at `target` (dataFiles.ts has the statements and why they are
+     * safe). Only for such a copy: on any other database the last statement
+     * would leave it read-only.
+     */
+    async saveCopy(target: string): Promise<void> {
+        if (!isReadOnlyLocked(this.policyId)) {
+            throw new Error('Only a CSV, Excel or JSON file open as a read-only copy is saved this way.');
+        }
+        const response = await this.run(saveCopyStatements(target), { continueOnError: true }).finally(() => this.lockCopy());
+        // A statement after the VACUUM only restores the copy, which lockCopy checked.
+        const failed = response.errors.find((e) => e.statement <= SAVE_COPY_STATEMENT);
+        if (failed) throw new Error(`SQLite could not write the new database: ${failed.message}`);
+    }
+
+    /**
+     * Make sure SQLite refuses writes to the copy again. The save does that
+     * as its last statement, but a cancel meant for a query waiting behind
+     * it interrupts whatever this connection is running, that one included.
+     */
+    private async lockCopy(): Promise<void> {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const state = await this.query('PRAGMA query_only').catch(() => null);
+            if (Number(state?.rows[0]?.[0]) === 1) return;
+            await this.run(['PRAGMA query_only = ON']).catch(() => undefined);
+        }
+        throw new Error('SQLite did not make the copy read-only again. Close it and open the file again.');
     }
 
     async structureContext(table: string | null): Promise<StructureContext> {

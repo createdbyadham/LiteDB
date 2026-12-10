@@ -1058,7 +1058,7 @@ fn header_text(data: &Data) -> String {
 mod tests {
     use super::*;
     use crate::db::sqlite;
-    use crate::db::RunOptions;
+    use crate::db::{RunOptions, RunResponse};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
 
@@ -1623,6 +1623,87 @@ mod tests {
         assert_eq!(
             query(&conn, "SELECT * FROM People"),
             vec![vec![json!("Cleo"), json!(41)]]
+        );
+    }
+
+    /// What Save as SQLite database runs on a copy: one run that goes on past
+    /// an error, as `saveCopyStatements` in src/lib/db/dataFiles.ts has it.
+    fn save_copy(copy: &SqliteConn, target: &Path) -> RunResponse {
+        let path = target.to_string_lossy().replace('\'', "''");
+        let statements = [
+            "PRAGMA query_only = OFF".to_string(),
+            "PRAGMA synchronous = FULL".to_string(),
+            format!("VACUUM INTO '{path}'"),
+            "PRAGMA synchronous = OFF".to_string(),
+            "PRAGMA query_only = ON".to_string(),
+        ];
+        let guard = copy.conn.lock().unwrap();
+        sqlite::run(
+            &guard,
+            &statements,
+            &RunOptions {
+                continue_on_error: true,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn a_workbook_saves_as_a_new_database_and_its_copy_stays_read_only() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db/testdata/orders.xlsx");
+        let workbook = std::fs::read(&source).unwrap();
+        let (copy, _) = open(&source).unwrap();
+        // The app claims the name by creating the file empty, which VACUUM
+        // INTO accepts. The quote in the name is doubled in the statement.
+        let target = temp_file("Bob's orders.sqlite", b"");
+
+        let saved = save_copy(&copy, &target);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        assert_eq!(query(&copy, "PRAGMA query_only"), vec![vec![json!(1)]]);
+        assert_eq!(query(&copy, "PRAGMA synchronous"), vec![vec![json!(0)]]);
+        let guard = copy.conn.lock().unwrap();
+        let write = sqlite::run(
+            &guard,
+            &["INSERT INTO People VALUES ('Dan', 30)".to_string()],
+            &RunOptions::default(),
+            &AtomicBool::new(false),
+        );
+        drop(guard);
+        assert!(!write.errors.is_empty(), "the copy still refuses writes");
+
+        let (file, info) = SqliteConn::open(&target, false, false).unwrap();
+        assert!(!info.read_only);
+        assert_eq!(tables(&file), vec!["Orders", "People"]);
+        for table in tables(&copy) {
+            assert_eq!(columns(&file, &table), columns(&copy, &table));
+            let rows = format!("SELECT * FROM \"{table}\" ORDER BY rowid");
+            assert_eq!(query(&file, &rows), query(&copy, &rows));
+        }
+        assert_eq!(query(&file, "PRAGMA query_only"), vec![vec![json!(0)]]);
+        assert!(query(&file, "INSERT INTO People VALUES ('Dan', 30)").is_empty());
+        assert_eq!(
+            query(&file, "SELECT count(*) FROM People"),
+            vec![vec![json!(2)]]
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), workbook);
+
+        // A file that is there already, as after the dialog asked to replace
+        // it, SQLite refuses too, and the last statement still locks the copy.
+        let again = save_copy(&copy, &target);
+        assert_eq!(again.errors.len(), 1, "{:?}", again.errors);
+        assert_eq!(again.errors[0].statement, 2);
+        assert!(
+            again.errors[0]
+                .message
+                .contains("output file already exists"),
+            "{}",
+            again.errors[0].message
+        );
+        assert_eq!(query(&copy, "PRAGMA query_only"), vec![vec![json!(1)]]);
+        assert_eq!(
+            query(&file, "SELECT count(*) FROM People"),
+            vec![vec![json!(2)]]
         );
     }
 

@@ -23,7 +23,7 @@ import { DIRECT_WRITES_CHANGED, directWritesFor } from './agentDirectWrites';
 import { clearHandoff, writeActiveHandoff, type HandoffServer } from './mcpHandoff';
 import type { SqlDialect } from './schemaTypes';
 import type { StatementClassification } from './sqlClassifier';
-import { DEFAULT_POLICY, type Provenance, type SafetyPolicy } from './sqlPolicy';
+import { DEFAULT_POLICY, FILE_COPY_EDIT_HINT, type Provenance, type SafetyPolicy } from './sqlPolicy';
 
 const POLICY_STORAGE_KEY = 'sqlSafetyPolicies';
 const YOLO_ACK_KEY = 'sqlYoloAcknowledged';
@@ -232,8 +232,13 @@ export function acknowledgeYolo(connectionId: string): void {
 
 /** Error thrown when a service is asked to mutate a read-only connection. */
 export class ReadOnlyConnectionError extends Error {
-    constructor(operation: string) {
-        super(`This connection is in read-only mode, so ${operation} was not performed.`);
+    /** `copy`: a file's read-only copy, where switching the mode is no way out. */
+    constructor(operation: string, copy = false) {
+        super(
+            copy
+                ? `This is a read-only copy of a file, so ${operation} was not performed. ${FILE_COPY_EDIT_HINT}`
+                : `This connection is in read-only mode, so ${operation} was not performed.`,
+        );
         this.name = 'ReadOnlyConnectionError';
     }
 }
@@ -244,7 +249,8 @@ export class ReadOnlyConnectionError extends Error {
  * id, so a connection open behind the active one is held to its own mode.
  */
 export function assertWritable(operation: string, connectionId?: string): void {
-    if (isReadOnly(connectionId)) throw new ReadOnlyConnectionError(operation);
+    if (!isReadOnly(connectionId)) return;
+    throw new ReadOnlyConnectionError(operation, lockedReadOnly.has(connectionId ?? active?.id ?? ''));
 }
 
 export interface DecisionRecord {

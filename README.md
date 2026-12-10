@@ -108,7 +108,8 @@ and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
   Anthropic, Gemini, any OpenAI-compatible endpoint, or Ollama on your machine.
 - **Table editor**: edit cells, insert and duplicate rows, filter, follow
   foreign keys, edit JSON, copy rows as CSV, JSON, INSERT or Markdown.
-- **CSV, Excel and JSON files** open like a database, and CSV imports into a table.
+- **CSV, Excel and JSON files** open like a database, read-only, and save as a
+  SQLite database to edit. CSV also imports into a table.
 - **Schema diagram** with auto-layout, exported as PNG or SVG.
 - **pgvector semantic search** with local embedding models.
 

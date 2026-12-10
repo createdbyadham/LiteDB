@@ -131,7 +131,7 @@ export class AppSqliteDatabase extends SqliteCatalog {
  */
 const FILE_READ_ONLY_MESSAGE =
     'LiteDB has a CSV, Excel or JSON file open as a read-only copy, so nothing can change it. ' +
-    'To change the data, import the file into a SQLite database in LiteDB and open that.';
+    'To change the data, ask the user to choose Save as SQLite database… in LiteDB. It writes the copy to a new SQLite file and opens that, editable.';
 
 export class AppFileDatabase extends SqliteCatalog {
     constructor(

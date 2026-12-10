@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Server, HardDrive, FileSpreadsheet, Check, Eye, Flame, Plug, ShieldAlert, ShieldCheck, ShieldOff, KeyRound, GitBranch } from 'lucide-react';
+import { Server, HardDrive, FileSpreadsheet, Check, Eye, Flame, Plug, Save, ShieldAlert, ShieldCheck, ShieldOff, KeyRound, GitBranch } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -59,6 +59,8 @@ const POLICY_UI: Record<SafetyPolicy, { label: string; icon: typeof Eye; classNa
 interface StatusBarProps {
   conn: OpenConnection;
   tableCount?: number;
+  /** A file's read-only copy: write it to a new SQLite database to edit it there. */
+  onSaveCopy?: () => void;
 }
 
 function engineLabel(conn: OpenConnection): string {
@@ -68,7 +70,7 @@ function engineLabel(conn: OpenConnection): string {
   return version ? `${name} ${version}` : name;
 }
 
-const StatusBar = ({ conn, tableCount = 0 }: StatusBarProps) => {
+const StatusBar = ({ conn, tableCount = 0, onSaveCopy }: StatusBarProps) => {
   const { connection, policy, setPolicy } = useSafetyPolicy();
   const { directWrites } = useDirectWrites(connection);
   const policyUi = POLICY_UI[policy];
@@ -186,6 +188,12 @@ const StatusBar = ({ conn, tableCount = 0 }: StatusBarProps) => {
                 )}
                 {conn.production && <span className="block mt-1">Tagged production: starts read-only.</span>}
               </div>
+              {conn.dataFile && onSaveCopy && (
+                <DropdownMenuItem onClick={onSaveCopy} className="flex items-center gap-2.5 px-2.5 py-2">
+                  <Save strokeWidth={1.5} className="w-4 h-4 shrink-0" />
+                  <span className="text-sm">Save as SQLite database…</span>
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         )}

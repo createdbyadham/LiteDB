@@ -16,7 +16,7 @@ import { SqliteClient } from './sqliteClient';
 import { PgClient, type VectorColumnInfo } from './pgClient';
 import { MySqlClient } from './mysqlClient';
 import { dbClose, dbDataVersion, dbOpenFile, dbOpenMySql, dbOpenPostgres, dbOpenSqlite, inTauri, type MySqlConnectConfig, type OpenInfo, type PgConnectConfig } from './native';
-import { isDataFile } from './dataFiles';
+import { isDataFile, saveCopyAs, type NewFileSystem } from './dataFiles';
 import { fileName, findSqliteConnection, saveConnection, touchConnection, type SavedConnection } from './savedConnections';
 
 export interface OpenConnection {
@@ -275,6 +275,24 @@ export async function openSqliteFile(
     };
     add(conn);
     return conn;
+}
+
+/**
+ * Save as SQLite database: a file's read-only copy written to a new SQLite
+ * database at `target`, for openSqliteFile to open next, editable and in the
+ * saved connections. The copy stays open, and the file it was read from is
+ * never written (dataFiles.ts, saveCopyAs).
+ */
+export async function saveFileCopy(id: string, target: string, files: NewFileSystem): Promise<void> {
+    const conn = getOpenConnection(id);
+    if (!conn?.dataFile || !(conn.client instanceof SqliteClient)) {
+        throw new Error('Only a CSV, Excel or JSON file open as a read-only copy can be saved as a SQLite database.');
+    }
+    // openSqliteFile would show that connection rather than the new file.
+    if (getOpenConnection(sqliteConnectionId(target))) {
+        throw new Error(`${fileName(target)} is open in LiteDB. Choose another name.`);
+    }
+    await saveCopyAs(conn.client, target, files);
 }
 
 /** Open a connection under a throwaway id and close it again. */

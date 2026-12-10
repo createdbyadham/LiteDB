@@ -7,11 +7,27 @@
 // No database and no network: these are the parts that decide what text is
 // sent, and they are cheap to pin down.
 
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { formatPostgresUrl, looksLikePostgresUrl, parsePostgresUrl } from './pgUrl';
 import { postgresConnectionId } from '../connectionId';
 import { pgSupabaseDirectHint } from '../pgSslHint';
 import { detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor } from './csv';
-import { DATA_FILE_EXTENSIONS, dataFileKind, isDataFile } from './dataFiles';
+import {
+    DATA_FILE_EXTENSIONS,
+    SAVE_COPY_STATEMENT,
+    dataFileKind,
+    isDataFile,
+    saveCopyAs,
+    saveCopyRefusal,
+    saveCopyStatements,
+    savedCopyPath,
+    type NewFileSystem,
+} from './dataFiles';
+import { evaluateScript } from '../sqlPolicy';
+import { setDefaultPolicy, setReadOnlyLock } from '../queryGate';
+import { canValidate } from '../sqlValidator';
 import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
 import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, sampleStatements } from '../sampleData';
@@ -40,7 +56,7 @@ import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
 import { runScriptWithUndo, statementOutcomes } from './runWithUndo';
 import { structureChecks } from './structureChecks';
 import { defaultExpression, editDefinition, readDefinition } from './structure';
-import type { RunOptions, RunResponse } from './native';
+import type { RunError, RunOptions, RunResponse, StatementResult } from './native';
 import type { UndoCollector } from './undoCapture';
 import {
     buildDiffQuery,
@@ -802,6 +818,258 @@ check('a hidden file with no extension does not count', !isDataFile('/tmp/.csv')
 check('no extension at all', !isDataFile('/tmp/README'));
 check('every extension has a name', DATA_FILE_EXTENSIONS.every((ext) => dataFileKind(`f.${ext}`) !== null));
 
+process.stdout.write('\nSave as SQLite database, the name and the statements\n');
+equal('the dialog starts beside the file, under its name', savedCopyPath('C:\\data\\sales 2024.csv'), 'C:\\data\\sales 2024.sqlite');
+equal('only the last extension is replaced', savedCopyPath('/home/me/q1.report.XLSX'), '/home/me/q1.report.sqlite');
+check(
+    'a CSV, Excel or JSON name is refused, the file the copy came from included',
+    saveCopyRefusal('C:\\data\\sales 2024.csv') !== null && saveCopyRefusal('/home/me/Book.XLSX') !== null,
+);
+check('a SQLite name is not', saveCopyRefusal('C:\\data\\sales 2024.sqlite') === null && saveCopyRefusal('/home/me/app.db') === null);
+{
+    const statements = saveCopyStatements("C:\\Users\\O'Brien\\sales.sqlite");
+    equal('the lock comes off first and goes back on last', [statements[0], statements[statements.length - 1]], ['PRAGMA query_only = OFF', 'PRAGMA query_only = ON']);
+    equal('the path is a string literal, its quote doubled', statements[SAVE_COPY_STATEMENT], "VACUUM INTO 'C:\\Users\\O''Brien\\sales.sqlite'");
+    check('a path holding a NUL is refused', threw(() => saveCopyStatements('a\0b.sqlite')));
+    // The app runs these itself. Sent as SQL by a person or a model, the gate
+    // refuses every one on a copy, whatever the mode and whoever wrote them.
+    const through: string[] = [];
+    for (const policy of ['read-only', 'guarded', 'unrestricted', 'yolo'] as const) {
+        for (const provenance of ['user', 'ai'] as const) {
+            for (const sql of [...statements, statements.join(';\n')]) {
+                if (evaluateScript(sql, policy, provenance, true, 'sqlite').action !== 'block') through.push(`${policy} ${provenance}: ${sql}`);
+            }
+        }
+    }
+    check('the gate refuses each of them, and all of them at once, on a copy', through.length === 0, through.join('; '));
+}
+
+/**
+ * Save as SQLite database against SQLite itself (node:sqlite): a copy made as
+ * datafile.rs makes one, saved by saveCopyAs and SqliteClient.saveCopy as the
+ * app calls them, with the client's statements answered as sqlite.rs answers.
+ */
+async function saveCopyChecks(): Promise<void> {
+    process.stdout.write('\nSave as SQLite database, against SQLite\n');
+    const { DatabaseSync } = await import('node:sqlite');
+    const { SqliteClient } = await import('./sqliteClient');
+    type Db = InstanceType<typeof DatabaseSync>;
+
+    const dir = mkdtempSync(join(tmpdir(), 'litedb-save-copy-'));
+    const handles: Db[] = [];
+    const db = (path: string): Db => {
+        const handle = new DatabaseSync(path);
+        handles.push(handle);
+        return handle;
+    };
+    const rows = (handle: Db, sql: string) => handle.prepare(sql).all().map((row) => Object.values(row as Record<string, unknown>));
+    const setting = (handle: Db, pragma: string) => Number(rows(handle, `PRAGMA ${pragma}`)[0]?.[0]);
+    const failure = (work: Promise<unknown>) => work.then(() => 'no error', (error: unknown) => (error instanceof Error ? error.message : String(error)));
+
+    // As datafile.rs leaves a workbook: a table per sheet, then query_only.
+    const copy = db(':memory:');
+    copy.exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;');
+    copy.exec('BEGIN');
+    copy.exec('CREATE TABLE "Orders" ("id" INTEGER, "customer" TEXT, "total" REAL, "paid" BOOLEAN, "zip" TEXT)');
+    copy.exec(`INSERT INTO "Orders" VALUES (1, 'Ann', 9.5, 1, '02134'), (2, 'Bob, Jr.', 12.0, 0, NULL), (3, NULL, 7.25, 1, '10001')`);
+    copy.exec('CREATE TABLE "People" ("name" TEXT, "age" INTEGER)');
+    copy.exec(`INSERT INTO "People" VALUES ('Cleo', 41), ('Zoë', NULL)`);
+    copy.exec('COMMIT');
+    copy.exec('PRAGMA query_only = ON');
+
+    // A statement that fails once, as when a cancel meant for a query queued
+    // behind the save interrupts whatever the connection is running.
+    let interrupted: string | null = null;
+    class Live extends SqliteClient {
+        constructor(
+            id: string,
+            private readonly handle: Db,
+        ) {
+            super(id, id, id);
+        }
+
+        /** String by string, and on past an error with continueOnError, as sqlite.rs runs them. */
+        async run(statements: string[], options: RunOptions = {}): Promise<RunResponse> {
+            const results: StatementResult[] = [];
+            const errors: RunError[] = [];
+            for (const [statement, sql] of statements.entries()) {
+                try {
+                    if (sql === interrupted) {
+                        interrupted = null;
+                        throw new Error('interrupted');
+                    }
+                    const prepared = this.handle.prepare(sql);
+                    const columns = prepared.columns().map((c) => c.name);
+                    const found = columns.length > 0 ? prepared.all().map((row) => Object.values(row as Record<string, unknown>)) : [];
+                    if (columns.length === 0) prepared.run();
+                    results.push({ statement, columns, columnTypes: [], rows: found, returnsRows: columns.length > 0, rowsAffected: 0, truncated: false, elapsedMs: 0 });
+                } catch (error) {
+                    errors.push({ statement, message: error instanceof Error ? error.message : String(error), code: null, cancelled: false, position: null });
+                    if (!options.continueOnError) break;
+                }
+            }
+            return { results, errors, rolledBack: false, inTransaction: false, elapsedMs: 0 };
+        }
+    }
+    const files: NewFileSystem = {
+        async claim(path) {
+            try {
+                closeSync(openSync(path, 'wx'));
+                return true;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+                throw error;
+            }
+        },
+        async remove(path) {
+            rmSync(path, { force: true });
+        },
+    };
+
+    const id = 'file:orders.xlsx';
+    setReadOnlyLock(id, true);
+    try {
+        const client = new Live(id, copy);
+        const target = join(dir, 'orders.sqlite');
+        check(
+            'SQLite refuses VACUUM INTO while the copy is query_only, which is why the save lifts it',
+            threw(() => copy.exec(saveCopyStatements(join(dir, 'premise.sqlite'))[SAVE_COPY_STATEMENT])),
+        );
+
+        await saveCopyAs(client, target, files);
+        equal('afterwards the copy is as datafile.rs left it: query_only, synchronous off', [setting(copy, 'query_only'), setting(copy, 'synchronous')], [1, 0]);
+        check('and SQLite refuses a write to it', threw(() => copy.exec(`INSERT INTO "People" VALUES ('Dan', 30)`)));
+
+        const saved = db(target);
+        equal(
+            'every sheet is a table of the new file, with the same columns and declared types',
+            rows(saved, "SELECT m.name AS tbl, p.name AS col, p.type FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table' ORDER BY m.rowid, p.cid"),
+            [
+                ['Orders', 'id', 'INTEGER'],
+                ['Orders', 'customer', 'TEXT'],
+                ['Orders', 'total', 'REAL'],
+                ['Orders', 'paid', 'BOOLEAN'],
+                ['Orders', 'zip', 'TEXT'],
+                ['People', 'name', 'TEXT'],
+                ['People', 'age', 'INTEGER'],
+            ],
+        );
+        equal(
+            'and the same rows, leading zeros and NULLs included',
+            ['Orders', 'People'].map((table) => rows(saved, `SELECT * FROM "${table}" ORDER BY rowid`)),
+            [
+                [
+                    [1, 'Ann', 9.5, 1, '02134'],
+                    [2, 'Bob, Jr.', 12, 0, null],
+                    [3, null, 7.25, 1, '10001'],
+                ],
+                [
+                    ['Cleo', 41],
+                    ['Zoë', null],
+                ],
+            ],
+        );
+        equal('the new file is an ordinary database, not query_only, with a rollback journal', [setting(saved, 'query_only'), rows(saved, 'PRAGMA journal_mode')[0]?.[0]], [0, 'delete']);
+        saved.exec(`INSERT INTO "People" VALUES ('Dan', 30)`);
+        equal('and it can be edited', rows(saved, 'SELECT count(*) FROM "People"'), [[3]]);
+
+        const before = readFileSync(target);
+        const again = await failure(saveCopyAs(client, target, files));
+        check(
+            'an existing file is refused, as after the dialog asked to replace it, and left as it was',
+            /already exists/.test(again) && /left as it is/.test(again) && readFileSync(target).equals(before),
+            again,
+        );
+
+        const source = join(dir, 'orders.xlsx');
+        writeFileSync(source, 'PK the workbook');
+        const onSource = await failure(saveCopyAs(client, source, files));
+        check(
+            'the file the copy was read from is refused by its name, and not touched',
+            /name of a CSV, Excel or JSON file/.test(onSource) && readFileSync(source, 'utf8') === 'PK the workbook',
+            onSource,
+        );
+        const asCsv = await failure(saveCopyAs(client, join(dir, 'orders.csv'), files));
+        check('so is any new CSV, Excel or JSON name, which would open as a copy again', /name of a CSV/.test(asCsv) && !existsSync(join(dir, 'orders.csv')), asCsv);
+
+        const cancelled = join(dir, 'cancelled.sqlite');
+        interrupted = saveCopyStatements(cancelled)[SAVE_COPY_STATEMENT];
+        const failed = await failure(saveCopyAs(client, cancelled, files));
+        check('a VACUUM that fails is reported, and the file claimed for it removed', /could not write the new database: interrupted/.test(failed) && !existsSync(cancelled), failed);
+        equal('the copy is locked again after a failed save too', setting(copy, 'query_only'), 1);
+
+        const relocked = join(dir, 'relocked.sqlite');
+        interrupted = 'PRAGMA query_only = ON';
+        const relock = await failure(saveCopyAs(client, relocked, files));
+        check('when the statement that locks the copy again fails, the save locks it itself', relock === 'no error' && setting(copy, 'query_only') === 1 && existsSync(relocked), relock);
+
+        const plain = db(join(dir, 'plain.db'));
+        plain.exec('CREATE TABLE t (a)');
+        const notCopy = await failure(new Live('sqlite:plain.db', plain).saveCopy(join(dir, 'plain copy.sqlite')));
+        check('a database that is not a file copy is not saved this way, and stays writable', /Only a CSV, Excel or JSON file/.test(notCopy) && setting(plain, 'query_only') === 0, notCopy);
+
+        // The SQL editor's way in: execute() runs what a person or a model
+        // wrote, and on a copy it refuses the save's own statements before
+        // any of them reaches SQLite, one at a time or all together.
+        const viaEditor = join(dir, 'via the editor.sqlite');
+        const refusals: string[] = [];
+        // execute() refuses before it returns a promise, so each call is wrapped.
+        for (const sql of saveCopyStatements(viaEditor)) refusals.push(await failure((async () => client.execute([sql]))()));
+        refusals.push(await failure((async () => client.execute(saveCopyStatements(viaEditor)))()));
+        check(
+            'the editor runs none of the save statements on a copy, and the copy stays locked',
+            refusals.every((message) => /read-only copy of a file/.test(message)) && setting(copy, 'query_only') === 1 && !existsSync(viaEditor),
+            refusals.join('; '),
+        );
+        const gridInsert = await failure(client.insertRow('People', { name: 'Dan' }));
+        check(
+            'a refused write on a copy points at Save as SQLite database',
+            /read-only copy of a file/.test(gridInsert) && /Save as SQLite database/.test(gridInsert) && rows(copy, 'SELECT count(*) FROM "People"')[0]?.[0] === 2,
+            gridInsert,
+        );
+        setDefaultPolicy('sqlite:plain.db', 'read-only');
+        const modeRefusal = await failure((async () => new Live('sqlite:plain.db', plain).execute(['INSERT INTO t VALUES (1)']))());
+        setDefaultPolicy('sqlite:plain.db', null);
+        check(
+            'a database in read-only mode is not sent to Save as SQLite database',
+            /read-only mode/.test(modeRefusal) && !/Save as SQLite database/.test(modeRefusal),
+            modeRefusal,
+        );
+
+        // Every way SQLite lets the copy's lock off, compiling alone being
+        // enough. saveCopy is the only one the app runs: the gate refuses each
+        // on a copy, and none is ever compiled to check or explain it.
+        const lifts = ['PRAGMA query_only = OFF', 'PRAGMA query_only(0)', 'PRAGMA main."query_only" (false)', 'EXPLAIN PRAGMA query_only = 0', 'EXPLAIN QUERY PLAN PRAGMA query_only(0)'];
+        const lifted = lifts.filter((sql) => {
+            const probe = db(':memory:');
+            probe.exec('PRAGMA query_only = ON');
+            probe.prepare(sql);
+            return setting(probe, 'query_only') === 0;
+        });
+        equal('in SQLite each of these lifts query_only once compiled', lifted, lifts);
+        const through: string[] = [];
+        for (const sql of lifts) {
+            if (canValidate(classifyStatement(sql, 'sqlite'), 'sqlite')) through.push(`compiled to check: ${sql}`);
+            for (const policy of ['read-only', 'guarded', 'unrestricted', 'yolo'] as const) {
+                for (const provenance of ['user', 'ai'] as const) {
+                    if (evaluateScript(sql, policy, provenance, true, 'sqlite').action !== 'block') through.push(`${policy} ${provenance}: ${sql}`);
+                }
+            }
+        }
+        check('the gate refuses every one of them on a copy, and none is compiled to check it', through.length === 0, through.join('; '));
+    } finally {
+        setReadOnlyLock(id, false);
+        for (const handle of handles) {
+            try {
+                handle.close();
+            } catch {
+                // Closed already.
+            }
+        }
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
 process.stdout.write('\nSSL handed to the MCP server\n');
 const base = { host: 'h', port: 5432, database: 'd', username: 'u', password: 'p', ssl: false };
 check('off sends no sslmode', !postgresTarget({ ...base, sslMode: 'disable' }).includes('sslmode'));
@@ -1170,6 +1438,7 @@ async function sampleChecks(): Promise<void> {
 
 definitionChecks();
 void sampleChecks()
+    .then(saveCopyChecks)
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)

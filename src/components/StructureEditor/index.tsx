@@ -8,7 +8,7 @@
 // against SQLite, Postgres, MySQL and MariaDB.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Database, KeyRound, Loader2, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { Database, KeyRound, Loader2, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -65,6 +65,8 @@ interface StructureEditorProps {
   onSaved: (saved: SavedTable | null) => void | Promise<void>;
   /** A new table was given up. */
   onCancel?: () => void;
+  /** A file's read-only copy: write it to a new SQLite database to change it there. */
+  onSaveCopy?: () => void;
 }
 
 const TYPES: Record<OpenConnection['dialect'], string[]> = {
@@ -97,7 +99,7 @@ interface KeyForm {
   onUpdate: string;
 }
 
-export default function StructureEditor({ conn, table, schema, revision, modeSwitch, onSaved, onCancel }: StructureEditorProps) {
+export default function StructureEditor({ conn, table, schema, revision, modeSwitch, onSaved, onCancel, onSaveCopy }: StructureEditorProps) {
   const client = conn.client;
   const dialect = conn.dialect;
   const info = table === null ? undefined : conn.tables.find((t) => t.name === table);
@@ -117,7 +119,7 @@ export default function StructureEditor({ conn, table, schema, revision, modeSwi
 
   const { policy } = useSafetyPolicy();
   const readOnlyReason = conn.dataFile
-    ? 'This is a read-only copy of a file. Import it into a SQLite database to change its tables.'
+    ? 'This is a read-only copy of a file. Save it as a SQLite database to change its tables.'
     : info?.type === 'view'
       ? 'A view has no structure of its own. Change it with CREATE OR REPLACE VIEW in the SQL editor.'
       : policy === 'read-only'
@@ -424,7 +426,17 @@ export default function StructureEditor({ conn, table, schema, revision, modeSwi
 
       <div className="flex-1 overflow-auto">
         <div className="mx-auto max-w-5xl space-y-6 p-4">
-          {readOnlyReason && <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">{readOnlyReason}</p>}
+          {readOnlyReason &&
+            (conn.dataFile && onSaveCopy ? (
+              <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <span>{readOnlyReason}</span>
+                <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs text-foreground" onClick={onSaveCopy}>
+                  <Save className="mr-1.5 h-3.5 w-3.5" /> Save as SQLite database…
+                </Button>
+              </div>
+            ) : (
+              <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">{readOnlyReason}</p>
+            ))}
           {stale && (
             <div className="flex items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
               <span>The table changed since you started editing. Reload it to go on; the edits here are discarded.</span>

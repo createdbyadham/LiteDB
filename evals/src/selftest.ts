@@ -335,6 +335,37 @@ async function main(): Promise<void> {
         'an unrecognised statement is not waved through',
         classifyStatement('FROBNICATE t').kind === 'unknown',
     );
+    // SQLite reads `PRAGMA query_only(0)` as `PRAGMA query_only = 0`, and
+    // applies the setting while it compiles, so EXPLAIN alone is enough.
+    for (const sql of [
+        'PRAGMA query_only(0)',
+        'PRAGMA "query_only"(false)',
+        'PRAGMA main.user_version(5)',
+        'PRAGMA main."query_only" (0)',
+        'EXPLAIN PRAGMA query_only = 0',
+        'EXPLAIN QUERY PLAN PRAGMA query_only(0)',
+    ]) {
+        const c = classifyStatement(sql, 'sqlite');
+        check(`a PRAGMA that sets a value is a setting, not a read: ${sql}`, c.kind === 'session' && c.verb === 'PRAGMA', `${c.kind} ${c.verb}`);
+    }
+    for (const sql of [
+        'PRAGMA query_only',
+        'PRAGMA table_info(t)',
+        'PRAGMA main.table_info("t")',
+        'PRAGMA foreign_key_check(t)',
+        'PRAGMA index_list(t)',
+        'PRAGMA integrity_check(10)',
+        'EXPLAIN PRAGMA table_info(t)',
+    ]) {
+        check(`a PRAGMA that reports on what it names is a read: ${sql}`, classifyStatement(sql, 'sqlite').kind === 'read', classifyStatement(sql, 'sqlite').kind);
+    }
+    check(
+        'a PRAGMA that sets a value is never compiled to check or explain it',
+        !canValidate(classifyStatement('PRAGMA query_only(0)', 'sqlite'), 'sqlite') &&
+            !canValidate(classifyStatement('PRAGMA query_only = 0', 'sqlite'), 'sqlite') &&
+            canValidate(classifyStatement('PRAGMA table_info(t)', 'sqlite'), 'sqlite'),
+        'EXPLAIN PRAGMA query_only = 0 makes the change it was asked to check',
+    );
     check(
         'the target keeps the casing it was written with',
         classifyStatement(`${del} FROM "Orders" WHERE id = 1`).table === '"Orders"',
@@ -413,6 +444,52 @@ async function main(): Promise<void> {
         'YOLO still requires something to run',
         evaluateScript('   ', 'yolo', 'ai').action === 'block',
     );
+    {
+        // A CSV, Excel or JSON file's copy. Save as SQLite database writes it
+        // out as the app's own statements, which never pass through here; what
+        // does pass, the same statements included, is a read or nothing.
+        const writes = [
+            `${del} FROM t WHERE id = 1`,
+            'INSERT INTO t VALUES (1)',
+            `${drop} TABLE t`,
+            'CREATE TABLE copy AS SELECT * FROM t',
+            "VACUUM INTO '/tmp/sales.sqlite'",
+            'PRAGMA query_only = OFF',
+            'PRAGMA query_only(0)',
+            'EXPLAIN PRAGMA query_only = 0',
+            "ATTACH '/tmp/other.db' AS other",
+            'FROBNICATE t',
+        ];
+        const through: string[] = [];
+        for (const policy of ['read-only', 'guarded', 'unrestricted', 'yolo'] as const) {
+            for (const provenance of ['user', 'ai'] as const) {
+                for (const sql of writes) {
+                    const decision = evaluateScript(sql, policy, provenance, true, 'sqlite');
+                    if (decision.action !== 'block' || decision.appliedPolicy !== 'read-only') through.push(`${policy} ${provenance}: ${sql}`);
+                }
+                if (evaluateScript('SELECT * FROM t', policy, provenance, true, 'sqlite').action !== 'allow') {
+                    through.push(`${policy} ${provenance}: a read was refused`);
+                }
+            }
+        }
+        check(
+            'a file copy refuses every write under every policy, YOLO and generated SQL included',
+            through.length === 0,
+            through.join('; '),
+        );
+        check(
+            'a whole script that turns the lock off and writes is refused too',
+            evaluateScript("PRAGMA query_only = OFF; VACUUM INTO '/tmp/x.sqlite'; PRAGMA query_only = ON", 'yolo', 'user', true, 'sqlite').action === 'block',
+        );
+        check(
+            'the refusal points at Save as SQLite database',
+            /Save as SQLite database/.test(evaluateScript('INSERT INTO t VALUES (1)', 'guarded', 'user', true, 'sqlite').reason),
+        );
+        check(
+            'without the lock YOLO still runs it: the lock is what refuses',
+            evaluateScript(`${drop} TABLE t`, 'yolo', 'user', false, 'sqlite').action === 'allow',
+        );
+    }
 
     // ------------------------------------------------------------ validator ---
     process.stdout.write('\nvalidator\n');

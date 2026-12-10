@@ -144,6 +144,16 @@ const ALTER_DROP_KEEPS_DATA = new Map([
 const DROP_LOSES_ROWS = new Set(['TABLE', 'SCHEMA', 'DATABASE']);
 
 /**
+ * SQLite pragmas whose argument in parentheses names what to report on: a
+ * table, an index, or how many problems a check lists. For any other pragma,
+ * `query_only(0)` sets the value just as `query_only = 0` does.
+ */
+const PRAGMA_ARGUMENT_READS = new Set([
+    'FOREIGN_KEY_CHECK', 'FOREIGN_KEY_LIST', 'INDEX_INFO', 'INDEX_LIST', 'INDEX_XINFO',
+    'INTEGRITY_CHECK', 'QUICK_CHECK', 'TABLE_INFO', 'TABLE_LIST', 'TABLE_XINFO',
+]);
+
+/**
  * Whether running a statement would lose data the database cannot give back:
  * an UPDATE or DELETE with no WHERE, a TRUNCATE, dropping a table, schema,
  * database or column, or any DROP with CASCADE (which can take columns and
@@ -396,7 +406,13 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
             return classifyCte(trimmed, tokens, predicate, reading, recursionDepth);
 
         case 'PRAGMA': {
-            const assigns = tokens.some((t) => t.kind === 'punct' && t.value === '=');
+            // PRAGMA [schema.]name reads it. A value after `=` or in
+            // parentheses sets it, unless the pragma reports on what it names.
+            const open = tokens.findIndex((t) => t.kind === 'punct' && t.value === '(' && t.depth === 0);
+            const name = open > 0 ? tokens[open - 1].value.toUpperCase() : null;
+            const assigns =
+                tokens.some((t) => t.kind === 'punct' && t.value === '=') ||
+                (name !== null && !PRAGMA_ARGUMENT_READS.has(name));
             return assigns
                 ? { ...base, kind: 'session', verb, reason: 'changes a SQLite engine setting' }
                 : { ...base, kind: 'read', verb, reason: 'reads a SQLite engine setting' };
@@ -574,6 +590,17 @@ function classifyExplain(
         verb: tokens[0].value,
         reason: 'shows the query plan without running it',
     };
+
+    // SQLite applies many settings while it compiles the PRAGMA, so EXPLAIN
+    // PRAGMA query_only = 0 changes the setting without running anything.
+    const pragmaAt = tokens[1]?.value === 'QUERY' && tokens[2]?.value === 'PLAN' ? 3 : 1;
+    const pragma = tokens[pragmaAt];
+    if (tokens[0].value === 'EXPLAIN' && pragma?.kind === 'word' && pragma.value === 'PRAGMA' && recursionDepth <= 4) {
+        const inner = classifyReading(sql.slice(pragma.start), reading, recursionDepth + 1);
+        if (inner.kind !== 'read') {
+            return { ...inner, sql, reason: `${inner.reason}, even under EXPLAIN` };
+        }
+    }
 
     const executes = tokens.some((t) => t.kind === 'word' && t.value === 'ANALYZE');
     if (!executes || recursionDepth > 4) return planOnly;

@@ -25,13 +25,17 @@ import { SemanticSearch, VectorInspector, SimilarRowsModal, MockDataGenerator } 
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   getOpenConnection,
+  openSqliteFile,
   refreshConnectionTables,
+  saveFileCopy,
   schemasWithTables,
   setSchemaFilter,
   useActiveConnection,
   visibleTables,
   type OpenConnection,
 } from '@/lib/db/connections';
+import { sqliteConnectionId } from '@/lib/connectionId';
+import { fileName } from '@/lib/db/savedConnections';
 import { PgClient } from '@/lib/db/pgClient';
 import { auditGridWrite } from '@/lib/db/audit';
 import { UndoCollector } from '@/lib/db/undoCapture';
@@ -237,6 +241,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       case 'newTable':
         startNewTable();
         break;
+      case 'saveAsSqlite':
+        void saveAsSqlite();
+        break;
       case 'aiGenerate':
         askStar();
         break;
@@ -287,6 +294,47 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       return false;
     }
   };
+
+  /** Set while a save runs, so a second click waits for it rather than starting another. */
+  const savingCopy = useRef(false);
+  /**
+   * Save as SQLite database: the file's read-only copy written to a new
+   * database, which then opens in its own tab on the table this one shows,
+   * editable. The file itself is not touched.
+   */
+  const saveAsSqlite = async () => {
+    if (!conn.dataFile || savingCopy.current) return;
+    savingCopy.current = true;
+    try {
+      const target = await tauriService.saveCopyDialog(conn.detail);
+      if (!target) return;
+      const name = fileName(target);
+      // A large workbook takes a moment. The next message replaces this one.
+      const progress = toast({ title: 'Saving as a SQLite database', description: `Writing every table in ${conn.name} to ${name}.`, duration: Infinity });
+      try {
+        await saveFileCopy(conn.id, target, tauriService.newFiles);
+      } catch (error) {
+        progress.dismiss();
+        reportError('Not saved', error);
+        return;
+      }
+      const id = sqliteConnectionId(target);
+      const fresh = !getOpenConnection(id);
+      if (fresh) remembered.set(id, { table: selectedTable, tab: activeTab, query: tableQuery, mode });
+      try {
+        const saved = await openSqliteFile(target);
+        toast({ title: 'Saved as a SQLite database', description: `${saved.name} is open and can be edited. ${conn.name} was not changed.` });
+      } catch (error) {
+        if (fresh) remembered.delete(id);
+        const reason = (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '');
+        toast({ title: 'Saved, but not opened', description: `${name} was saved, then did not open: ${reason}. Try opening it with Open file.`, variant: 'destructive' });
+      }
+    } finally {
+      savingCopy.current = false;
+    }
+  };
+  /** Offered where the screen says the file is a read-only copy. */
+  const onSaveCopy = conn.dataFile ? () => void saveAsSqlite() : undefined;
 
   /** A new table goes in the schema the sidebar shows, or the default one. */
   const startNewTable = () => {
@@ -499,6 +547,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                   revision={dataVersion}
                   modeSwitch={modeSwitch}
                   onSaved={handleStructureSaved}
+                  onSaveCopy={onSaveCopy}
                 />
               ) : selectedTable ? (
                 loading ? (
@@ -530,6 +579,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                     onDeleteRows={handleDeleteRows}
                     onNavigate={selectTable}
                     onImport={() => setImportTarget({ table: selectedTable })}
+                    onSaveCopy={onSaveCopy}
                     insertRequest={insertRequest}
                     modeSwitch={modeSwitch}
                     vectorColumns={pg ? conn.vectorColumns : []}
@@ -616,7 +666,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
           </div>
         </div>
 
-        <StatusBar conn={conn} tableCount={tables.length} />
+        <StatusBar conn={conn} tableCount={tables.length} onSaveCopy={onSaveCopy} />
       </div>
 
       {/* Star peeks over the status bar; clicking it opens Text to SQL. Hidden from Settings → Star. */}

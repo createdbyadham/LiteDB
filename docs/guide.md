@@ -21,8 +21,11 @@
   `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`, `.json` or `.jsonl` file opens like
   a database: a table per file, sheet or JSON array, with column types read
   from the data. It is a read-only copy of the file as it is at that moment;
-  open it again to see later changes. To edit the rows, import the CSV into a
-  SQLite database instead (**Import** in the table editor).
+  open it again to see later changes. To edit it, choose **Save as SQLite
+  database…** in the table editor or the command palette: every table goes to
+  a new SQLite file with the same columns and types, and that file opens in its
+  own tab, editable. The original file is never changed, and the save never
+  replaces a file that already exists.
 
 Saved connections reopen with one click, each with its name and colour.
 Passwords and SSH passphrases go to the OS keychain, only if you ask. Several

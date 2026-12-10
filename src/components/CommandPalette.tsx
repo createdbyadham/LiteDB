@@ -19,6 +19,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Save,
   Server,
   Settings,
   ShieldCheck,
@@ -192,6 +193,11 @@ export function CommandPalette() {
                 {!active.dataFile && (
                   <CommandItem value="new table create" onSelect={() => inDatabase({ type: 'newTable' })}>
                     <TableProperties /> New table…
+                  </CommandItem>
+                )}
+                {active.dataFile && (
+                  <CommandItem value="save as sqlite database edit copy" onSelect={() => inDatabase({ type: 'saveAsSqlite' })}>
+                    <Save /> Save as SQLite database…
                   </CommandItem>
                 )}
                 <CommandItem value="import csv" onSelect={() => inDatabase({ type: 'importCsv' })}>

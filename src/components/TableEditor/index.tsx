@@ -41,6 +41,7 @@ import {
   Link2,
   MoreVertical,
   Plus,
+  Save,
   ScanSearch,
   Search,
   Trash2,
@@ -53,6 +54,7 @@ import { EditDialog } from '@/components/EditDialog';
 import { JsonViewer } from '@/components/JsonViewer';
 import { VectorBadge } from '@/components/VectorAdmin/VectorBadge';
 import { toast } from '@/hooks/use-toast';
+import { ToastAction } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import {
@@ -87,6 +89,8 @@ interface TableEditorProps {
   /** Follow a foreign key: open that table filtered to the rows it names. */
   onNavigate: (table: string, filters: ColumnFilter[]) => void;
   onImport: () => void;
+  /** A file's read-only copy: write it to a new SQLite database to edit it there. */
+  onSaveCopy?: () => void;
   /** Bumped by the command palette to open the insert dialog. */
   insertRequest: number;
   vectorColumns?: VectorColumnInfo[];
@@ -167,6 +171,7 @@ const TableEditor = ({
   onDeleteRows,
   onNavigate,
   onImport,
+  onSaveCopy,
   insertRequest,
   vectorColumns = [],
   onInspectVector,
@@ -177,8 +182,18 @@ const TableEditor = ({
   // A view, or a CSV/Excel/JSON file opened as a read-only copy: nothing to edit.
   const readOnly = (page.readOnly ?? false) || conn.dataFile;
   const readOnlyReason = conn.dataFile
-    ? `${conn.name} is open as a read-only copy. Import it into a SQLite database to edit it.`
+    ? `${conn.name} is open as a read-only copy. Save it as a SQLite database to edit it.`
     : `${tableName} is a view, so it is read-only.`;
+  /** On a file's copy, the message that says it is read-only offers the save. */
+  const saveCopyAction = useMemo(
+    () =>
+      conn.dataFile && onSaveCopy ? (
+        <ToastAction altText="Save as SQLite database" onClick={onSaveCopy}>
+          Save as SQLite database…
+        </ToastAction>
+      ) : undefined,
+    [conn.dataFile, onSaveCopy],
+  );
   const [searchInput, setSearchInput] = useState(query.search ?? '');
   const [editingRow, setEditingRow] = useState<RowData | null>(null);
   const [insertValues, setInsertValues] = useState<RowData | null>(null);
@@ -281,6 +296,7 @@ const TableEditor = ({
       toast({
         title: "Rows can't be edited here",
         description: readOnly ? readOnlyReason : 'This table has no primary key, so a single row cannot be addressed. Use the SQL editor.',
+        action: saveCopyAction,
       });
       return;
     }
@@ -331,11 +347,11 @@ const TableEditor = ({
 
   const openInsert = useCallback((prefill: RowData = {}) => {
     if (readOnly) {
-      toast({ title: 'Read-only', description: readOnlyReason });
+      toast({ title: 'Read-only', description: readOnlyReason, action: saveCopyAction });
       return;
     }
     setInsertValues(prefill);
-  }, [readOnly, readOnlyReason]);
+  }, [readOnly, readOnlyReason, saveCopyAction]);
 
   const lastInsertRequest = useRef(insertRequest);
   useEffect(() => {
@@ -647,6 +663,11 @@ const TableEditor = ({
             <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setFilterDraft({ column: columns[0] ?? '', op: '=', value: '' })} disabled={columns.length === 0}>
               <Filter className="mr-1.5 h-3.5 w-3.5" /> Filter
             </Button>
+            {conn.dataFile && onSaveCopy && (
+              <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onSaveCopy} title="Write every table to a new SQLite file and open that to edit. The original file is not changed.">
+                <Save className="mr-1.5 h-3.5 w-3.5" /> Save as SQLite database…
+              </Button>
+            )}
             {!readOnly && (
               <>
                 <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onImport} title="Import CSV into this table">
