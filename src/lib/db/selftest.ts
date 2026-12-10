@@ -61,6 +61,7 @@ import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
 import { affectedLine } from '../impactPreview';
+import { answeredRequests } from '../auditLog';
 import {
     currentStateQueries,
     decodeValue,
@@ -532,6 +533,59 @@ process.stdout.write('\nWhat an approval says a write affects\n');
     equal('...or an empty table', affects(0, 0, false), { text: 'Affects 0 rows in users', everyRow: false });
     equal('no WHERE on a big table', affects(null, 200, true, 'users', true), { text: 'Affects every row of 200+ rows in users', everyRow: true });
     check('rows not counted: the card falls back on the estimate', affects(null, 200, true) === null && affects(null, null, false) === null);
+}
+
+process.stdout.write('\nWhich requests for approval the audit log shows answered\n');
+{
+    type Logged = Parameters<typeof answeredRequests>[0][number];
+    const SQL = "UPDATE customers SET city = 'Paris' WHERE country = 'France'";
+    const OTHER = 'DELETE FROM orders WHERE id = 1';
+    let n = 0;
+    /** Claude Code asking for the UPDATE on the sample, or its answer. */
+    const logged = (decision: Logged['decision'], patch: Partial<Logged> = {}): Logged => ({
+        id: `e${++n}`, provenance: 'ai', connection: 'sqlite:sample.db', client: 'claude-code', sql: SQL, decision, ...patch,
+    });
+    /** Whether each request was answered, in a log written oldest first. */
+    const answered = (...oldestFirst: Logged[]) => {
+        const ids = answeredRequests([...oldestFirst].reverse());
+        return oldestFirst.filter((e) => e.decision === 'pending').map((e) => ids.has(e.id));
+    };
+    equal('approved: the request was answered', answered(logged('pending'), logged('approved')), [true]);
+    equal('declined: so was this one', answered(logged('pending'), logged('declined')), [true]);
+    equal('nobody answered: it still says it did not run', answered(logged('pending')), [false]);
+    equal(
+        'an answer counts for the same SQL, connection and agent only',
+        answered(
+            logged('pending'),
+            logged('approved', { sql: OTHER }),
+            logged('approved', { connection: 'sqlite:shop.db' }),
+            logged('approved', { client: 'cursor-vscode' }),
+        ),
+        [false],
+    );
+    equal(
+        '...and the same statement run from the editor is not one',
+        answered(logged('pending', { client: null }), logged('approved', { provenance: 'user', client: undefined })),
+        [false],
+    );
+    equal(
+        'a log from before agents were named still pairs them',
+        answered(logged('pending', { client: undefined }), logged('approved', { client: undefined })),
+        [true],
+    );
+    equal('an answer from before the request is not its answer', answered(logged('approved'), logged('pending')), [false]);
+    equal('asked twice, approved once: the later request has the answer', answered(logged('pending'), logged('pending'), logged('approved')), [false, true]);
+    equal('asked twice, answered twice', answered(logged('pending'), logged('pending'), logged('approved'), logged('declined')), [true, true]);
+    equal(
+        'a script: each statement has its own request and answer',
+        answered(logged('pending'), logged('pending', { sql: OTHER }), logged('approved'), logged('approved', { sql: OTHER })),
+        [true, true],
+    );
+    equal(
+        'a write that ran without a prompt, or a block, answers nothing',
+        answered(logged('pending'), logged('allowed'), logged('blocked')),
+        [false],
+    );
 }
 
 process.stdout.write('\nUndo for agent writes\n');

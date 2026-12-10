@@ -29,7 +29,7 @@ import {
 } from '../../src/lib/undoWrite';
 import { classifyStatement } from '../../src/lib/sqlClassifier';
 import { prepareUndoFor } from './undoCapture';
-import { parseLog } from '../../src/lib/auditLog';
+import { answeredRequests, parseLog } from '../../src/lib/auditLog';
 import { pgSslHint } from '../../src/lib/pgSslHint';
 import {
     mcpPolicyFromApp,
@@ -1032,6 +1032,15 @@ async function main(): Promise<void> {
         check(
             "an answer naming another token does not count",
             forged.text.startsWith('WAITING') && countRows(harness, 'orders', 'id = 3') === 1,
+        );
+
+        // In the app's audit log, a request that was answered stops saying it did not run.
+        const answered = answeredRequests(auditEntries(harness).reverse());
+        const asked = auditEntries(harness).filter((e) => e.decision === 'pending');
+        check(
+            'the log ties the approval and the decline to their requests, and not the one still waiting',
+            asked.map((e) => answered.has(e.id)).join() === 'true,true,false',
+            asked.map((e) => `${e.sql}: ${answered.has(e.id)}`).join('; '),
         );
     } finally {
         await db.close();

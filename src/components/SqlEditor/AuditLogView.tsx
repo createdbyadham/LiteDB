@@ -8,14 +8,16 @@
 // changed my data, and did I agree to it?": a timeline under each day, where
 // every entry says who sent it, what kind of statement it was, whether it was
 // approved, the SQL, and how many rows it changed, with Undo next to the
-// count. An undo is an entry too, and the two point at each other.
+// count. An undo is an entry too, and the two point at each other. So is an
+// agent's request for approval, logged as it asks; once it is answered, it
+// stops saying it did not run.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bot, Check, RefreshCw, ShieldX, User } from 'lucide-react';
 import { agentName } from '@/components/Mascot/narrate';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { AUDIT_RECORDED, auditLogLocation, readAudit, type AuditDecision, type AuditEntry } from '@/lib/auditLog';
+import { AUDIT_RECORDED, answeredRequests, auditLogLocation, readAudit, type AuditDecision, type AuditEntry } from '@/lib/auditLog';
 import { requestUndo, UNDO_DONE } from '@/lib/undoEvents';
 import type { StatementKind } from '@/lib/sqlClassifier';
 import { UNDO_TOGETHER } from '@/lib/undoWrite';
@@ -46,7 +48,7 @@ const DECISION_LABEL: Record<AuditDecision, string> = {
     approved: 'Approved',
     blocked: 'Blocked by policy',
     declined: 'Declined',
-    pending: 'Awaiting approval',
+    pending: 'Asked for approval',
 };
 
 const rows = (n: number) => `${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
@@ -121,6 +123,10 @@ export function AuditLogView() {
         }
         return { byId, undoneAt };
     }, [entries]);
+
+    // An agent's requests that were approved or declined since. The answer is
+    // an entry of its own, so the request stops saying it did not run.
+    const answered = useMemo(() => answeredRequests(entries), [entries]);
 
     const days = useMemo(() => groupByDay(entries), [entries]);
 
@@ -240,7 +246,7 @@ export function AuditLogView() {
                                                     <span className="truncate">{entry.error ?? 'Failed'}</span>
                                                 </span>
                                             )}
-                                            {entry.outcome === 'not-run' && <span className="shrink-0">Did not run</span>}
+                                            {entry.outcome === 'not-run' && !answered.has(entry.id) && <span className="shrink-0">Did not run</span>}
 
                                             {entry.outcome === 'ok' &&
                                                 (isUndone ? (

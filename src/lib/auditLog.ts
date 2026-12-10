@@ -41,8 +41,9 @@ export type AuditDecision =
      * Written by the MCP server, where the two halves of an approval are two
      * separate tool calls and an unknown amount of time apart. Recording the
      * request when it is made means a write the agent proposed and never came
-     * back for still leaves a trace; the matching `approved` entry is written
-     * when, if, it runs.
+     * back for still leaves a trace; the matching `approved` or `declined`
+     * entry is written when, if, the answer comes, and `answeredRequests`
+     * pairs the two.
      */
     | 'pending';
 
@@ -268,6 +269,39 @@ export async function readAudit(limit = 200): Promise<AuditEntry[]> {
         console.error('Failed to read audit log:', error);
         return [];
     }
+}
+
+/** What ties an agent's request for approval to its answer. */
+type Asked = Pick<AuditEntry, 'id' | 'provenance' | 'connection' | 'client' | 'sql' | 'decision'>;
+
+/**
+ * Which of an agent's requests for approval were answered, by id.
+ *
+ * The request is logged as `pending` when the agent asks, and the answer,
+ * `approved` or `declined`, as an entry of its own when it comes. Nothing in
+ * the log ties the two, so an answer goes to the last unanswered request
+ * before it for the same SQL, on the same connection, from the same agent:
+ * an agent that asked twice most likely ran the second token. A request
+ * nobody answered is left out: leaving a trace of those is why requests are
+ * logged at all.
+ *
+ * `entries` newest first, as readAudit returns them.
+ */
+export function answeredRequests(entries: Asked[]): Set<string> {
+    const key = (e: Asked) => JSON.stringify([e.provenance, e.connection, e.client ?? null, e.sql]);
+    const waiting = new Map<string, Asked[]>();
+    const answered = new Set<string>();
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.decision === 'pending') {
+            const same = key(entry);
+            waiting.set(same, [...(waiting.get(same) ?? []), entry]);
+        } else if (entry.decision === 'approved' || entry.decision === 'declined') {
+            const request = waiting.get(key(entry))?.pop();
+            if (request) answered.add(request.id);
+        }
+    }
+    return answered;
 }
 
 /** Where the log lives, for the settings dialog to show the user. */
