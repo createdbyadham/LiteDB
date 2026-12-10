@@ -7,7 +7,9 @@ and the WiX banner and dialog picture, at the sizes each installer expects.
 Needs Pillow, and node_modules for the app's font (Inter). Star is drawn from
 the same numbers as src/components/Mascot/art.ts: six round arms around a
 large center, the eyes cut out of the body so the background shows through.
-Everything is drawn 8 times larger and scaled down, for smooth edges.
+The logo is the one the app shows beside its name, whose tile fills its
+square, unlike the platform icons in src-tauri/icons. Everything is drawn 8
+times larger and scaled down, for smooth edges.
 """
 
 import math
@@ -21,7 +23,7 @@ ROOT = HERE.parent.parent
 SS = 8
 
 INTER = ROOT / 'node_modules/@fontsource/inter/files/inter-latin-{}-normal.woff'
-LOGO = ROOT / 'src-tauri/icons/icon.png'
+LOGO = ROOT / 'public/titlebaricon2.png'
 
 # The app's graphite, top to bottom, and its light text.
 PANEL_TOP, PANEL_BOTTOM = (18, 18, 20), (28, 28, 30)
