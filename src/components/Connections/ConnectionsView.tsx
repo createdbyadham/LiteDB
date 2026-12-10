@@ -310,7 +310,7 @@ const ConnectionsView = () => {
             <h1 className="text-lg font-semibold">{empty ? 'Welcome to LiteDB' : 'Connections'}</h1>
             <p className="text-sm text-muted-foreground">
               {empty
-                ? 'Let AI agents work on your databases. By default, no change from an agent runs until you have seen it and approved it, and you can undo most changes afterwards.'
+                ? 'Let AI agents work on your databases. By default, no change from an agent runs until you have seen it and approved it.'
                 : 'Open a file or drop one here, or connect to PostgreSQL or MySQL.'}
             </p>
           </div>
