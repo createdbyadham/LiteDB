@@ -101,6 +101,12 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const [tableData, setTableData] = useState<TablePage>(EMPTY_PAGE);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /**
+   * Whether the open table's rows can be edited, as its editor last said, for
+   * the header's line on how. Kept while the next table loads, so the line
+   * does not blink with every switch.
+   */
+  const [rowsEditable, setRowsEditable] = useState(false);
   /** Bumped whenever something writes, to reload the visible rows. */
   const [dataVersion, setDataVersion] = useState(0);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -460,6 +466,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
     vectors: 'Vector search',
     mock: 'Mock data generator',
   };
+  // How to edit a cell, beside the title while a table's rows are on screen
+  // and editable. Up here, not in the table's footer, where Star sits.
+  const editHint = activeTab === 'browse' && mode === 'data' && !creating && !!selectedTable && !loadError && rowsEditable;
 
   return (
     <AppLayout
@@ -475,7 +484,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       <div className="flex flex-col h-full overflow-hidden">
         <header className="h-12 border-b bg-background flex items-center justify-between px-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-sm font-semibold">{title[activeTab]}</h1>
+            <h1 className="shrink-0 text-sm font-semibold">{title[activeTab]}</h1>
             {conn.dialect !== 'sqlite' && (
               <Badge variant="outline" className="text-xs font-normal max-w-[320px] truncate" title={conn.detail}>
                 <Server className="w-3 h-3 mr-1 shrink-0" />
@@ -487,6 +496,11 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                 <Box className="w-3 h-3 mr-1" />
                 pgvector
               </Badge>
+            )}
+            {editHint && (
+              <span className="hidden min-w-0 truncate text-xs text-muted-foreground/70 md:block">
+                Double-click a cell to edit · Enter saves · Esc cancels
+              </span>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -582,6 +596,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
                     onSaveCopy={onSaveCopy}
                     insertRequest={insertRequest}
                     modeSwitch={modeSwitch}
+                    onEditableChange={setRowsEditable}
                     vectorColumns={pg ? conn.vectorColumns : []}
                     onInspectVector={pg && hasPgVector ? handleInspectVector : undefined}
                     onFindSimilar={

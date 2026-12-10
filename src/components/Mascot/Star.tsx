@@ -86,6 +86,8 @@ export function Star({ onActivate, onAsk }: StarProps) {
   const [drowsy, setDrowsy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [petted, setPetted] = useState(false);
+  // The rig reads motion.reduced; the speech bubble's spring is CSS, so it needs the same as state.
+  const [reducedMotion, setReducedMotion] = useState(() => !!reducedMotionQuery()?.matches);
   // On production it wears a fedora; with a transaction open it holds its breath.
   const conn = useActiveConnection();
   const production = !!conn?.production;
@@ -109,6 +111,7 @@ export function Star({ onActivate, onAsk }: StarProps) {
     const query = reducedMotionQuery();
     const syncReduced = () => {
       motion.reduced = !!query?.matches;
+      setReducedMotion(motion.reduced);
     };
     syncReduced();
     motion.attach({ body, pose, hands, art, fx, blur, blurId: `${uid}-blur` }, uid, { ...mascot.get().look, color: shown.current.color });
@@ -413,6 +416,9 @@ export function Star({ onActivate, onAsk }: StarProps) {
   const hoverLine =
     hover && perch === 'home' && !traveling && !petted ? (help ? 'Click for help with that error' : 'Ask me for SQL') : null;
   const text = prefs.bubbles && !menuOpen ? (dragLine ?? say ?? hoverLine) : null;
+  // What a screen reader hears: what it says, not the hover line, which
+  // repeats the button's name, nor the drag line, which only a pointer sees.
+  const spoken = prefs.bubbles ? say : null;
   const [bubble, setBubble] = useState<string | null>(null);
   const [bubbleVisible, setBubbleVisible] = useState(false);
   useEffect(() => {
@@ -453,6 +459,15 @@ export function Star({ onActivate, onAsk }: StarProps) {
 
   return createPortal(
     <>
+      {/* Its speech, for screen readers. Always in the page and filled in
+          later: a live region that arrives with its text already in it is
+          often not read out. Beside the body, not in it: the body is hidden
+          until placed, and an open dialog hides the page behind it from
+          screen readers, all but its live regions. */}
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {spoken ?? ''}
+      </div>
+
       {/* Body: clipped at the edge it peeks over. */}
       <div
         ref={bodyRef}
@@ -462,19 +477,28 @@ export function Star({ onActivate, onAsk }: StarProps) {
         {bubble && (
           <div
             ref={bubbleRef}
-            role="status"
-            aria-live="polite"
+            // Read out by the live region above; this copy is for the eyes.
+            aria-hidden
             className={cn(
               'absolute bottom-full mb-2.5 w-max max-w-[280px] rounded-xl border bg-popover px-3 py-1.5 text-xs leading-relaxed text-foreground shadow-[0_10px_30px_rgba(0,0,0,0.4)] [text-wrap:balance]',
               anchor,
             )}
-            style={{
-              opacity: bubbleVisible ? 1 : 0,
-              transform: `${shift}translateY(${bubbleVisible ? 0 : 6}px) scale(${bubbleVisible ? 1 : 0.9})`,
-              transition: bubbleVisible
-                ? `transform 460ms ${SPRING_IN}, opacity 160ms ease-out`
-                : 'transform 160ms ease-in, opacity 140ms ease-in',
-            }}
+            style={
+              // With reduced motion it fades in and out where it stands: no rise, no spring.
+              reducedMotion
+                ? {
+                    opacity: bubbleVisible ? 1 : 0,
+                    transform: shift || undefined,
+                    transition: bubbleVisible ? 'opacity 160ms ease-out' : 'opacity 140ms ease-in',
+                  }
+                : {
+                    opacity: bubbleVisible ? 1 : 0,
+                    transform: `${shift}translateY(${bubbleVisible ? 0 : 6}px) scale(${bubbleVisible ? 1 : 0.9})`,
+                    transition: bubbleVisible
+                      ? `transform 460ms ${SPRING_IN}, opacity 160ms ease-out`
+                      : 'transform 160ms ease-in, opacity 140ms ease-in',
+                  }
+            }
           >
             <span ref={bubbleTextRef} key={bubble} className="block animate-in fade-in-0 duration-200">
               {bubble}

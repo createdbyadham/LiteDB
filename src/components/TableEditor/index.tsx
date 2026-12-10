@@ -98,6 +98,11 @@ interface TableEditorProps {
   onFindSimilar?: (row: RowData) => void;
   /** The Data | Structure switch, shown beside the name. */
   modeSwitch?: ReactNode;
+  /**
+   * Told whether these rows can be edited, so the page header can say how.
+   * Not this footer: Star sits over the middle of it.
+   */
+  onEditableChange?: (editable: boolean) => void;
 }
 
 const PAGE_SIZES = [50, 100, 250, 500, 1000];
@@ -177,6 +182,7 @@ const TableEditor = ({
   onInspectVector,
   onFindSimilar,
   modeSwitch,
+  onEditableChange,
 }: TableEditorProps) => {
   const { columns, rows: rowObjects, total: totalRows, rowLocator, totalEstimated } = page;
   // A view, or a CSV/Excel/JSON file opened as a read-only copy: nothing to edit.
@@ -223,6 +229,9 @@ const TableEditor = ({
   const columnInfoMap = useMemo(() => new Map(columnInfo.map((c) => [c.name, c])), [columnInfo]);
   const keyColumns = useMemo(() => primaryKeyColumns(columnInfo), [columnInfo]);
   const canAddressRows = !readOnly && (keyColumns.length > 0 || !!rowLocator);
+  useEffect(() => {
+    onEditableChange?.(canAddressRows);
+  }, [canAddressRows, onEditableChange]);
   const rowKey = useCallback(
     (row: RowData) =>
       keyColumns.length > 0
@@ -784,7 +793,6 @@ const TableEditor = ({
             {totalRows === 0 ? 0 : (query.offset + 1).toLocaleString()}–{Math.min(query.offset + query.limit, totalRows).toLocaleString()} of {totalEstimated ? '≈ ' : ''}
             {totalRows.toLocaleString()}
           </span>
-          {canAddressRows && <span className="hidden md:inline text-muted-foreground/70">Double-click a cell to edit · Enter saves · Esc cancels</span>}
         </div>
         <div className="flex items-center gap-2">
           <Select value={String(query.limit)} onValueChange={(v) => onQueryChange({ ...query, limit: Number(v), offset: 0 })}>
