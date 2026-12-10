@@ -6,7 +6,9 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   // Rust build output: `tauri build` leaves compressed assets named *.js in target.
-  { ignores: ["dist", "src-tauri/target", "src-tauri/gen"] },
+  // The MCP server's bundles: the .mcpb one carries its dependencies, whose
+  // eslint-disable comments name rules this config does not load.
+  { ignores: ["dist", "src-tauri/target", "src-tauri/gen", "mcp/dist", "mcp/dist-mcpb"] },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ["**/*.{ts,tsx}"],
