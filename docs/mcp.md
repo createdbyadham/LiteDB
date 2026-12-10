@@ -11,8 +11,8 @@ Setting it up, host by host: [Connect an agent](connect-an-agent.md).
 
 The agent's app starts `LiteDB --mcp`, which connects to the running window,
 so there is nothing else to install: no Node, no package. The agent follows
-whatever you have open, with no paths in the config and no restart when you
-switch databases. Its queries run on the app's own connection, so
+whatever you have open, with no database path or connection string in the
+config and no restart when you switch databases. Its queries run on the app's own connection, so
 `LiteDB --mcp` never hands a database password to the agent. While LiteDB is
 closed, the agent still sees its tools, and every call says to open LiteDB.
 

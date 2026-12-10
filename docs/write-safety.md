@@ -73,7 +73,7 @@ as the model's. A run with any `ai` statement in it is gated as generated, so
 `ai` only ever tightens the gate, and the audit log names each statement's own
 author.
 
-A connection tagged **production** opens read-only, for you and for any agent
+A connection tagged **production** starts read-only, for you and for any agent
 following the app, and turns the title bar red while it is on screen. Leaving
 read-only asks first. The database can hold the same line on its own, when the
 agent signs in as a role that can only read:

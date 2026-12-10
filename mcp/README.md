@@ -12,8 +12,9 @@ in the app puts changes back.
 Not related to the LiteDB embedded database for .NET.
 
 The difference from pointing a model at a raw connection string is one
-sentence: **a write never runs on the first call.** `query` classifies the SQL,
-measures what it would do, and hands back a preview and a single-use token.
+sentence: **by default, a write never runs on the first call.** `query`
+classifies the SQL, measures what it would do, and hands back a preview and a
+single-use token.
 Running it is a separate, separately-named tool call. That is the call your MCP
 client asks you to approve, attached to a result that already told you
 `2 rows of 4 in orders`.
@@ -229,14 +230,19 @@ something is exactly when it is least safe to assume it is harmless.
 and a `DELETE` a model wrote are the same SQL and not the same event. Over
 MCP the caller is a model by construction, so generated SQL is held to the
 `guarded` floor no matter how permissively the server was started, which is
-why `unrestricted` still previews. There is no configuration that makes a
-write run on the first call.
+why `unrestricted` still previews. Started on its own, nothing makes a write
+run on the first call. When it follows the LiteDB app, it honors Settings →
+Agents → **Let agents make small changes without asking** for that connection:
+an `INSERT` of listed rows, or an `UPDATE` or `DELETE` with a `WHERE`, runs in
+one call when it changes no more rows than the limit set there. That is never
+available on a connection tagged production.
 
-**3. The engine.** Parsing can be beaten. So reads do not rely on it: SQLite
-gets a connection opened read-only, and PostgreSQL runs every read inside
-`BEGIN READ ONLY` that is always rolled back. MySQL does the same with the
-session read-only as well. A statement that slips past the
-classifier meets an engine that refuses it:
+**3. The engine.** Parsing can be beaten. So reads do not rely on it alone:
+SQLite gets a connection opened read-only, and PostgreSQL runs every read
+inside `BEGIN READ ONLY` that is always rolled back. MySQL does the same with
+the session read-only as well, though its read-only does not cover files the
+server writes, so `SELECT ... INTO` is held by the classifier. A statement that
+slips past the classifier meets an engine that refuses it:
 
 ```
 ERROR:  cannot execute UPDATE in a read-only transaction
