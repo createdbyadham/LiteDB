@@ -891,6 +891,7 @@ async function main(): Promise<void> {
         writer.exec(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) INSERT INTO events SELECT i, 'view' FROM n",
         );
+        writer.exec('CREATE TABLE quiet (id INTEGER PRIMARY KEY)');
         writer.close();
     }
     config = configFor(harness, 'guarded');
@@ -924,6 +925,10 @@ async function main(): Promise<void> {
             table: statement.table,
         })?.text;
         check('the window shows it the same way', card === 'Affects 1,204 rows in events', card);
+
+        // An empty table has no size worth naming, so the agent is not told "of 0".
+        const none = await runQuery(ctx, 'DELETE FROM quiet WHERE id = 1');
+        check('an empty table is not read as "of 0"', affects(none.text) === 'affects: 0 rows in quiet', affects(none.text));
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
