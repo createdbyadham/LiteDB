@@ -43,7 +43,8 @@ export function StarSettings() {
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">Star</p>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            The Text to SQL assistant that peeks over the status bar. Changes apply right away and stay on this device.
+            Star narrates what agents do, sits with you on approvals and turns questions into SQL. Changes apply right
+            away and stay on this device.
           </p>
         </div>
       </div>

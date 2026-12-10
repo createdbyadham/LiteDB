@@ -109,7 +109,7 @@ const StatusBar = ({ conn, tableCount = 0, onSaveCopy }: StatusBarProps) => {
     <div data-mascot-home className="relative z-40 h-6 bg-card border-t border-border flex items-center justify-between px-3 text-xs select-none shrink-0">
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex items-center gap-1.5">
-          <div className="w-2 h-2 rounded-full bg-emerald-500" />
+          <div className="w-2 h-2 rounded-full bg-positive" />
           <span className="text-muted-foreground">Connected</span>
         </div>
         <div className="h-3 w-px bg-border" />

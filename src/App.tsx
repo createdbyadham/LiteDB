@@ -28,15 +28,15 @@ const App = () => {
       try {
         const update = await check();
         if (update) {
-          const wantsToUpdate = await ask(
-            `LiteDB ${update.version} is available!\n\nRelease notes: ${update.body}\n\nDo you want to install it now?`,
-            {
-              title: 'Update Available',
-              kind: 'info',
-              okLabel: 'Install and Relaunch',
-              cancelLabel: 'Later'
-            }
-          );
+          // The release notes are left out: they are the release page's
+          // markdown, installer notes included, and a native dialog shows
+          // them as raw text.
+          const wantsToUpdate = await ask(`LiteDB ${update.version} is ready to install.`, {
+            title: 'Update available',
+            kind: 'info',
+            okLabel: 'Install and restart',
+            cancelLabel: 'Later',
+          });
 
           if (wantsToUpdate) {
             await update.downloadAndInstall();

@@ -161,7 +161,7 @@ export function ApprovalDialog({
                         {destructive ? (
                             <ShieldAlert className="h-4 w-4 text-destructive" />
                         ) : (
-                            <ShieldCheck className="h-4 w-4 text-amber-500" />
+                            <ShieldCheck className="h-4 w-4 text-warning" />
                         )}
                         {destructive ? 'This will destroy data' : 'This will change the database'}
                     </DialogTitle>
