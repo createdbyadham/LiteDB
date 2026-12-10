@@ -2,11 +2,11 @@
 //
 // This exists because of a bug nothing else could have caught. `semantic_search`
 // imports the embedding model lazily, so a user who only wants `list_tables`
-// never pays for 210 MB of ONNX runtime. The source did that correctly. The
+// never pays for 490 MB of ONNX runtime. The source did that correctly. The
 // *bundle* did not: esbuild inlined the dynamically imported module into the
-// single output file and hoisted its dependency to the top, so
-// `@xenova/transformers` became a static, mandatory import and the published
-// server crashed at startup for everyone who had not installed it.
+// single output file and hoisted its dependency to the top, so the embedding
+// package became a static, mandatory import and the published server crashed
+// at startup for everyone who had not installed it.
 //
 // The self-test cannot see that. It runs from TypeScript sources, where the
 // dynamic import is still dynamic. Only the artefact a user installs shows it,
@@ -20,7 +20,7 @@ const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 const ENTRY = join(DIST, 'index.js');
 
 /** Packages that must never be needed in order to start the server. */
-const OPTIONAL = ['@xenova/transformers'];
+const OPTIONAL = ['@huggingface/transformers'];
 
 const problems = [];
 let source = '';

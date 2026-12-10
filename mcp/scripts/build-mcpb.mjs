@@ -39,8 +39,8 @@ await build({
     platform: 'node',
     target: 'node22',
     format: 'cjs',
-    // Optional: 210 MB of ONNX runtime, and a native driver pg does not need.
-    external: ['@xenova/transformers', 'pg-native'],
+    // Optional: 490 MB of ONNX runtime, and a native driver pg does not need.
+    external: ['@huggingface/transformers', 'pg-native'],
     define: { 'import.meta.env': 'undefined' },
     logLevel: 'warning',
 });

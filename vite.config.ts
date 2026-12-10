@@ -1,25 +1,43 @@
-import { defineConfig, type Plugin } from "vite";
+import { defaultClientConditions, defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
 import fs from "fs";
 import path from "path";
 
-/** Serve @xenova/transformers' ONNX wasm from this app instead of jsDelivr. */
+/**
+ * Serve the ONNX runtime @huggingface/transformers would fetch from jsDelivr
+ * from this app instead. transformers.js 4 runs onnxruntime-web's webgpu
+ * build, which import()s its asyncify .mjs from the folder wasmPaths names,
+ * and the .mjs loads the .wasm beside it. Only that pair: the package's other
+ * builds are never loaded.
+ */
 function onnxWasm(): Plugin {
-  const src = path.resolve("node_modules/@xenova/transformers/dist");
-  const files = () => fs.readdirSync(src).filter((name) => name.endsWith(".wasm"));
+  const src = path.resolve("node_modules/onnxruntime-web/dist");
+  const files = ["ort-wasm-simd-threaded.asyncify.mjs", "ort-wasm-simd-threaded.asyncify.wasm"];
+  const types: Record<string, string> = { ".wasm": "application/wasm", ".mjs": "text/javascript" };
   return {
     name: "onnx-wasm",
+    // onnxruntime-web's default build embeds the .mjs and names the .wasm in
+    // a `new URL(..., import.meta.url)`, which Vite copies into assets/: a
+    // second 27 MB copy nothing loads once wasmPaths is set. This condition
+    // picks its build that expects both files to be served, as they are here.
+    config: () => ({
+      resolve: { conditions: ["onnxruntime-web-use-extern-wasm", ...defaultClientConditions] },
+    }),
     configureServer(server) {
       server.middlewares.use("/onnx", (req, res, next) => {
         const name = path.basename((req.url || "").split("?")[0]);
-        const file = path.join(src, name);
-        if (!name.endsWith(".wasm") || !fs.existsSync(file)) return next();
-        res.setHeader("Content-Type", "application/wasm");
-        fs.createReadStream(file).pipe(res);
+        if (!files.includes(name)) return next();
+        res.setHeader("Content-Type", types[path.extname(name)]);
+        fs.createReadStream(path.join(src, name)).pipe(res);
       });
     },
-    generateBundle() {
-      for (const name of files()) {
+    generateBundle(_, bundle) {
+      // An upgrade that moved transformers.js to another onnxruntime-web
+      // build would ask for files this does not ship, and only fail once a
+      // model loads. The build fails instead.
+      const loads = Object.values(bundle).some((out) => out.type === "chunk" && out.code.includes(files[0]));
+      if (!loads) this.error(`no chunk loads ${files[0]}; serve the runtime files onnxruntime-web asks for`);
+      for (const name of files) {
         this.emitFile({
           type: "asset",
           fileName: `onnx/${name}`,

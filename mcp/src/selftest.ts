@@ -1693,12 +1693,70 @@ async function main(): Promise<void> {
         'the vector summary must not swallow JSON stored as text',
     );
 
+    await embeddingChecks();
     await mysqlChecks();
     await mysqlHandoffChecks();
 
     process.stdout.write('\n');
     process.stdout.write(failures === 0 ? 'self-test passed\n' : `self-test FAILED (${failures})\n`);
     process.exitCode = failures === 0 ? 0 : 1;
+}
+
+/**
+ * What the server asks Hugging Face for when it loads a model, with fetch
+ * stubbed so nothing is downloaded: the config is served, everything else is
+ * refused, and every URL is written down.
+ *
+ * The weights are the point. Under Node, transformers.js loads full precision
+ * unless told otherwise. Those vectors are not the 8-bit ones every stored
+ * vector was made with (cosine about 0.99 against them on MiniLM), and a
+ * search with them still returns rows, just not quite the right ones.
+ */
+async function embeddingChecks(): Promise<void> {
+    process.stdout.write('\nembedding model, no download\n');
+    const cache = mkdtempSync(join(tmpdir(), 'litedb-mcp-models-'));
+    const requested: string[] = [];
+    const realFetch = globalThis.fetch;
+    const { error, warn } = console;
+    // In place before the library is first imported: transformers.js 4 keeps
+    // the fetch it finds then. Everything but the config is refused at once.
+    // The library lists the files a model needs before it loads any, and a
+    // missing tokenizer only drops out of that list, so the weights are still
+    // asked for.
+    globalThis.fetch = async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : String(input);
+        requested.push(url);
+        if (url.endsWith('/config.json')) {
+            return new Response(JSON.stringify({ model_type: 'bert' }), {
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        return new Response('not found', { status: 404 });
+    };
+    // A failed load is logged by the module and the library; expected here.
+    console.error = console.warn = () => undefined;
+    try {
+        const { configureEmbeddingCache, localEmbeddings } = await import('../../src/lib/localEmbeddings');
+        configureEmbeddingCache(cache);
+        const loaded = await localEmbeddings.initialize('minilm');
+        check('a model whose weights cannot be fetched is not reported loaded', !loaded && !localEmbeddings.isReady);
+        check(
+            'the weights asked for are the 8-bit ones stored vectors were made with',
+            requested.some((url) => url.endsWith('/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx')) &&
+                !requested.some((url) => url.endsWith('/onnx/model.onnx')),
+            requested.join(' '),
+        );
+        check(
+            'a downloaded file is kept in the configured cache directory',
+            existsSync(join(cache, 'Xenova', 'all-MiniLM-L6-v2', 'config.json')),
+            'not inside node_modules, which an installed package has no business writing to',
+        );
+    } finally {
+        globalThis.fetch = realFetch;
+        console.error = error;
+        console.warn = warn;
+        rmSync(cache, { recursive: true, force: true });
+    }
 }
 
 /**

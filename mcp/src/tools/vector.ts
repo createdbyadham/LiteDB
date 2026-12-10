@@ -100,9 +100,9 @@ export async function listVectorColumns(ctx: ToolContext): Promise<ToolResult> {
 /**
  * Embed text with a local model.
  *
- * The import is dynamic for two reasons: `@xenova/transformers` is an optional
- * dependency, and loading it costs a noticeable fraction of a second even
- * before a model is fetched. A server whose user never runs a text search
+ * The import is dynamic for two reasons: `@huggingface/transformers` is an
+ * optional dependency, and loading it costs a noticeable fraction of a second
+ * even before a model is fetched. A server whose user never runs a text search
  * should never pay for it.
  */
 async function embed(
@@ -115,8 +115,8 @@ async function embed(
         module = await import('../../../src/lib/localEmbeddings');
     } catch {
         throw new Error(
-            "Text search needs the '@xenova/transformers' package. Run: npm install " +
-                '@xenova/transformers, or search by row_id instead, which needs no model.',
+            "Text search needs the '@huggingface/transformers' package. Run: npm install " +
+                '@huggingface/transformers@4, or search by row_id instead, which needs no model.',
         );
     }
     const { configureEmbeddingCache, localEmbeddings } = module;

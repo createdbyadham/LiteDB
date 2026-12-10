@@ -1,12 +1,26 @@
-import { pipeline, env } from '@xenova/transformers';
+import { pipeline, env } from '@huggingface/transformers';
 
 // The package loads its ONNX runtime from cdn.jsdelivr.net. The webview CSP
-// does not allow that host, so the app serves the wasm files itself (see
-// vite.config.ts). Only the app: the MCP server imports this module under
-// Node, where there is no Vite and `import.meta.env` is undefined, and
-// onnxruntime finds its own files there.
+// does not allow that host, so the app serves the runtime's .mjs and .wasm
+// itself (see vite.config.ts). Only the app: the MCP server imports this
+// module under Node, where there is no Vite and `import.meta.env` is
+// undefined, and onnxruntime-node finds its own files there.
+//
+// The path is made absolute against the page because onnxruntime-web loads
+// the .mjs with import(), and a relative import() resolves against the
+// bundled chunk in /assets/ rather than the page. `globalThis` rather than
+// `location` so this compiles under a tsconfig with no DOM types.
+//
+// A folder, not the { mjs, wasm } pair transformers.js 4 sets by default:
+// given the pair, it caches the .mjs and imports it from a blob: URL, which
+// the CSP's script-src does not allow. Given a folder, onnxruntime-web names
+// the files itself, and vite.config.ts serves the ones it asks for.
 const vite = (import.meta as ImportMeta & { env?: { PROD?: boolean } }).env;
-if (vite) env.backends.onnx.wasm.wasmPaths = vite.PROD ? './onnx/' : '/onnx/';
+const onnxWasm = env.backends.onnx.wasm;
+if (vite && onnxWasm) {
+  const page = (globalThis as unknown as { location: { href: string } }).location.href;
+  onnxWasm.wasmPaths = new URL(vite.PROD ? './onnx/' : '/onnx/', page).href;
+}
 
 type FeatureExtractor = {
   (text: string, options?: { pooling?: string; normalize?: boolean }): Promise<{ data: Float32Array }>;
@@ -34,7 +48,7 @@ env.useBrowserCache = 'caches' in globalThis;
  * Where downloaded model files are kept, outside the browser.
  *
  * Left alone in a browser, where the Cache API decides. In Node the default
- * is a directory inside `node_modules/@xenova/transformers`, which is the
+ * is a directory inside `node_modules/@huggingface/transformers`, which is the
  * wrong place for a published package to write to; the MCP server points this
  * at the app's own data directory so a model downloaded once is reused.
  */
@@ -137,6 +151,11 @@ async function initializeEmbedder(modelId: string): Promise<boolean> {
 
   try {
     embedder = (await pipeline('feature-extraction', model.huggingFaceId, {
+      // The 8-bit weights, onnx/model_quantized.onnx, in both hosts. Version 2
+      // of transformers.js loaded them by default and every vector already
+      // stored was made with them. Versions 3 and 4 pick full precision under
+      // Node, whose vectors would not match.
+      dtype: 'q8',
       progress_callback: (data: PipelineProgress) => {
         if (progressCallback) {
           progressCallback({

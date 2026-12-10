@@ -203,14 +203,16 @@ API. Here it is embedded by MiniLM or BGE running in this process, so
 Text search needs one extra package, which is **not** installed by default:
 
 ```bash
-npm install @xenova/transformers
+npm install @huggingface/transformers@4
 ```
 
 It is an optional peer dependency because it pulls in the ONNX runtime and
-sharp, around 210 MB, against 22 MB for the server itself. Charging that to
+sharp, around 490 MB, against 20 MB for the server itself. Charging that to
 someone who only wants `list_tables` would be the wrong default. Without it,
 `semantic_search` still works by `row_id`; text search returns the install
-command rather than failing obscurely.
+command rather than failing obscurely. On Linux x64 the ONNX runtime's install
+script also downloads its CUDA libraries (a 236 MB package from NuGet), which
+text search never uses; set `ONNXRUNTIME_NODE_INSTALL=skip` to leave them out.
 
 The first text search downloads the model (~23 MB for the default) and takes
 about 25 seconds. After that it is cached in `LITEDB_EMBEDDING_CACHE`.
