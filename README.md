@@ -3,8 +3,8 @@
 A desktop database client for SQLite, PostgreSQL and MySQL that lets AI agents
 in without letting them loose. When Claude Code, Cursor or any MCP agent wants to
 change your data, LiteDB shows you the statement, the exact row count and the
-rows it changes, and nothing runs until you click **Approve**. Every change,
-an agent's or your own, can be undone from the audit log.
+rows it changes, and nothing runs until you click **Approve**. An agent's
+change, or your own, can be undone from the audit log.
 
 It is also an everyday client: a real SQL editor with Text to SQL, inline
 editing, saved connections, SSH tunnels and production tags.
@@ -52,6 +52,9 @@ scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket
 scoop install litedb/litedb
 ```
 
+No account and no telemetry: [Privacy](PRIVACY.md) lists every request the app
+makes and everything it keeps.
+
 ## Connect Claude Code in 30 seconds
 
 1. Open a database in LiteDB: drop a SQLite file on the window, or paste a
@@ -90,12 +93,13 @@ and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
 - **Approve in the app.** An agent's write waits in the LiteDB window with the
   exact row count and the rows it changes, even when the agent's app runs tools
   without asking.
-- **Undo any change.** Agents, Text to SQL, the editor, grid edits, imports and
-  new tables: what a change touches is saved before it runs, and Undo puts it
-  back without overwriting anything changed since. [What Undo covers](docs/write-safety.md#undo).
-- **Audit log** of every statement that ran, who or what wrote it, and who
-  approved it.
-- **Production tag**: the connection opens read-only for you and for agents,
+- **Undo, whoever made the change.** Agents, Text to SQL, the editor, grid
+  edits, imports and new tables: what a change touches is saved before it runs,
+  and Undo puts it back without overwriting anything changed since.
+  [What Undo covers](docs/write-safety.md#undo).
+- **Audit log** of every statement a model writes and every change you make by
+  hand, with who or what wrote it and who approved it.
+- **Production tag**: the connection starts read-only for you and for agents,
   with a red title bar.
 - **Built-in MCP server**: `LiteDB --mcp`, no Node needed. Agents follow the
   connection on screen and work through the app's own connection.
@@ -195,6 +199,8 @@ agent's write waits for a person.
   that only read or write chosen tables, column and time limits, and SQLite
   files
 - [Text to SQL](docs/text-to-sql.md) and its [benchmark](evals/README.md)
+- [Privacy](PRIVACY.md): every request the app makes, and what it keeps on your
+  machine
 - [Architecture](docs/architecture.md), [Contributing](CONTRIBUTING.md),
   [Roadmap](ROADMAP.md), [Changelog](CHANGELOG.md)
 
