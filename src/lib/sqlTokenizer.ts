@@ -270,18 +270,249 @@ export interface SplitStatement {
     tokens: SqlToken[];
 }
 
+const isWord = (token: SqlToken | undefined, ...words: string[]): boolean =>
+    token?.kind === 'word' && words.includes(token.value);
+
+const isPunct = (token: SqlToken | undefined, value: string): boolean =>
+    token?.kind === 'punct' && token.value === value;
+
+/**
+ * Index of the word naming what a CREATE makes or an ALTER changes, past what
+ * may come before it: OR REPLACE, TEMP, MySQL's DEFINER = user, MariaDB's
+ * AGGREGATE. TRIGGER in `CREATE TEMP TRIGGER t`, EVENT in `ALTER DEFINER =
+ * app EVENT e`. -1 when the statement at `at` is neither.
+ */
+export function objectAt(tokens: SqlToken[], at = 0): number {
+    if (!isWord(tokens[at], 'CREATE', 'ALTER')) return -1;
+    let i = at + 1;
+    if (isWord(tokens[i], 'OR') && isWord(tokens[i + 1], 'REPLACE')) i += 2;
+    if (isWord(tokens[i], 'TEMP', 'TEMPORARY')) i += 1;
+    // user, 'user'@'host', `user`@`host`, CURRENT_USER or CURRENT_USER().
+    if (isWord(tokens[i], 'DEFINER') && isPunct(tokens[i + 1], '=')) {
+        i += 3;
+        if (isPunct(tokens[i], '@')) i += 2;
+        if (isPunct(tokens[i], '(') && isPunct(tokens[i + 1], ')')) i += 2;
+    }
+    // MariaDB's CREATE AGGREGATE FUNCTION makes a function. Postgres's CREATE
+    // AGGREGATE name makes the aggregate itself.
+    if (isWord(tokens[i], 'AGGREGATE') && isWord(tokens[i + 1], 'FUNCTION')) i += 1;
+    return i;
+}
+
+/**
+ * Follows a statement whose body holds statements of its own, each ending in
+ * `;`, to tell a `;` inside the body from the one that ends the statement.
+ */
+interface BodyReader {
+    /** Whether a `;` here is inside the body. */
+    readonly inside: boolean;
+    /** Takes in the statement's next token, `tokens[i]`. */
+    read(tokens: SqlToken[], i: number): void;
+}
+
+/**
+ * A SQLite trigger: BEGIN, statements that each end in `;`, END. The body
+ * ends at the first END straight after a `;`, and the statement at the `;`
+ * after that, which is how SQLite's own sqlite3_complete() reads it. A CASE's
+ * END never follows a `;`, and SQLite lets `begin` and `end` name columns, so
+ * counting BEGINs and ENDs could carry the statement past where SQLite ends it.
+ *
+ * Before the BEGIN, a `;` still ends the statement. A SQLite trigger always
+ * reaches its BEGIN before any `;`, so this changes nothing there. A Postgres
+ * or MySQL trigger read without a dialect may have no BEGIN at all, and would
+ * otherwise run on to the end of the script, taking every statement after it.
+ */
+function sqliteTrigger(): BodyReader {
+    let begun = false;
+    let ended = false;
+    return {
+        get inside() {
+            return begun && !ended;
+        },
+        read(tokens, i) {
+            begun ||= isWord(tokens[i], 'BEGIN') && tokens[i].depth === 0;
+            ended = isWord(tokens[i], 'END') && isPunct(tokens[i - 1], ';');
+        },
+    };
+}
+
+/**
+ * A Postgres routine with a SQL-standard body: BEGIN ATOMIC, statements that
+ * each end in `;`, END. The body's END is the first straight after a `;`, or
+ * straight after BEGIN ATOMIC when the body is empty; a CASE's END follows an
+ * expression. One body cannot hold another, so a BEGIN ATOMIC inside it is a
+ * column and its alias, as in `SELECT begin atomic FROM t`. psql counts every
+ * BEGIN, CASE and END instead, and `SELECT 1 AS case` then keeps the
+ * statement going past the body, over whatever comes next, which the server
+ * would run as statements of their own. A dollar-quoted body is one string
+ * token and needs none of this.
+ */
+function postgresRoutine(): BodyReader {
+    let inside = false;
+    return {
+        get inside() {
+            return inside;
+        },
+        read(tokens, i) {
+            const token = tokens[i];
+            if (token.depth !== 0) return;
+            if (!inside) {
+                inside = isWord(token, 'BEGIN') && isWord(tokens[i + 1], 'ATOMIC');
+            } else if (isWord(token, 'END')) {
+                const empty = isWord(tokens[i - 1], 'ATOMIC') && isWord(tokens[i - 2], 'BEGIN');
+                if (isPunct(tokens[i - 1], ';') || empty) inside = false;
+            }
+        },
+    };
+}
+
+/** The word after END that names the block it closes. */
+const MYSQL_BLOCK_ENDS = new Set(['IF', 'CASE', 'LOOP', 'WHILE', 'REPEAT', 'FOR']);
+
+/**
+ * Words that put a `begin` where a column or table name goes, not a block:
+ * `SELECT begin FROM spans`, `ORDER BY begin`. None comes straight before a
+ * block, and no statement in a block starts with one of the words after.
+ */
+const MYSQL_NAME_BEFORE = new Set([
+    'SELECT', 'DISTINCT', 'FROM', 'JOIN', 'INTO', 'UPDATE', 'TABLE', 'WHERE', 'AND', 'OR', 'XOR',
+    'NOT', 'ON', 'BY', 'AS', 'WHEN', 'CASE', 'RETURN', 'HAVING', 'LIKE', 'BETWEEN',
+]);
+const MYSQL_NAME_AFTER = new Set([
+    'FROM', 'AS', 'AND', 'OR', 'XOR', 'IS', 'IN', 'LIKE', 'BETWEEN', 'DIV', 'MOD', 'REGEXP', 'RLIKE',
+    'WHERE', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'INTO', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'CROSS',
+    'NATURAL', 'UNION', 'THEN', 'ELSE', 'WHEN', 'ON', 'USING', 'COLLATE',
+]);
+
+/** IF that starts a statement: not IF(a, b, c), nor the IF EXISTS of DROP TABLE IF EXISTS t. */
+function startsIf(tokens: SqlToken[], i: number): boolean {
+    let j = i + 1;
+    if (isWord(tokens[j], 'NOT')) j += 1;
+    // IF NOT EXISTS (SELECT ...) THEN tests a subquery; IF NOT EXISTS t names
+    // a table, and MariaDB's ADD COLUMN IF NOT EXISTS (a INT) lists columns.
+    if (isWord(tokens[j], 'EXISTS')) {
+        const inner = tokens[j + 2];
+        return isPunct(tokens[j + 1], '(') && (isPunct(inner, '(') || isWord(inner, 'SELECT', 'WITH', 'VALUES', 'TABLE'));
+    }
+    const group = tokens[i + 1];
+    if (!isPunct(group, '(')) return true;
+    // A comma in the parentheses makes them arguments.
+    for (let k = i + 2; k < tokens.length && tokens[k].depth > group.depth; k++) {
+        if (tokens[k].depth === group.depth + 1 && isPunct(tokens[k], ',')) return false;
+    }
+    return true;
+}
+
+/**
+ * A MySQL or MariaDB stored program: a trigger, procedure, function or event
+ * being created, or an event being altered, whose body may be a block holding
+ * statements of its own. Blocks nest: BEGIN ... END, IF ... END IF, CASE ...
+ * END CASE, LOOP, WHILE, REPEAT and MariaDB's FOR with END LOOP, END WHILE,
+ * END REPEAT and END FOR, and a CASE expression with its plain END. The
+ * statement ends at a `;` with no block open.
+ *
+ * A plain END straight after a `;` closes a BEGIN, since every statement in a
+ * block ends in `;`. Anywhere else it ends a CASE expression, or it is a
+ * column named `end`. An END closes the nearest block of its kind along with
+ * anything still open inside it, so a block misread as opened cannot outlast
+ * the END of the block around it. A string the server would read as more
+ * than one statement is refused when it is run, in the app and by litedb-mcp.
+ */
+function mysqlProgram(): BodyReader {
+    const open: string[] = [];
+    const close = (kind: string) => {
+        const at = open.lastIndexOf(kind);
+        if (at !== -1) open.length = at;
+    };
+    return {
+        get inside() {
+            return open.length > 0;
+        },
+        read(tokens, i) {
+            const token = tokens[i];
+            if (token.kind !== 'word' || token.depth !== 0) return;
+            const before = tokens[i - 1];
+            const after = tokens[i + 1];
+            // NEW.end is a column, and the IF of END IF closes rather than opens.
+            if (isPunct(before, '.') || (isWord(before, 'END') && MYSQL_BLOCK_ENDS.has(token.value))) return;
+            switch (token.value) {
+                case 'END': {
+                    // BEGIN END, and MariaDB's BEGIN NOT ATOMIC END, are empty blocks.
+                    const empty = isWord(before, 'BEGIN', 'ATOMIC') && open[open.length - 1] === 'BEGIN';
+                    if (after?.kind === 'word' && MYSQL_BLOCK_ENDS.has(after.value)) close(after.value);
+                    else if (isPunct(before, ';') || empty) close('BEGIN');
+                    else if (open[open.length - 1] === 'CASE') open.pop();
+                    return;
+                }
+                case 'BEGIN': {
+                    // Beside punctuation it is a column: SET begin = 1, SELECT begin, end.
+                    const column =
+                        (before?.kind === 'word' && MYSQL_NAME_BEFORE.has(before.value)) ||
+                        (after?.kind === 'word' && MYSQL_NAME_AFTER.has(after.value)) ||
+                        (before?.kind === 'punct' && ![';', ':', ')'].includes(before.value)) ||
+                        (after?.kind === 'punct' && after.value !== '(');
+                    if (!column) open.push('BEGIN');
+                    return;
+                }
+                case 'IF':
+                    if (startsIf(tokens, i)) open.push('IF');
+                    return;
+                case 'REPEAT':
+                    // REPEAT('ab', 3) is the string function.
+                    if (!isPunct(after, '(')) open.push('REPEAT');
+                    return;
+                case 'FOR':
+                    // FOR i IN 1..3 DO; not FOR EACH ROW, FOR UPDATE or HANDLER FOR.
+                    if (isWord(tokens[i + 2], 'IN')) open.push('FOR');
+                    return;
+                case 'CASE':
+                case 'LOOP':
+                case 'WHILE':
+                    open.push(token.value);
+            }
+        },
+    };
+}
+
+/**
+ * The reader for a statement starting at `tokens[at]` whose body holds
+ * statements of its own, or null for any other statement: a BEGIN, END or
+ * COMMIT of its own is a transaction statement, and splits as one.
+ */
+function bodyReader(tokens: SqlToken[], at: number, dialect?: SqlDialect): BodyReader | null {
+    const object = tokens[objectAt(tokens, at)];
+    if (dialect === 'mysql') {
+        // ALTER EVENT ... DO can give an event a new body.
+        const programs = isWord(tokens[at], 'ALTER') ? ['EVENT'] : ['TRIGGER', 'PROCEDURE', 'FUNCTION', 'EVENT'];
+        return isWord(object, ...programs) ? mysqlProgram() : null;
+    }
+    if (dialect === 'postgres') {
+        return isWord(tokens[at], 'CREATE') && isWord(object, 'FUNCTION', 'PROCEDURE') ? postgresRoutine() : null;
+    }
+    // SQLite reads EXPLAIN [QUERY PLAN] CREATE TRIGGER as one statement too.
+    let i = at;
+    if (isWord(tokens[i], 'EXPLAIN')) i += isWord(tokens[i + 1], 'QUERY') && isWord(tokens[i + 2], 'PLAN') ? 3 : 1;
+    return isWord(tokens[i], 'CREATE') && isWord(tokens[objectAt(tokens, i)], 'TRIGGER') ? sqliteTrigger() : null;
+}
+
 /**
  * Split a script into statements on top-level semicolons.
  *
  * Replaces the naive `script.split(';')` the editor used, which split
  * `SELECT ';'` into two statements and would have handed the classifier
  * fragments to guess at.
+ *
+ * A trigger, stored routine or event whose body holds statements stays one
+ * statement, semicolons and all. Cut at the first, it reached the engine as
+ * an unfinished CREATE, followed by its body's statements run on their own.
  */
 export function splitStatements(script: string, how: SqlDialect | Reading = {}): SplitStatement[] {
     const tokens = tokenize(script, how);
+    const dialect = typeof how === 'string' ? how : how.dialect;
     const statements: SplitStatement[] = [];
 
     let current: SqlToken[] = [];
+    let body: BodyReader | null = null;
 
     const flush = (end: number): void => {
         if (current.length === 0) return;
@@ -291,11 +522,14 @@ export function splitStatements(script: string, how: SqlDialect | Reading = {}):
         current = [];
     };
 
-    for (const token of tokens) {
-        if (token.kind === 'punct' && token.value === ';' && token.depth === 0) {
+    for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        if (current.length === 0) body = bodyReader(tokens, i, dialect);
+        if (token.kind === 'punct' && token.value === ';' && token.depth === 0 && !body?.inside) {
             flush(token.start);
             continue;
         }
+        body?.read(tokens, i);
         current.push(token);
     }
     // A script ending in `;` leaves `current` empty, so this yields nothing,

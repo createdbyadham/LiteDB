@@ -834,6 +834,49 @@ async function main(): Promise<void> {
         rmSync(harness.dir, { recursive: true, force: true });
     }
 
+    // ------------------------------------------------ a trigger's body ---
+    process.stdout.write('\na trigger with a body\n');
+
+    approvals.reset();
+    harness = buildFixture();
+    config = configFor(harness, 'guarded');
+    db = await openDatabase(config);
+    ctx = nodeToolContext(db, config);
+    installAudit(harness.auditPath);
+
+    try {
+        // Two statements in the body, and a CASE with an END of its own. Cut
+        // at the first semicolon, the CREATE reached SQLite unfinished.
+        const trigger =
+            'CREATE TRIGGER order_placed AFTER INSERT ON orders BEGIN\n' +
+            "  UPDATE customers SET country = CASE WHEN new.total > 10 THEN 'big' ELSE 'small' END WHERE id = new.customer_id;\n" +
+            "  UPDATE orders SET status = 'placed' WHERE id = new.id;\n" +
+            'END';
+        const preview = await runQuery(ctx, `${trigger};\nINSERT INTO orders (id, customer_id, status, total) VALUES (5, 2, 'new', 30)`);
+        check(
+            'the trigger and the INSERT after it are two statements',
+            (preview.text.match(/^ {2}\d+\. /gm) ?? []).length === 2,
+            preview.text,
+        );
+        check('the preview says what the trigger does', preview.text.includes('creates the trigger order_placed, which runs each time it fires'));
+        check('nothing runs before approval', countRows(harness, 'sqlite_master', "type = 'trigger'") === 0);
+
+        const token = /token: ([0-9a-f-]{36})/.exec(preview.text)?.[1] ?? '';
+        const executed = await runApproved(ctx, token);
+        check(
+            'approval creates the trigger',
+            executed.text.startsWith('Executed.') && countRows(harness, 'sqlite_master', "type = 'trigger' AND name = 'order_placed'") === 1,
+            executed.text,
+        );
+        check(
+            'and the INSERT after it fires it',
+            countRows(harness, 'orders', "id = 5 AND status = 'placed'") === 1 && countRows(harness, 'customers', "id = 2 AND country = 'big'") === 1,
+        );
+    } finally {
+        await db.close();
+        rmSync(harness.dir, { recursive: true, force: true });
+    }
+
     // ------------------------------------------ approval in the window ---
     process.stdout.write('\napproval in the LiteDB window\n');
 

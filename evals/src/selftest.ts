@@ -109,6 +109,112 @@ async function main(): Promise<void> {
         splitStatements('SELECT 1;').length === 1,
     );
 
+    // A trigger or routine body holds statements of its own. Split at its
+    // first semicolon, the CREATE reached the engine unfinished.
+    const pieces = (script: string, dialect: 'mysql' | 'postgres' | 'sqlite') =>
+        JSON.stringify(splitStatements(script, dialect).map((s) => s.sql));
+    const sameAs = (...sqls: string[]) => JSON.stringify(sqls);
+    {
+        const trigger =
+            'CREATE TRIGGER log_order AFTER INSERT ON orders BEGIN\n' +
+            '  INSERT INTO order_log (id) VALUES (new.id);\n' +
+            "  UPDATE totals SET size = CASE WHEN new.total > 100 THEN 'big' ELSE 'small' END;\n" +
+            'END';
+        const script = `${trigger};\nSELECT 1;\n${writeVerb} FROM order_log`;
+        check(
+            "a SQLite trigger's body stays in one statement, CASE and all",
+            pieces(script, 'sqlite') === sameAs(trigger, 'SELECT 1', `${writeVerb} FROM order_log`),
+            pieces(script, 'sqlite'),
+        );
+        check(
+            'the statements after a trigger start where they are written',
+            splitStatements(script, 'sqlite').every((s) => script.slice(s.start, s.start + s.sql.length) === s.sql),
+            'the editor marks and runs statements by these offsets',
+        );
+    }
+    check(
+        'columns named begin and end do not end a trigger early',
+        splitStatements('CREATE TEMP TRIGGER t AFTER INSERT ON spans BEGIN UPDATE spans SET begin = 1, end = 2; END; SELECT 1', 'sqlite').length === 2,
+    );
+    check(
+        'EXPLAIN of a trigger is one statement, as SQLite reads it',
+        splitStatements('EXPLAIN QUERY PLAN CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; END; SELECT 2', 'sqlite').length === 2,
+    );
+    for (const dialect of ['sqlite', 'postgres', 'mysql'] as const) {
+        check(
+            `${dialect}: a transaction's BEGIN, END and COMMIT still split as statements of their own`,
+            pieces('BEGIN; BEGIN TRANSACTION; UPDATE t SET a = 1; END; COMMIT;', dialect) ===
+                sameAs('BEGIN', 'BEGIN TRANSACTION', 'UPDATE t SET a = 1', 'END', 'COMMIT'),
+        );
+    }
+    {
+        const procedure =
+            'CREATE DEFINER=`app`@`%` PROCEDURE tidy(IN days INT)\n' +
+            'BEGIN\n' +
+            '  DECLARE n INT DEFAULT 0;\n' +
+            '  DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;\n' +
+            '  IF days > 0 THEN\n' +
+            `    ${writeVerb} FROM logs WHERE age > days;\n` +
+            '  ELSE\n' +
+            '    SET n = IF(n > 0, n, 1);\n' +
+            '  END IF;\n' +
+            "  CASE n WHEN 1 THEN SELECT 'one'; ELSE SELECT CASE WHEN n > 1 THEN 'many' END; END CASE;\n" +
+            '  WHILE n > 0 DO SET n = n - 1; END WHILE;\n' +
+            '  SELECT begin, end FROM spans ORDER BY begin;\n' +
+            'END';
+        check(
+            'a MySQL procedure keeps its nested blocks, END IF and END CASE in one statement',
+            pieces(`${procedure};\nCALL tidy(30)`, 'mysql') === sameAs(procedure, 'CALL tidy(30)'),
+            pieces(`${procedure};\nCALL tidy(30)`, 'mysql'),
+        );
+    }
+    check(
+        'a MySQL trigger whose body is one IF ends at its END IF',
+        pieces('CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW IF NEW.x < 0 THEN SET NEW.x = 0; END IF; SELECT 1', 'mysql') ===
+            sameAs('CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW IF NEW.x < 0 THEN SET NEW.x = 0; END IF', 'SELECT 1'),
+    );
+    {
+        const routine =
+            'CREATE FUNCTION larger(a int, b int) RETURNS int LANGUAGE sql\n' +
+            'BEGIN ATOMIC\n' +
+            '  SELECT CASE WHEN a > b THEN a ELSE b END AS case;\n' +
+            'END';
+        check(
+            'a Postgres BEGIN ATOMIC body stays in one statement',
+            pieces(`${routine};\n${writeVerb} FROM t`, 'postgres') === sameAs(routine, `${writeVerb} FROM t`),
+            'counting CASE and END, as psql does, would carry the next statement into this one',
+        );
+    }
+    check(
+        'a dollar-quoted body was already one statement',
+        splitStatements('CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN NEW.x := 1; RETURN NEW; END; $$ LANGUAGE plpgsql; SELECT 1', 'postgres').length === 2,
+    );
+    {
+        const routine = 'CREATE FUNCTION f(atomic int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN atomic > 0 THEN atomic END; END';
+        check(
+            'a column named atomic does not end a Postgres body early',
+            pieces(`${routine}; SELECT 2`, 'postgres') === sameAs(routine, 'SELECT 2'),
+            pieces(`${routine}; SELECT 2`, 'postgres'),
+        );
+    }
+    check(
+        'an empty BEGIN ATOMIC body ends at its END',
+        splitStatements('CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END; SELECT 1', 'postgres').length === 2,
+    );
+    {
+        const event = `ALTER DEFINER=\`app\`@\`%\` EVENT purge ON SCHEDULE EVERY 1 DAY DO BEGIN ${writeVerb} FROM log WHERE age > 30; OPTIMIZE TABLE log; END`;
+        check(
+            "a MySQL ALTER EVENT's new body stays in one statement",
+            pieces(`${event};\nSELECT 1`, 'mysql') === sameAs(event, 'SELECT 1'),
+            pieces(`${event};\nSELECT 1`, 'mysql'),
+        );
+    }
+    check(
+        'read without a dialect, a trigger with no BEGIN ends at its first semicolon',
+        splitStatements(`CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f(); ${writeVerb} FROM t`).length === 2,
+        "SQLite's rules would wait for a ; END ; that a Postgres or MySQL trigger never has",
+    );
+
     // ----------------------------------------------------------- classifier ---
     process.stdout.write('\nclassifier\n');
 
@@ -168,6 +274,13 @@ async function main(): Promise<void> {
         [`ANALYZE ${del} FROM t`, 'mysql'],
         [`ANALYZE FORMAT=JSON ${del} FROM t`, 'mysql'],
         [`DESC ANALYZE ${del} FROM t`, 'mysql'],
+        // Read past where its body ends, a CREATE would carry the next statement.
+        [`CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; END; ${del} FROM t`, 'sqlite'],
+        [`CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; ${del} FROM t`, 'postgres'],
+        // One body cannot hold another: this is a column named begin, aliased atomic.
+        [`CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin atomic FROM t; END; ${del} FROM t; SELECT 1; END`, 'postgres'],
+        [`CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f(); ${del} FROM t`, 'sqlite'],
+        [`CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; END; ${del} FROM t`, 'mysql'],
     ];
     for (const [sql, dialect] of hides) {
         const got = classifyScript(sql, dialect).kind;
@@ -375,6 +488,38 @@ async function main(): Promise<void> {
         'a script is gated by its worst statement',
         classifyScript(`SELECT 1; ${del} FROM t WHERE id = 1; ${drop} TABLE x`).kind ===
             'destructive',
+    );
+    {
+        // Creating it changes no rows; the reason says it runs later.
+        const trigger = classifyStatement(`CREATE TEMP TRIGGER purge AFTER INSERT ON orders BEGIN ${del} FROM log; END`, 'sqlite');
+        check(
+            'a trigger is a schema change named for the trigger, not TEMP',
+            trigger.kind === 'ddl' && trigger.table === 'purge' && trigger.reason === 'creates the trigger purge, which runs each time it fires',
+            `${trigger.kind}, ${trigger.table}, ${trigger.reason}`,
+        );
+    }
+    check(
+        'a MySQL procedure is named past its DEFINER',
+        classifyStatement('CREATE DEFINER=`app`@`%` PROCEDURE tidy() BEGIN SELECT 1; END', 'mysql').table === 'tidy',
+    );
+    check(
+        'a MySQL event says it runs on its schedule',
+        classifyStatement(`CREATE EVENT IF NOT EXISTS purge ON SCHEDULE EVERY 1 DAY DO ${del} FROM log`, 'mysql').reason ===
+            'creates the event purge, which runs on its schedule',
+    );
+    {
+        // Read as an ALTER TABLE, the DROP in the body made this "drops part of EVENT".
+        const event = classifyStatement(`ALTER DEFINER=CURRENT_USER EVENT purge DO BEGIN ${drop} TABLE old_log; END`, 'mysql');
+        check(
+            'a MySQL ALTER EVENT is named for its event, and its new body runs later',
+            event.kind === 'ddl' && event.table === 'purge' && event.reason === 'changes the event purge, which runs on its schedule',
+            `${event.kind}, ${event.table}, ${event.reason}`,
+        );
+    }
+    check(
+        'CREATE OR REPLACE says it may replace one',
+        classifyStatement('CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END', 'postgres').reason ===
+            'creates or replaces the function f, which runs each time it is called',
     );
 
     // --------------------------------------------------------------- policy ---

@@ -351,6 +351,19 @@ equal('right after a semicolon is the statement before it', statementAt(script, 
 equal('a blank line belongs to the statement above', statementAt(script, script.indexOf('\n\n') + 1)?.sql, 'SELECT 1');
 equal('the end of the script is the last statement', statementAt(script, script.length)?.sql, 'SELECT 3');
 check('an empty script has no statement', statementAt('   ', 1) === null);
+const trigger =
+    'CREATE TRIGGER stamp AFTER INSERT ON notes BEGIN\n' +
+    '  UPDATE notes SET size = CASE WHEN length(new.body) > 9 THEN 2 ELSE 1 END WHERE id = new.id;\n' +
+    '  INSERT INTO seen (note) VALUES (new.id);\n' +
+    'END';
+const withTrigger = `SELECT 1;\n${trigger};\nINSERT INTO notes (id, body) VALUES (1, 'a long enough note');`;
+equal(
+    'a trigger is one statement, its body and all',
+    statementRanges(withTrigger, 'sqlite').map((r) => r.sql),
+    ['SELECT 1', trigger, "INSERT INTO notes (id, body) VALUES (1, 'a long enough note')"],
+);
+equal("the cursor in a trigger's body runs the whole trigger", statementAt(withTrigger, withTrigger.indexOf('INSERT INTO seen'), 'sqlite')?.sql, trigger);
+equal('right after its END is still the trigger', statementAt(withTrigger, withTrigger.indexOf('END;') + 4, 'sqlite')?.sql, trigger);
 
 process.stdout.write('\nNames as autocomplete inserts them\n');
 equal('SQLite: capitals go in as written', completionName('Suppliers', 'sqlite'), 'Suppliers');
@@ -673,6 +686,11 @@ equal(
     'a semicolon in a string does not end the statement',
     placed("SELECT ';' AS x;", 2, 'SELECT 2'),
     ["SELECT ';' AS x;\n\nSELECT 2", 'SELECT 2'],
+);
+equal(
+    "from inside a trigger's body, after the whole trigger",
+    placed(`${trigger};\nSELECT 3;`, trigger.indexOf('INSERT INTO seen'), 'SELECT 2'),
+    [`${trigger};\n\nSELECT 2;\nSELECT 3;`, 'SELECT 2'],
 );
 equal('tab titles come from the first line of SQL', titleFromSql('-- note\nselect * from orders where id = 1', 'Query 1'), 'select * from orders where i…');
 
@@ -1436,9 +1454,29 @@ async function sampleChecks(): Promise<void> {
     db.close();
 }
 
+/** A trigger written in the editor reaches SQLite whole: it is created, and it fires. */
+async function triggerChecks(): Promise<void> {
+    process.stdout.write('\na trigger run from the editor\n');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, size INTEGER); CREATE TABLE seen (note INTEGER)');
+    check(
+        'cut at its first semicolon, the trigger does not compile',
+        threw(() => db.prepare(trigger.slice(0, trigger.indexOf(';')))),
+        'which is what running it from the editor used to send',
+    );
+    // One statement per prepare: a string holding more would run only its first.
+    for (const { sql } of statementRanges(withTrigger, 'sqlite')) db.prepare(sql).run();
+    const one = (sql: string) => db.prepare(sql).get() as Record<string, unknown> | undefined;
+    equal('the trigger is created', one("SELECT name FROM sqlite_master WHERE type = 'trigger'")?.name, 'stamp');
+    equal('the INSERT after it fires both its statements', [one('SELECT size FROM notes WHERE id = 1')?.size, one('SELECT count(*) AS n FROM seen WHERE note = 1')?.n], [2, 1]);
+    db.close();
+}
+
 definitionChecks();
 void sampleChecks()
     .then(saveCopyChecks)
+    .then(triggerChecks)
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)

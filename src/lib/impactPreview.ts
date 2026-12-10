@@ -54,7 +54,8 @@ export interface ImpactEstimate {
  * The table name and predicate are spliced back in as the caller wrote them.
  * That is safe from statement injection for a structural reason, not a
  * hopeful one: both were extracted from a single statement produced by
- * `splitStatements`, which had already split on every top-level semicolon, so
+ * `splitStatements`, which splits on every top-level semicolon outside the
+ * body of a trigger, routine or event. An UPDATE or DELETE has no body, so
  * neither fragment can contain one. `guardReadOnly` then re-checks the result
  * before it is allowed to run.
  */

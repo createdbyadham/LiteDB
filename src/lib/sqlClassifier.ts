@@ -29,6 +29,7 @@
 import type { SqlDialect } from './schemaTypes';
 import {
     EXECUTABLE_COMMENT,
+    objectAt,
     OTHER_MYSQL_READINGS,
     splitStatements,
     tokenize,
@@ -123,6 +124,17 @@ const MYSQL_TARGET_SKIP = new Set([
 const DROP_OBJECTS = new Set([
     'TABLE', 'VIEW', 'INDEX', 'SCHEMA', 'DATABASE', 'TRIGGER', 'SEQUENCE',
     'FUNCTION', 'PROCEDURE', 'TYPE', 'EXTENSION', 'MATERIALIZED',
+]);
+
+/**
+ * What a CREATE makes that runs statements of its own later, and when. Making
+ * it changes no rows; what its body does happens each time it runs.
+ */
+const RUNS_LATER = new Map([
+    ['TRIGGER', 'each time it fires'],
+    ['FUNCTION', 'each time it is called'],
+    ['PROCEDURE', 'each time it is called'],
+    ['EVENT', 'on its schedule'],
 ]);
 
 /**
@@ -486,6 +498,23 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
         }
 
         case 'ALTER': {
+            // MySQL's ALTER EVENT may give the event a new body. Its statements
+            // run on the event's schedule, so a DROP among them is not this
+            // ALTER dropping part of a table. Postgres's ALTER EVENT TRIGGER
+            // is read like any other ALTER.
+            const objectIndex = objectAt(tokens);
+            const object = tokens[objectIndex];
+            const next = tokens[objectIndex + 1];
+            if (object?.kind === 'word' && object.value === 'EVENT' && !(next?.kind === 'word' && next.value === 'TRIGGER')) {
+                const event = extractTarget(trimmed, tokens, objectIndex, dialect);
+                return {
+                    ...base,
+                    kind: 'ddl',
+                    verb,
+                    table: event,
+                    reason: `changes ${event ? `the event ${event}` : 'an event'}, which runs ${RUNS_LATER.get('EVENT')}`,
+                };
+            }
             const table = extractTarget(trimmed, tokens, 0, dialect);
             // ALTER TABLE t DROP [COLUMN] c destroys that column's data. A
             // DROP that removes a constraint, a default, NOT NULL, a generated
@@ -528,7 +557,30 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
             };
         }
 
-        case 'CREATE':
+        case 'CREATE': {
+            // The name follows the object: TEMP, OR REPLACE or a MySQL DEFINER
+            // before it is not one.
+            const objectIndex = objectAt(tokens);
+            const table = extractTarget(trimmed, tokens, objectIndex, dialect);
+            const object = tokens[objectIndex]?.kind === 'word' ? tokens[objectIndex].value : '';
+            const next = tokens[objectIndex + 1];
+            // Postgres's CREATE EVENT TRIGGER makes a trigger, not a scheduled event.
+            const made = object === 'EVENT' && next?.kind === 'word' && next.value === 'TRIGGER' ? 'TRIGGER' : object;
+            const when = RUNS_LATER.get(made);
+            if (when) {
+                const replaces = tokens[1]?.kind === 'word' && tokens[1].value === 'OR';
+                const what = table ? `the ${made.toLowerCase()} ${table}` : `a ${made.toLowerCase()}`;
+                return {
+                    ...base,
+                    kind: 'ddl',
+                    verb,
+                    table,
+                    reason: `${replaces ? 'creates or replaces' : 'creates'} ${what}, which runs ${when}`,
+                };
+            }
+            return { ...base, kind: 'ddl', verb, table, reason: 'changes schema or permissions without removing rows' };
+        }
+
         case 'REINDEX':
         case 'COMMENT':
         case 'VACUUM':
