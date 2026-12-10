@@ -38,7 +38,8 @@ export interface ImpactEstimate {
     /**
      * True when `tableRows` is a probe, not a census: the table has at least
      * that many rows. The dialog must say "200+" rather than treat the
-     * number as exact, and must not conclude "every row" from it.
+     * number as exact, leave it out once the count reaches it (`tableTotal`),
+     * and must not conclude "every row" from it.
      */
     tableRowsCapped: boolean;
     /** Plan text for the dialog's detail view. */
@@ -300,6 +301,20 @@ export async function previewStatement(
 /** `4812` as `4,812` on any machine, as the agent is told it, so the card and its reply read the same. */
 const formatRows = (n: number): string => n.toLocaleString('en-US');
 
+/**
+ * The table size a count of `rows` is read against, as in "12 of 4,210", or
+ * null for a count that stands alone.
+ *
+ * A probed size is only a floor. "12 of 200+" says something about the
+ * table; "1,204 of 200+" only says the probe stopped before the count did,
+ * so a count that reaches it stands alone, as does one in a table that is
+ * empty or was not measured.
+ */
+export function tableTotal(rows: number, tableRows: number | null, capped: boolean): number | null {
+    if (tableRows === null || tableRows <= 0) return null;
+    return capped && rows >= tableRows ? null : tableRows;
+}
+
 /** What an impact line is made of, from an editor preview or an agent's request. */
 export interface ImpactCounts {
     /** Rows it changes, counted exactly. Null when they were not counted. */
@@ -321,21 +336,22 @@ export interface AffectedLine {
  * The approval cards' line under a write: "Affects 12 of 4,210 rows in
  * orders", or "Affects every row of 200+ rows" for one with no WHERE. Null
  * when there is neither, for the card to fall back on the planner's estimate
- * or say why it has no number.
+ * or say why it has no number. A count past a probed size stands alone,
+ * "Affects 1,204 rows in orders" (`tableTotal`).
  */
 export function affectedLine({ rows, tableRows, tableRowsCapped: capped, unbounded, table }: ImpactCounts): AffectedLine | null {
     const where = table ? ` in ${table}` : '';
-    const of =
-        tableRows !== null && tableRows > 0
-            ? ` of ${formatRows(tableRows)}${capped ? '+' : ''} ${tableRows === 1 && !capped ? 'row' : 'rows'}`
-            : '';
+    const size = (n: number) => `${formatRows(n)}${capped ? '+' : ''} ${n === 1 && !capped ? 'row' : 'rows'}`;
     if (rows === null) {
         // No WHERE, so every row. Said without a number: a probe that stopped
         // short is not a count.
-        return unbounded && tableRows !== null ? { text: `Affects every row${of}${where}`, everyRow: true } : null;
+        if (!unbounded || tableRows === null) return null;
+        return { text: `Affects every row${tableRows > 0 ? ` of ${size(tableRows)}` : ''}${where}`, everyRow: true };
     }
-    const everyRow = unbounded || (tableRows !== null && !capped && tableRows > 0 && rows >= tableRows);
-    return { text: `Affects ${formatRows(rows)}${of}${where}${everyRow ? ', every row in the table' : ''}`, everyRow };
+    const total = tableTotal(rows, tableRows, capped);
+    const counted = total === null ? `${formatRows(rows)} ${rows === 1 ? 'row' : 'rows'}` : `${formatRows(rows)} of ${size(total)}`;
+    const everyRow = unbounded || (total !== null && !capped && rows >= total);
+    return { text: `Affects ${counted}${where}${everyRow ? ', every row in the table' : ''}`, everyRow };
 }
 
 /**

@@ -27,10 +27,10 @@
 import { z } from 'zod';
 import {
     previewStatement,
+    tableTotal,
     type ImpactEstimate,
     type PreviewRunner,
 } from '../../../src/lib/impactPreview';
-import { ROW_PROBE_LIMIT } from '../../../src/lib/schemaSamples';
 import type { StatementClassification } from '../../../src/lib/sqlClassifier';
 import { evaluateScript, type GateDecision } from '../../../src/lib/sqlPolicy';
 import type { AppAnswer } from '../approvalRequest';
@@ -86,9 +86,10 @@ function describeImpact(estimate: ImpactEstimate): string {
         let total = '';
         if (estimate.tableRows !== null) {
             const where = estimate.statement.table ? ` in ${estimate.statement.table}` : '';
-            total = estimate.tableRowsCapped
-                ? ` of at least ${formatCount(ROW_PROBE_LIMIT - 1)}${where}`
-                : ` of ${formatCount(estimate.tableRows)}${where}`;
+            // A count that reaches the probe stands alone, as on the card in the window.
+            const size = tableTotal(estimate.exactRows, estimate.tableRows, estimate.tableRowsCapped);
+            const of = size === null ? '' : ` of ${estimate.tableRowsCapped ? 'at least ' : ''}${formatCount(size)}`;
+            total = `${of}${where}`;
         }
         const everyRow =
             estimate.tableRows !== null &&

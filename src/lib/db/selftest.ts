@@ -520,10 +520,16 @@ process.stdout.write('\nWhat an approval says a write affects\n');
     equal('all of a counted table, in red', affects(4, 4, false, 'orders'), { text: 'Affects 4 of 4 rows in orders, every row in the table', everyRow: true });
     equal('a table of one row', affects(1, 1, false)?.text, 'Affects 1 of 1 row in users, every row in the table');
     equal('a count under the probed size', affects(12, 200, true), { text: 'Affects 12 of 200+ rows in users', everyRow: false });
-    equal('a count that reaches the probed size is read against it', affects(200, 200, true)?.text, 'Affects 200 of 200+ rows in users');
-    equal('so is a count past it', affects(1204, 200, true), { text: 'Affects 1,204 of 200+ rows in users', everyRow: false });
-    equal('the SQL editor leaves the table out', affects(1204, 200, true, null)?.text, 'Affects 1,204 of 200+ rows');
-    equal('a count with no size has no noun', affects(3, null, false)?.text, 'Affects 3 in users');
+    equal('...up to one short of it', affects(199, 200, true)?.text, 'Affects 199 of 200+ rows in users');
+    // "1,204 of 200+" would only say the probe stopped first.
+    equal('a count that reaches the probed size stands alone', affects(200, 200, true)?.text, 'Affects 200 rows in users');
+    equal('so does a count past it, and not in red', affects(1204, 200, true), { text: 'Affects 1,204 rows in users', everyRow: false });
+    equal('the SQL editor leaves the table out', affects(1204, 200, true, null)?.text, 'Affects 1,204 rows');
+    equal('a count with no size to read it against', [affects(3, null, false)?.text, affects(1, null, false)?.text], [
+        'Affects 3 rows in users',
+        'Affects 1 row in users',
+    ]);
+    equal('...or an empty table', affects(0, 0, false), { text: 'Affects 0 rows in users', everyRow: false });
     equal('no WHERE on a big table', affects(null, 200, true, 'users', true), { text: 'Affects every row of 200+ rows in users', everyRow: true });
     check('rows not counted: the card falls back on the estimate', affects(null, 200, true) === null && affects(null, null, false) === null);
 }

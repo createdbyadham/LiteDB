@@ -908,8 +908,8 @@ async function main(): Promise<void> {
         );
         const most = await runQuery(ctx, 'DELETE FROM events WHERE id <= 1204');
         check(
-            'so is a count past it',
-            affects(most.text) === 'affects: 1,204 rows of at least 200 in events',
+            'a count past it stands alone',
+            affects(most.text) === 'affects: 1,204 rows in events',
             affects(most.text),
         );
 
@@ -923,7 +923,7 @@ async function main(): Promise<void> {
             unbounded: statement.unbounded,
             table: statement.table,
         })?.text;
-        check('the window shows it the same way', card === 'Affects 1,204 of 200+ rows in events', card);
+        check('the window shows it the same way', card === 'Affects 1,204 rows in events', card);
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });

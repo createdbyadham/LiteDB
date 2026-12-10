@@ -99,8 +99,10 @@ better one: how many rows, out of how many.
 - **The total it is measured against is probed, not counted.** `12 of 200+ rows`
   means the table holds at least 200. The probe stops there, because a plain
   `COUNT(*)` on a large table is a full scan and the dialog would sit waiting
-  on it. A capped total is never promoted to an exact one: an unbounded
-  `DELETE` reports "affects every row", not a number the probe never reached.
+  on it. A count that reaches the probe stands alone, `1,204 rows`: "1,204 of
+  200+" would only say the probe stopped first. A capped total is never
+  promoted to an exact one: an unbounded `DELETE` reports "affects every row",
+  not a number the probe never reached.
 - **Everything else gets the planner's estimate**, via `EXPLAIN`, never
   `EXPLAIN ANALYZE`, for the reason above.
 - **What you approve is what runs.** When the rows were counted exactly, the
