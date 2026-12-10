@@ -19,6 +19,7 @@ import {
     type ApprovalAnswer,
     type ApprovalRequest,
 } from './agentApproval';
+import type { SqlDialect } from './schemaTypes';
 
 const POLL_MS = 700;
 const SETTING_KEY = 'litedb-approve-agent-writes';
@@ -41,26 +42,46 @@ export function setApproveInApp(on: boolean): void {
     window.dispatchEvent(new CustomEvent('agentApprovalSettingChanged'));
 }
 
-// Named when the switch covered Postgres alone. It covers MySQL now, and the
-// key stays so a choice made then still holds.
-const SHARE_PASSWORD_KEY = 'litedb-share-postgres-password';
+const SHARE_PASSWORD_KEY = 'litedb-share-server-password';
+// Until 2.10.0 the switch covered Postgres alone and was kept under this key.
+// A yes given then still shares Postgres passwords, and nothing more: it was
+// never a yes for MySQL.
+const POSTGRES_ONLY_KEY = 'litedb-share-postgres-password';
+
+function stored(key: string): string | null {
+    try {
+        return localStorage.getItem(key);
+    } catch {
+        return null;
+    }
+}
 
 /**
- * Whether the handoff carries the Postgres or MySQL password, for the npm
- * server. Off unless turned on in Settings → Agents: `LiteDB --mcp` does not
- * need it.
+ * Whether the switch in Settings → Agents is on: the handoff then carries the
+ * Postgres or MySQL password, for the npm server. Off unless turned on:
+ * `LiteDB --mcp` does not need it.
  */
 export function sharePasswordEnabled(): boolean {
-    try {
-        return localStorage.getItem(SHARE_PASSWORD_KEY) === 'on';
-    } catch {
-        return false;
-    }
+    return stored(SHARE_PASSWORD_KEY) === 'on';
+}
+
+/** Whether Postgres passwords are shared only because of the earlier, Postgres-only switch. */
+export function sharesPostgresFromEarlierChoice(): boolean {
+    return stored(SHARE_PASSWORD_KEY) === null && stored(POSTGRES_ONLY_KEY) === 'on';
+}
+
+/** Whether the handoff for a `dialect` connection carries its password. */
+export function sharePasswordFor(dialect: SqlDialect): boolean {
+    if (dialect === 'sqlite') return false;
+    const choice = stored(SHARE_PASSWORD_KEY);
+    if (choice !== null) return choice === 'on';
+    return dialect === 'postgres' && stored(POSTGRES_ONLY_KEY) === 'on';
 }
 
 export function setSharePassword(on: boolean): void {
     try {
         localStorage.setItem(SHARE_PASSWORD_KEY, on ? 'on' : 'off');
+        localStorage.removeItem(POSTGRES_ONLY_KEY);
     } catch {
         // Private mode: the switch lasts for this session only.
     }

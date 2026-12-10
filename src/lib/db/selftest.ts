@@ -54,6 +54,7 @@ import {
     type Author,
 } from '../authorship';
 import { addWritten, authorship, changesOf, writtenSpans } from '../../components/SqlEditor/authorshipField';
+import { setSharePassword, sharePasswordEnabled, sharePasswordFor, sharesPostgresFromEarlierChoice } from '../agentApprovals';
 import { parseLog, setAuditSink } from '../auditLog';
 import { mysqlTarget, postgresTarget, serverHandoff } from '../mcpHandoff';
 import { isSettingsShortcut } from '../commands';
@@ -1870,7 +1871,38 @@ async function auditAuthorChecks(): Promise<void> {
     }
 }
 
+function sharePasswordChecks(): void {
+    process.stdout.write('\nThe password switch covers only what it was turned on for\n');
+    const store = new Map<string, string>();
+    const g = globalThis as { localStorage?: unknown; window?: unknown };
+    const saved = { localStorage: g.localStorage, window: g.window };
+    g.localStorage = {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+        removeItem: (k: string) => void store.delete(k),
+    };
+    g.window ??= { dispatchEvent: () => true };
+    try {
+        const shared = () => (['sqlite', 'postgres', 'mysql'] as const).filter(sharePasswordFor);
+        equal('off unless turned on', shared(), []);
+        store.set('litedb-share-postgres-password', 'on');
+        equal('the earlier Postgres-only yes shares Postgres alone', shared(), ['postgres']);
+        check('the switch shows off for it, with a note', !sharePasswordEnabled() && sharesPostgresFromEarlierChoice());
+        setSharePassword(true);
+        equal('turned on, it covers Postgres and MySQL', shared(), ['postgres', 'mysql']);
+        check('and replaces the earlier choice', !store.has('litedb-share-postgres-password') && !sharesPostgresFromEarlierChoice());
+        setSharePassword(false);
+        equal('turned off, nothing is shared', shared(), []);
+        store.set('litedb-share-postgres-password', 'on');
+        equal('an explicit off wins over the earlier yes', shared(), []);
+    } finally {
+        g.localStorage = saved.localStorage;
+        g.window = saved.window;
+    }
+}
+
 definitionChecks();
+sharePasswordChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)

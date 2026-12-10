@@ -18,7 +18,7 @@ import {
     type AuditEntry,
     type AuditOutcome,
 } from './auditLog';
-import { approveInAppEnabled, sharePasswordEnabled } from './agentApprovals';
+import { approveInAppEnabled, sharePasswordFor } from './agentApprovals';
 import { DIRECT_WRITES_CHANGED, directWritesFor } from './agentDirectWrites';
 import { clearHandoff, writeActiveHandoff, type HandoffServer } from './mcpHandoff';
 import type { SqlDialect } from './schemaTypes';
@@ -133,7 +133,7 @@ function advertise(connection: ActiveConnection, policy: SafetyPolicy): void {
     void writeActiveHandoff(connection, policy, {
         approveInApp: approveInAppEnabled(),
         directWrites: directWritesFor(connection.id, connection.production),
-        sharePassword: sharePasswordEnabled(),
+        sharePassword: sharePasswordFor(connection.dialect),
     });
 }
 

@@ -9,7 +9,13 @@ import { clampDirectLimit, DEFAULT_DIRECT_LIMIT, MAX_DIRECT_LIMIT } from '@/lib/
 import type { ActiveConnection } from '@/lib/queryGate';
 import { useToast } from '@/hooks/use-toast';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
-import { approveInAppEnabled, setApproveInApp, setSharePassword, sharePasswordEnabled } from '@/lib/agentApprovals';
+import {
+    approveInAppEnabled,
+    setApproveInApp,
+    setSharePassword,
+    sharePasswordEnabled,
+    sharesPostgresFromEarlierChoice,
+} from '@/lib/agentApprovals';
 import { installClaudeDesktopMcp } from '@/lib/claudeDesktopMcp';
 import { mcpPolicyFromApp, SHARE_PASSWORD_SETTING } from '@/lib/mcpHandoff';
 import {
@@ -166,6 +172,7 @@ export function AgentsPanel() {
     const [installing, setInstalling] = useState(false);
     const [approveInApp, setApproveInAppState] = useState(approveInAppEnabled);
     const [sharePassword, setSharePasswordState] = useState(sharePasswordEnabled);
+    const [postgresOnly, setPostgresOnly] = useState(sharesPostgresFromEarlierChoice);
     // The npm package until the app says where it is installed.
     const [entry, setEntry] = useState<ServerEntry>(npxServerEntry);
     const agentPolicy = mcpPolicyFromApp(policy);
@@ -254,6 +261,7 @@ export function AgentsPanel() {
                     onCheckedChange={(on) => {
                         setSharePassword(on);
                         setSharePasswordState(on);
+                        setPostgresOnly(false);
                     }}
                     className="mt-0.5"
                     aria-label={SHARE_PASSWORD_SETTING}
@@ -267,6 +275,12 @@ export function AgentsPanel() {
                         <code className="font-mono">mcp-handoff.json</code> in its data folder until you
                         disconnect. <code className="font-mono">LiteDB --mcp</code> works without it.
                     </span>
+                    {postgresOnly && (
+                        <span className="block text-xs text-muted-foreground leading-relaxed">
+                            Postgres passwords are shared from when this switch covered Postgres
+                            alone. MySQL and MariaDB passwords are not, until you turn it on.
+                        </span>
+                    )}
                 </span>
             </label>
 
