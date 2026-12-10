@@ -25,6 +25,7 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "homepage": "https://github.com/createdbyadham/LiteDB",
     "icon": [
       "icons/256x256.png",
       "icons/32x32.png",
@@ -32,7 +33,12 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "copyright": "Copyright (c) 2025 Adham Ehab. MIT License.",
+    "license": "MIT",
+    "category": "DeveloperTool",
+    "shortDescription": "Database client where an AI agent's writes wait for your approval",
+    "longDescription": "LiteDB desktop is a database client for SQLite, PostgreSQL, MySQL and MariaDB. When an AI agent wants to change your data, LiteDB shows the statement and the exact rows it would change, and by default nothing runs until you approve it. Most changes, an agent's or your own, can be undone from the audit log. It is also an everyday client, with a SQL editor, Text to SQL, inline editing, saved connections and SSH tunnels."
   },
   "plugins": {
     "updater": {
