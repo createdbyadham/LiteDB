@@ -5,7 +5,7 @@
   "description": "SQLite, PostgreSQL and MySQL for agents: writes are previewed and held for approval.",
   "websiteUrl": "https://github.com/createdbyadham/LiteDB/blob/main/docs/mcp.md",
   "icons": [
-    { "src": "https://raw.githubusercontent.com/createdbyadham/LiteDB/main/src-tauri/icons/icon.png", "mimeType": "image/png", "sizes": ["256x256"] }
+    { "src": "https://raw.githubusercontent.com/createdbyadham/LiteDB/main/src-tauri/icons/256x256.png", "mimeType": "image/png", "sizes": ["256x256"] }
   ],
   "repository": { "url": "https://github.com/createdbyadham/LiteDB", "source": "github", "subfolder": "mcp" },
   "version": "0.2.0",
