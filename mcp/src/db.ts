@@ -231,10 +231,22 @@ class PostgresDatabase extends PostgresCatalog {
         super();
     }
 
+    /**
+     * One statement, on the extended protocol, which the server refuses for
+     * more than one. The simple protocol runs every statement in the string:
+     * with standard_conforming_strings off, a backslash can end a string
+     * where LiteDB read it going on, and a COMMIT hidden after it would end
+     * the READ ONLY transaction below with a write still to come. Values
+     * still arrive as text.
+     */
+    private one(sql: string): Promise<any> {
+        return this.client.query({ text: sql, rowMode: 'array', queryMode: 'extended' });
+    }
+
     async read(sql: string): Promise<QueryResult> {
         await this.client.query('BEGIN READ ONLY');
         try {
-            const res = await this.client.query({ text: sql, rowMode: 'array' });
+            const res = await this.one(sql);
             return {
                 columns: ((res.fields ?? []) as any[]).map((f) => String(f.name)),
                 rows: (res.rows ?? []) as unknown[][],
@@ -251,7 +263,7 @@ class PostgresDatabase extends PostgresCatalog {
         if (!this.writable) throw new ReadOnlyServerError(this.source);
         // A write may have been a CREATE or DROP.
         this.tables = null;
-        const res = await this.client.query({ text: sql, rowMode: 'array' });
+        const res = await this.one(sql);
         const fields = (res.fields ?? []) as any[];
         return {
             columns: fields.map((f) => String(f.name)),

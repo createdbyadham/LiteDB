@@ -15,7 +15,7 @@ Not by their leading keyword:
 | Kind | Meaning |
 | --- | --- |
 | `read` | returns rows, changes nothing |
-| `session` | transaction control, `SET`, `PRAGMA` writes |
+| `session` | transaction control, `SET`, a query that calls `set_config()`, `PRAGMA` writes, and any `PRAGMA` not known to only read |
 | `ddl` | creates or alters a schema object without destroying data |
 | `write` | changes rows, bounded by a predicate |
 | `destructive` | unbounded row change, or removal of an object |

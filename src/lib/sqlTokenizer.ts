@@ -31,6 +31,11 @@ export interface Reading {
      * MySQL, where the server's sql_mode decides what a backslash does in
      * quotes: escapes in both kinds (the default), in single quotes only
      * (ANSI_QUOTES), or in neither (NO_BACKSLASH_ESCAPES).
+     *
+     * Postgres, where standard_conforming_strings decides it for a plain
+     * '...' string: left out, only an E'...' string takes backslash escapes,
+     * as with the setting on (the default); 'single' or 'both', a plain
+     * string takes them too, as with it off.
      */
     backslash?: 'both' | 'single' | 'none';
 }
@@ -40,6 +45,12 @@ export const OTHER_MYSQL_READINGS: readonly Reading[] = [
     { dialect: 'mysql', backslash: 'single' },
     { dialect: 'mysql', backslash: 'none' },
 ];
+
+/**
+ * Postgres with standard_conforming_strings off, which a role, a database,
+ * the server or the session can set: a backslash escapes in every string.
+ */
+export const OTHER_POSTGRES_READINGS: readonly Reading[] = [{ dialect: 'postgres', backslash: 'single' }];
 
 /** Stands for a MySQL executable comment, whose contents the server may run. */
 export const EXECUTABLE_COMMENT = '/*!';
@@ -68,6 +79,8 @@ export interface SqlToken {
     depth: number;
     start: number;
     end: number;
+    /** A string that runs to the end of the text without its closing quote. */
+    unterminated?: true;
 }
 
 // Every engine takes any character past ASCII as part of a name, a no-break
@@ -172,7 +185,7 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
                 const tag = opener[0];
                 const close = sql.indexOf(tag, i + tag.length);
                 const end = close === -1 ? n : close + tag.length;
-                tokens.push({ value: sql.slice(i, end), kind: 'string', depth, start: i, end });
+                tokens.push({ value: sql.slice(i, end), kind: 'string', depth, start: i, end, ...(close === -1 ? { unterminated: true } : {}) });
                 i = end;
                 continue;
             }
@@ -191,14 +204,18 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
 
         // 'string literal', with '' as the escape. A backslash escapes too in
         // MySQL, whose "double quotes" are strings as well, and in a Postgres
-        // E'string'.
+        // E'string', or any Postgres string read as with
+        // standard_conforming_strings off.
         if (ch === "'" || (mysql && ch === '"')) {
             const start = i;
             const before = tokens[tokens.length - 1];
             const eString =
                 postgres && before?.kind === 'word' && before.value === 'E' && before.end === start;
             const slash =
-                eString || (mysql && (escapes === 'both' || (escapes === 'single' && ch === "'")));
+                eString ||
+                (mysql && (escapes === 'both' || (escapes === 'single' && ch === "'"))) ||
+                (postgres && (reading.backslash === 'both' || reading.backslash === 'single'));
+            let closed = false;
             i++;
             while (i < n) {
                 if (slash && sql[i] === '\\') {
@@ -218,12 +235,13 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
                         continue;
                     }
                     i++;
+                    closed = true;
                     break;
                 }
                 i++;
             }
             i = Math.min(i, n);
-            tokens.push({ value: sql.slice(start, i), kind: 'string', depth, start, end: i });
+            tokens.push({ value: sql.slice(start, i), kind: 'string', depth, start, end: i, ...(closed ? {} : { unterminated: true }) });
             continue;
         }
 

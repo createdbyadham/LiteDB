@@ -1696,6 +1696,7 @@ async function main(): Promise<void> {
     await embeddingChecks();
     await mysqlChecks();
     await mysqlHandoffChecks();
+    await postgresChecks();
 
     process.stdout.write('\n');
     process.stdout.write(failures === 0 ? 'self-test passed\n' : `self-test FAILED (${failures})\n`);
@@ -1756,6 +1757,73 @@ async function embeddingChecks(): Promise<void> {
         console.error = error;
         console.warn = warn;
         rmSync(cache, { recursive: true, force: true });
+    }
+}
+
+/**
+ * A Postgres server, when one is named:
+ * `EVAL_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/db npm run mcp:selftest`.
+ *
+ * With standard_conforming_strings off, `'a\''` ends at its third quote, so
+ * text LiteDB reads as one SELECT can hold a COMMIT and a DELETE. Each string
+ * reaches the server on the extended protocol, which refuses more than one
+ * statement, and the gate holds both the text and set_config() for approval.
+ */
+async function postgresChecks(): Promise<void> {
+    const url = process.env.EVAL_POSTGRES_URL;
+    process.stdout.write('\nPostgres\n');
+    if (!url) {
+        process.stdout.write('  skip set EVAL_POSTGRES_URL to run these against a server\n');
+        return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'litedb-pg-'));
+    const auditPath = join(dir, 'audit', 'sql-audit.jsonl');
+    installAudit(auditPath);
+    // As on a server, database or role where the setting is off.
+    const off = `${url}${url.includes('?') ? '&' : '?'}options=-c%20standard_conforming_strings%3Doff`;
+    const table = `litedb_scs_${process.pid}_${Date.now()}`;
+    const guarded = loadConfig({ LITEDB_DATABASE_URL: url, LITEDB_POLICY: 'guarded', LITEDB_AUDIT_PATH: auditPath });
+    const admin = await openDatabase({ ...guarded, policy: 'unrestricted' });
+    const offAdmin = await openDatabase({ ...guarded, target: off, policy: 'unrestricted' });
+    const offGuarded = await openDatabase({ ...guarded, target: off });
+    const onGuarded = await openDatabase(guarded);
+    const rows = async () => Number((await admin.read(`SELECT count(*) FROM ${table}`)).rows[0]?.[0]);
+    const setting = async (db: Database) => String((await db.read('SHOW standard_conforming_strings')).rows[0]?.[0]);
+    try {
+        await admin.write(`CREATE TABLE ${table} (id int)`);
+        await admin.write(`INSERT INTO ${table} VALUES (1), (2)`);
+        check('the connection reads with standard_conforming_strings off', (await setting(offGuarded)) === 'off');
+
+        const committed = `SELECT 'a\\'' ; COMMIT; DELETE FROM ${table}; --'`;
+        const read = await offGuarded.read(committed).then(() => 'ran', (e: unknown) => String(e));
+        check('read() refuses a string the server reads as several statements', read !== 'ran' && (await rows()) === 2, `${read}, ${await rows()} rows left`);
+        const write = await offAdmin.write(`SELECT 'a\\'' ; DELETE FROM ${table}; --'`).then(() => 'ran', (e: unknown) => String(e));
+        check('write() refuses one too', write !== 'ran' && (await rows()) === 2, `${write}, ${await rows()} rows left`);
+
+        const offCtx = nodeToolContext(offGuarded, { ...guarded, target: off });
+        const held = await runQuery(offCtx, committed);
+        check('the gate holds that text for approval rather than reading it', /APPROVAL REQUIRED/.test(held.text) && (await rows()) === 2, held.text);
+
+        const onCtx = nodeToolContext(onGuarded, guarded);
+        const config = await runQuery(onCtx, "SELECT set_config('standard_conforming_strings', 'off', false)");
+        check(
+            'set_config() is held for approval, not run as a read',
+            /APPROVAL REQUIRED/.test(config.text) && (await setting(onGuarded)) === 'on',
+            config.text,
+        );
+
+        const semicolon = await onGuarded.read("SELECT 'a;b', E'c\\\\d'");
+        check('one statement with a semicolon and a backslash still reads', semicolon.rows[0]?.[0] === 'a;b' && semicolon.rows[0]?.[1] === 'c\\d', JSON.stringify(semicolon.rows));
+        const vacuum = await admin.write(`VACUUM ${table}`).then(() => 'ok', (e: unknown) => String(e));
+        check('VACUUM, which no transaction may hold, still runs', vacuum === 'ok', vacuum);
+        await admin.writeAll([`INSERT INTO ${table} VALUES (3)`, `DELETE FROM ${table} WHERE id = 3`]);
+        check('writeAll still runs statements in one transaction', (await rows()) === 2);
+    } catch (error) {
+        check('the Postgres checks ran to the end', false, error instanceof Error ? error.message : String(error));
+    } finally {
+        await admin.write(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+        for (const db of [admin, offAdmin, offGuarded, onGuarded]) await db.close().catch(() => undefined);
+        rmSync(dir, { recursive: true, force: true });
     }
 }
 

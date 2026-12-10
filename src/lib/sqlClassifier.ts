@@ -33,6 +33,7 @@ import {
     EXECUTABLE_COMMENT,
     objectAt,
     OTHER_MYSQL_READINGS,
+    OTHER_POSTGRES_READINGS,
     splitStatements,
     tokenize,
     type Reading,
@@ -168,6 +169,57 @@ const PRAGMA_ARGUMENT_READS = new Set([
 ]);
 
 /**
+ * SQLite pragmas that only report a value when given none. Others change the
+ * file with no value at all: optimize can write sqlite_stat1,
+ * incremental_vacuum frees pages, wal_checkpoint moves the log into the
+ * database. A pragma not listed, one SQLite added later included, is not
+ * trusted to read.
+ */
+const PRAGMA_BARE_READS = new Set([
+    'ANALYSIS_LIMIT', 'APPLICATION_ID', 'AUTO_VACUUM', 'AUTOMATIC_INDEX', 'BUSY_TIMEOUT', 'CACHE_SIZE',
+    'CACHE_SPILL', 'CELL_SIZE_CHECK', 'CHECKPOINT_FULLFSYNC', 'COLLATION_LIST', 'COMPILE_OPTIONS',
+    'COUNT_CHANGES', 'DATA_STORE_DIRECTORY', 'DATA_VERSION', 'DATABASE_LIST', 'DEFAULT_CACHE_SIZE',
+    'DEFER_FOREIGN_KEYS', 'EMPTY_RESULT_CALLBACKS', 'ENCODING', 'FOREIGN_KEY_CHECK', 'FOREIGN_KEYS',
+    'FREELIST_COUNT', 'FULL_COLUMN_NAMES', 'FULLFSYNC', 'FUNCTION_LIST', 'HARD_HEAP_LIMIT',
+    'IGNORE_CHECK_CONSTRAINTS', 'INTEGRITY_CHECK', 'JOURNAL_MODE', 'JOURNAL_SIZE_LIMIT',
+    'LEGACY_ALTER_TABLE', 'LEGACY_FILE_FORMAT', 'LOCKING_MODE', 'MAX_PAGE_COUNT', 'MMAP_SIZE',
+    'MODULE_LIST', 'PAGE_COUNT', 'PAGE_SIZE', 'PRAGMA_LIST', 'QUERY_ONLY', 'QUICK_CHECK',
+    'READ_UNCOMMITTED', 'RECURSIVE_TRIGGERS', 'REVERSE_UNORDERED_SELECTS', 'SCHEMA_VERSION',
+    'SECURE_DELETE', 'SHORT_COLUMN_NAMES', 'SOFT_HEAP_LIMIT', 'SYNCHRONOUS', 'TABLE_LIST', 'TEMP_STORE',
+    'TEMP_STORE_DIRECTORY', 'THREADS', 'TRUSTED_SCHEMA', 'USER_VERSION', 'WAL_AUTOCHECKPOINT',
+    'WRITABLE_SCHEMA',
+]);
+
+/**
+ * Whether a statement calls Postgres's set_config(), which changes a setting
+ * for the rest of the session from inside a query. standard_conforming_strings
+ * is one: turned off, a backslash escapes a quote, and text LiteDB reads as
+ * one statement can hold several.
+ */
+function callsSetConfig(tokens: SqlToken[]): boolean {
+    return tokens.some(
+        (t, i) =>
+            (t.kind === 'word' || t.kind === 'ident') &&
+            t.value.toUpperCase() === 'SET_CONFIG' &&
+            tokens[i + 1]?.kind === 'punct' &&
+            tokens[i + 1].value === '(',
+    );
+}
+
+const SET_CONFIG_REASON = 'set_config() changes a server setting for the rest of the session';
+
+/**
+ * Words that start a statement in a MySQL event's body that the gate must
+ * see. Control flow (BEGIN, IF, WHILE, DECLARE) and plain reads around them
+ * are passed over; each of these is read up to its own semicolon.
+ */
+const EVENT_BODY_VERBS = new Set([
+    'INSERT', 'REPLACE', 'UPDATE', 'DELETE', 'TRUNCATE', 'DROP', 'ALTER', 'CREATE', 'RENAME', 'GRANT',
+    'REVOKE', 'CALL', 'LOAD', 'PREPARE', 'EXECUTE', 'INSTALL', 'UNINSTALL', 'KILL', 'FLUSH',
+    'OPTIMIZE', 'REPAIR', 'ANALYZE', 'PURGE', 'RESET', 'SHUTDOWN',
+]);
+
+/**
  * Whether running a statement would lose data the database cannot give back:
  * an UPDATE or DELETE with no WHERE, a TRUNCATE, dropping a table, schema,
  * database or column, or any DROP with CASCADE (which can take columns and
@@ -299,10 +351,15 @@ function sliceEnclosingGroup(sql: string, tokens: SqlToken[], index: number): st
 export function classifyStatement(sql: string, dialect?: SqlDialect): StatementClassification {
     const first = { ...classifyReading(sql, { dialect }, 0), dialect };
     if (!dialect) return worstOfEngines(sql, first);
-    if (dialect !== 'mysql' || !sql.includes('\\')) return first;
+    if (dialect === 'sqlite' || !sql.includes('\\')) return first;
     // A backslash next to a quote means one thing or another by the server's
-    // sql_mode, which can change under the session. The worst reading counts.
-    for (const reading of OTHER_MYSQL_READINGS) {
+    // sql_mode in MySQL, and by standard_conforming_strings in Postgres. Both
+    // can change under the session. The worst reading counts.
+    for (const reading of dialect === 'mysql' ? OTHER_MYSQL_READINGS : OTHER_POSTGRES_READINGS) {
+        // Postgres reads the whole string before it runs any of it, and runs
+        // none of it when a quote never closes. A Windows path that ends in a
+        // backslash does that in this reading, and is no danger.
+        if (dialect === 'postgres' && tokenize(sql, reading).some((t) => t.unterminated)) continue;
         const split = splitStatements(sql, reading);
         const others = split.map((s) => classifyReading(s.sql, reading, 0));
         const worse = others.some((o) => KIND_SEVERITY[o.kind] > KIND_SEVERITY[first.kind]);
@@ -327,7 +384,8 @@ const ENGINES_DISAGREE = 'without knowing the database, LiteDB cannot tell where
 
 /** Readings besides SQLite's, the tokenizer's own, for text whose engine is not known. */
 function otherEngines(text: string): Reading[] {
-    return [{ dialect: 'postgres' }, { dialect: 'mysql' }, ...(text.includes('\\') ? OTHER_MYSQL_READINGS : [])];
+    const backslash = text.includes('\\') ? [...OTHER_POSTGRES_READINGS, ...OTHER_MYSQL_READINGS] : [];
+    return [{ dialect: 'postgres' }, { dialect: 'mysql' }, ...backslash];
 }
 
 /** Where each statement of a reading starts and ends, to compare readings by. */
@@ -432,6 +490,7 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
             if (into) {
                 return { ...base, kind: 'unknown', verb, reason: `${verb} ... INTO writes what it reads somewhere else` };
             }
+            if (callsSetConfig(tokens)) return { ...base, kind: 'session', verb, reason: SET_CONFIG_REASON };
             return { ...base, kind: 'read', verb, predicate, reason: 'reads rows, changes nothing' };
         }
 
@@ -459,16 +518,21 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
             return classifyCte(trimmed, tokens, predicate, reading, recursionDepth);
 
         case 'PRAGMA': {
-            // PRAGMA [schema.]name reads it. A value after `=` or in
-            // parentheses sets it, unless the pragma reports on what it names.
+            // PRAGMA [schema.]name reads it, for a pragma known to only read.
+            // A value after `=` or in parentheses sets it, unless the pragma
+            // reports on what it names.
             const open = tokens.findIndex((t) => t.kind === 'punct' && t.value === '(' && t.depth === 0);
-            const name = open > 0 ? tokens[open - 1].value.toUpperCase() : null;
+            const named = open > 0 ? tokens[open - 1] : tokens.length > 1 ? tokens[tokens.length - 1] : undefined;
+            const name = named?.kind === 'word' || named?.kind === 'ident' ? named.value.toUpperCase() : '';
             const assigns =
                 tokens.some((t) => t.kind === 'punct' && t.value === '=') ||
-                (name !== null && !PRAGMA_ARGUMENT_READS.has(name));
-            return assigns
-                ? { ...base, kind: 'session', verb, reason: 'changes a SQLite engine setting' }
-                : { ...base, kind: 'read', verb, reason: 'reads a SQLite engine setting' };
+                (open > 0 && !PRAGMA_ARGUMENT_READS.has(name));
+            if (assigns) return { ...base, kind: 'session', verb, reason: 'changes a SQLite engine setting' };
+            if (open === -1 && !PRAGMA_BARE_READS.has(name)) {
+                const pragma = name ? `PRAGMA ${name.toLowerCase()}` : 'this PRAGMA';
+                return { ...base, kind: 'session', verb, reason: `${pragma} is not one LiteDB knows to only read, and can change the database with no value given` };
+            }
+            return { ...base, kind: 'read', verb, reason: 'reads a SQLite engine setting' };
         }
 
         case 'INSERT':
@@ -541,20 +605,27 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
         case 'ALTER': {
             // MySQL's ALTER EVENT may give the event a new body. Its statements
             // run on the event's schedule, so a DROP among them is not this
-            // ALTER dropping part of a table. Postgres's ALTER EVENT TRIGGER
-            // is read like any other ALTER.
+            // ALTER dropping part of a table; they are read as the body's own
+            // (withEventBody). Postgres's ALTER EVENT TRIGGER is read like
+            // any other ALTER.
             const objectIndex = objectAt(tokens);
             const object = tokens[objectIndex];
             const next = tokens[objectIndex + 1];
             if (object?.kind === 'word' && object.value === 'EVENT' && !(next?.kind === 'word' && next.value === 'TRIGGER')) {
                 const event = extractTarget(trimmed, tokens, objectIndex, dialect);
-                return {
-                    ...base,
-                    kind: 'ddl',
-                    verb,
-                    table: event,
-                    reason: `changes ${event ? `the event ${event}` : 'an event'}, which runs ${RUNS_LATER.get('EVENT')}`,
-                };
+                return withEventBody(
+                    {
+                        ...base,
+                        kind: 'ddl',
+                        verb,
+                        table: event,
+                        reason: `changes ${event ? `the event ${event}` : 'an event'}, which runs ${RUNS_LATER.get('EVENT')}`,
+                    },
+                    tokens,
+                    objectIndex,
+                    reading,
+                    recursionDepth,
+                );
             }
             const table = extractTarget(trimmed, tokens, 0, dialect);
             // ALTER TABLE t DROP [COLUMN] c destroys that column's data. A
@@ -611,13 +682,14 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
             if (when) {
                 const replaces = tokens[1]?.kind === 'word' && tokens[1].value === 'OR';
                 const what = table ? `the ${made.toLowerCase()} ${table}` : `a ${made.toLowerCase()}`;
-                return {
+                const created: StatementClassification = {
                     ...base,
                     kind: 'ddl',
                     verb,
                     table,
                     reason: `${replaces ? 'creates or replaces' : 'creates'} ${what}, which runs ${when}`,
                 };
+                return made === 'EVENT' ? withEventBody(created, tokens, objectIndex, reading, recursionDepth) : created;
             }
             return { ...base, kind: 'ddl', verb, table, reason: 'changes schema or permissions without removing rows' };
         }
@@ -662,6 +734,69 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
                 reason: `unrecognised statement "${verb}", gated as destructive`,
             };
     }
+}
+
+/** Whether `tokens[i]` starts a statement of an event's body that the gate must read. */
+function startsEventStatement(tokens: SqlToken[], i: number): boolean {
+    const t = tokens[i];
+    if (t.kind !== 'word' || t.depth !== 0 || !EVENT_BODY_VERBS.has(t.value)) return false;
+    const before = tokens[i - 1];
+    const after = tokens[i + 1];
+    // NEW.update is a column; REPLACE(...) and TRUNCATE(...) are functions.
+    if (before?.kind === 'punct' && before.value === '.') return false;
+    if ((t.value === 'REPLACE' || t.value === 'TRUNCATE') && after?.kind === 'punct' && after.value === '(') return false;
+    // FOR UPDATE, ON DUPLICATE KEY UPDATE.
+    return !(t.value === 'UPDATE' && before?.kind === 'word' && ['FOR', 'KEY'].includes(before.value));
+}
+
+/**
+ * A MySQL event as the worse of the change to the event and what its body,
+ * after DO, does. The body runs on the event's schedule with nobody asked
+ * again, and ON SCHEDULE AT CURRENT_TIMESTAMP is seconds from now, so a DROP
+ * TABLE in it is gated as the DROP TABLE it is. A trigger's or a routine's
+ * body is not read this way: it runs when a later statement fires or calls
+ * it, and that statement comes through the gate itself.
+ */
+function withEventBody(
+    own: StatementClassification,
+    tokens: SqlToken[],
+    objectIndex: number,
+    reading: Reading,
+    recursionDepth: number,
+): StatementClassification {
+    const doAt = tokens.findIndex((t, i) => i > objectIndex && t.kind === 'word' && t.depth === 0 && t.value === 'DO');
+    if (doAt === -1) return own;
+    if (recursionDepth > 4) {
+        return { ...own, kind: 'unknown', unbounded: true, reason: 'event body nested too deeply to classify' };
+    }
+    let worst: StatementClassification | null = null;
+    for (let i = doAt + 1; i < tokens.length; i++) {
+        if (!startsEventStatement(tokens, i)) continue;
+        // Each statement in the body ends at its own semicolon.
+        const end = tokens.findIndex((t, j) => j > i && t.depth === 0 && t.kind === 'punct' && t.value === ';');
+        const body = own.sql.slice(tokens[i].start, end === -1 ? undefined : tokens[end].start);
+        const inner = classifyReading(body, reading, recursionDepth + 1);
+        if (
+            !worst ||
+            KIND_SEVERITY[inner.kind] > KIND_SEVERITY[worst.kind] ||
+            (inner.kind === worst.kind && inner.unbounded && !worst.unbounded)
+        ) {
+            worst = inner;
+        }
+        if (end === -1) break;
+        i = end;
+    }
+    if (!worst) return own;
+    const worse = KIND_SEVERITY[worst.kind] > KIND_SEVERITY[own.kind];
+    if (!worse && !worst.unbounded) return own;
+    return {
+        ...own,
+        kind: worse ? worst.kind : own.kind,
+        table: worst.table ?? own.table,
+        unbounded: worst.unbounded,
+        predicate: null,
+        reason: `${own.reason}: ${worst.reason}`,
+    };
 }
 
 /**
@@ -754,6 +889,7 @@ function classifyCte(
         if (into) {
             return { ...base, kind: 'unknown', verb: 'WITH', reason: 'SELECT ... INTO writes what it reads somewhere else' };
         }
+        if (callsSetConfig(tokens)) return { ...base, kind: 'session', verb: 'WITH', reason: SET_CONFIG_REASON };
         return { ...base, kind: 'read', verb: 'WITH', reason: 'reads rows, changes nothing' };
     }
 
@@ -792,7 +928,9 @@ export function classifyScript(script: string, dialect?: SqlDialect): ScriptClas
     }
 
     // A string that ends elsewhere under another sql_mode can join or split
-    // statements, so the whole script is read again each way.
+    // statements, so the whole script is read again each way. Postgres needs
+    // only the statement-by-statement reading above: each statement reaches
+    // it on its own, and it reads all of one before running any of it.
     if (dialect === 'mysql' && script.includes('\\')) {
         const worstOf = (list: StatementClassification[]) => Math.max(-1, ...list.map((s) => KIND_SEVERITY[s.kind]));
         const here = worstOf(statements);

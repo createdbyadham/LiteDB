@@ -1381,6 +1381,32 @@ async function saveCopyChecks(): Promise<void> {
             }
         }
         check('the gate refuses every one of them on a copy, and none is compiled to check it', through.length === 0, through.join('; '));
+
+        // A pragma with no value can still write: optimize can make
+        // sqlite_stat1, incremental_vacuum frees pages, wal_checkpoint moves
+        // the log into the file. None is a read, so a copy refuses each.
+        const optimized = db(':memory:');
+        optimized.exec('CREATE TABLE t (a INTEGER, b INTEGER); CREATE INDEX t_a ON t (a)');
+        const insert = optimized.prepare('INSERT INTO t VALUES (?, ?)');
+        for (let i = 0; i < 500; i++) insert.run(i % 7, i);
+        rows(optimized, 'SELECT * FROM t WHERE a = 3');
+        rows(optimized, 'PRAGMA optimize');
+        equal('in SQLite a bare PRAGMA optimize writes sqlite_stat1', rows(optimized, "SELECT name FROM sqlite_master WHERE name = 'sqlite_stat1'"), [['sqlite_stat1']]);
+        const bare = ['PRAGMA optimize', 'PRAGMA main.optimize', 'PRAGMA "optimize"', 'PRAGMA incremental_vacuum', 'PRAGMA wal_checkpoint', 'EXPLAIN PRAGMA optimize', 'PRAGMA not_a_pragma'];
+        const read: string[] = [];
+        for (const sql of bare) {
+            if (classifyStatement(sql, 'sqlite').kind === 'read') read.push(`a read: ${sql}`);
+            for (const policy of ['read-only', 'guarded', 'unrestricted', 'yolo'] as const) {
+                for (const provenance of ['user', 'ai'] as const) {
+                    if (evaluateScript(sql, policy, provenance, true, 'sqlite').action !== 'block') read.push(`${policy} ${provenance}: ${sql}`);
+                }
+            }
+        }
+        check('a bare PRAGMA that may write is not a read, and a copy refuses it', read.length === 0, read.join('; '));
+        // lockCopy reads query_only, Undo reads foreign_keys: reads, copy or not.
+        const own = ['PRAGMA query_only', 'PRAGMA foreign_keys', 'PRAGMA journal_mode', 'PRAGMA main.user_version', 'PRAGMA table_info(t)'];
+        const refusedOwn = own.filter((sql) => classifyStatement(sql, 'sqlite').kind !== 'read' || evaluateScript(sql, 'read-only', 'ai', true, 'sqlite').action !== 'allow');
+        check('the pragmas the app reads still read, on a copy too', refusedOwn.length === 0, refusedOwn.join('; '));
     } finally {
         setReadOnlyLock(id, false);
         for (const handle of handles) {

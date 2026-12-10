@@ -730,6 +730,35 @@ fn run_statements<'a>(
                 break;
             }
 
+            // The simple query protocol runs every statement in the string,
+            // and only one was classified and approved. With
+            // standard_conforming_strings off, a backslash can end a string
+            // where LiteDB read it going on, leaving a second statement in
+            // it. Parsed first as a prepared statement, which the server
+            // refuses for more than one, such a string is refused before
+            // any of it runs. A transaction pooler cannot prepare (the
+            // statement is named), so there a string with a backslash as
+            // well as a semicolon, the only kind that setting splits, is
+            // refused instead.
+            if may_hold_several(sql) {
+                let refused = if ctx.transaction_pooler {
+                    sql.contains('\\').then(|| several_statements(index))
+                } else {
+                    (&mut *conn)
+                        .prepare(sql.as_str())
+                        .await
+                        .err()
+                        .map(|e| run_error(index, &e, ctx.cancelled))
+                };
+                if let Some(error) = refused {
+                    response.errors.push(error);
+                    if stop_on_error {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             let started = Instant::now();
             let results_before = response.results.len();
             let mut current = StatementResult::new(index);
@@ -1136,6 +1165,60 @@ mod tests {
             stop: None,
             transaction_pooler: false,
         }
+    }
+
+    /// Skipped unless EVAL_POSTGRES_URL points at a throwaway database.
+    ///
+    /// With standard_conforming_strings off, `'a\''` ends at its third quote,
+    /// so a string LiteDB reads as one SELECT holds a DELETE too. It is
+    /// refused before any of it runs, and one statement with a semicolon in
+    /// it still runs.
+    #[tokio::test]
+    async fn a_string_the_server_reads_as_several_statements_is_refused() {
+        let Ok(url) = std::env::var("EVAL_POSTGRES_URL") else {
+            eprintln!("skipping: EVAL_POSTGRES_URL not set");
+            return;
+        };
+        crate::install_crypto_provider();
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        pool.execute(
+            "DROP TABLE IF EXISTS several_probe;
+             CREATE TABLE several_probe (id int);
+             INSERT INTO several_probe VALUES (1), (2);",
+        )
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let cancelled = AtomicBool::new(false);
+        let ctx = direct_ctx(&pool, &cancelled);
+        let r = run_statements(
+            &mut conn,
+            &[
+                "SET standard_conforming_strings = off".into(),
+                "SELECT 'a\\'' ; DELETE FROM several_probe; --'".into(),
+                "SET standard_conforming_strings = on".into(),
+                "SELECT 'a;b'".into(),
+            ],
+            &RunOptions {
+                continue_on_error: true,
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .response;
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert_eq!(r.errors[0].statement, 1);
+        assert_eq!(r.results.last().unwrap().rows[0][0], json!("a;b"));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM several_probe")
+            .persistent(false)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 2, "the DELETE hidden in the string never ran");
+        drop(conn);
+        pool.execute("DROP TABLE several_probe").await.unwrap();
     }
 
     /// Skipped unless EVAL_POSTGRES_URL points at a throwaway database.

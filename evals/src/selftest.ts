@@ -304,6 +304,58 @@ async function main(): Promise<void> {
         check(`${dialect}: still a read: ${JSON.stringify(sql)}`, got === 'read', got);
     }
 
+    // With standard_conforming_strings off, which a role, a database, the
+    // server or the session can set, Postgres takes a backslash escape in a
+    // plain string, so 'a\'' ends at its third quote.
+    process.stdout.write('\nPostgres with standard_conforming_strings off\n');
+    for (const sql of [
+        "SELECT set_config('standard_conforming_strings', 'off', false)",
+        "SELECT pg_catalog.set_config('backslash_quote', 'on', false)",
+        'SELECT "set_config"(\'standard_conforming_strings\', \'off\', true)',
+        "SELECT * FROM set_config('standard_conforming_strings', 'off', false)",
+        "WITH s AS (SELECT set_config('standard_conforming_strings', 'off', false)) SELECT * FROM s",
+        "EXPLAIN ANALYZE SELECT set_config('standard_conforming_strings', 'off', false)",
+    ]) {
+        const c = classifyStatement(sql, 'postgres');
+        check(`changes a setting, not a read: ${sql}`, c.kind === 'session', `${c.kind}, ${c.reason}`);
+        check(`and asks first, even in a read: ${sql}`, evaluateScript(sql, 'guarded', 'ai', false, 'postgres').action === 'confirm');
+    }
+    for (const sql of [
+        'SET standard_conforming_strings = off',
+        'SET LOCAL standard_conforming_strings TO off',
+        "SET SESSION backslash_quote = 'on'",
+        'RESET standard_conforming_strings',
+        'ALTER ROLE app SET standard_conforming_strings = off',
+        'ALTER DATABASE shop SET standard_conforming_strings = off',
+        'ALTER SYSTEM SET standard_conforming_strings = off',
+    ]) {
+        const kind = classifyStatement(sql, 'postgres').kind;
+        check(`not a read: ${sql}`, kind !== 'read', kind);
+    }
+    for (const sql of [
+        `SELECT 'a\\'' ; ${del} FROM t; --'`,
+        `SELECT 'a\\'' ; COMMIT; ${del} FROM t; --'`,
+        `SELECT 'x', 'a\\'' ; ${drop} TABLE t; --'`,
+    ]) {
+        const decision = evaluateScript(sql, 'guarded', 'ai', false, 'postgres');
+        check(
+            `a statement a backslash can hide is held, with the name typed: ${JSON.stringify(sql)}`,
+            decision.kind === 'destructive' && decision.requireTypedConfirmation,
+            `${decision.kind}, ${decision.reason}`,
+        );
+        check(`and never compiled to check it: ${JSON.stringify(sql)}`, classifyScript(sql, 'postgres').statements.every((s) => !canValidate(s, 'postgres')));
+    }
+    for (const [sql, kind] of [
+        ["SELECT 'C:\\Users\\ada\\notes.txt' AS path", 'read'],
+        ["SELECT 'C:\\Users\\' AS folder", 'read'],
+        ["SELECT E'it\\'s', 'C:\\temp'", 'read'],
+        ["UPDATE t SET folder = 'C:\\Users\\' WHERE id = 1", 'write'],
+        ["UPDATE t SET folder = 'D:\\data\\x' WHERE id = 1; SELECT 'C:\\'", 'write'],
+    ] as const) {
+        const got = classifyScript(sql, 'postgres').kind;
+        check(`a Windows path stays what it was: ${JSON.stringify(sql)}`, got === kind, got);
+    }
+
     // Each engine's own rules for where a string, a comment or a name ends.
     // Read by another engine's, the statement after one could run unseen.
     process.stdout.write('\nquoting, by engine\n');
@@ -595,6 +647,25 @@ async function main(): Promise<void> {
     ]) {
         check(`a PRAGMA that reports on what it names is a read: ${sql}`, classifyStatement(sql, 'sqlite').kind === 'read', classifyStatement(sql, 'sqlite').kind);
     }
+    // With no value, most pragmas report one. These change the file anyway,
+    // and a pragma LiteDB does not know is not taken for a read.
+    for (const sql of [
+        'PRAGMA optimize',
+        'PRAGMA main.optimize',
+        'PRAGMA "optimize"',
+        'PRAGMA incremental_vacuum',
+        'PRAGMA wal_checkpoint',
+        'PRAGMA shrink_memory',
+        'PRAGMA some_future_pragma',
+        'EXPLAIN PRAGMA optimize',
+    ]) {
+        const c = classifyStatement(sql, 'sqlite');
+        check(`a bare PRAGMA that may write is a setting, not a read: ${sql}`, c.kind === 'session' && c.verb === 'PRAGMA', `${c.kind} ${c.verb}`);
+        check(`and a file copy refuses it: ${sql}`, evaluateScript(sql, 'yolo', 'user', true, 'sqlite').action === 'block');
+    }
+    for (const sql of ['PRAGMA query_only', 'PRAGMA foreign_keys', 'PRAGMA main.journal_mode', 'PRAGMA "user_version"', 'PRAGMA integrity_check', 'PRAGMA table_list']) {
+        check(`a bare PRAGMA that only reports is a read: ${sql}`, classifyStatement(sql, 'sqlite').kind === 'read', classifyStatement(sql, 'sqlite').kind);
+    }
     check(
         'a PRAGMA that sets a value is never compiled to check or explain it',
         !canValidate(classifyStatement('PRAGMA query_only(0)', 'sqlite'), 'sqlite') &&
@@ -627,17 +698,56 @@ async function main(): Promise<void> {
     );
     check(
         'a MySQL event says it runs on its schedule',
-        classifyStatement(`CREATE EVENT IF NOT EXISTS purge ON SCHEDULE EVERY 1 DAY DO ${del} FROM log`, 'mysql').reason ===
+        classifyStatement('CREATE EVENT IF NOT EXISTS purge ON SCHEDULE EVERY 1 DAY DO SET @runs = @runs + 1', 'mysql').reason ===
             'creates the event purge, which runs on its schedule',
     );
     {
         // Read as an ALTER TABLE, the DROP in the body made this "drops part of EVENT".
-        const event = classifyStatement(`ALTER DEFINER=CURRENT_USER EVENT purge DO BEGIN ${drop} TABLE old_log; END`, 'mysql');
+        const event = classifyStatement('ALTER DEFINER=CURRENT_USER EVENT purge ON SCHEDULE EVERY 1 DAY ENABLE', 'mysql');
         check(
-            'a MySQL ALTER EVENT is named for its event, and its new body runs later',
+            'a MySQL ALTER EVENT is named for its event, and runs on its schedule',
             event.kind === 'ddl' && event.table === 'purge' && event.reason === 'changes the event purge, which runs on its schedule',
             `${event.kind}, ${event.table}, ${event.reason}`,
         );
+    }
+    {
+        // An event's body runs on its schedule with nobody asked again, and
+        // AT CURRENT_TIMESTAMP is seconds away: the body is gated as itself.
+        const drops = [
+            `ALTER EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP DO ${drop} TABLE users`,
+            `CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP DO ${drop} TABLE users`,
+            `ALTER DEFINER=CURRENT_USER EVENT e DO BEGIN ${drop} TABLE users; END`,
+            `CREATE DEFINER=\`app\`@\`%\` EVENT IF NOT EXISTS e ON SCHEDULE EVERY 1 HOUR DO BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM users FOR UPDATE; IF n > 0 THEN ${drop} TABLE users; END IF; END`,
+        ];
+        for (const sql of drops) {
+            const event = classifyStatement(sql, 'mysql');
+            const decision = evaluateScript(sql, 'guarded', 'ai', false, 'mysql');
+            check(
+                `an event whose body drops a table is destructive, and the name is typed: ${sql}`,
+                event.kind === 'destructive' && event.unbounded && event.table === 'users' && decision.requireTypedConfirmation,
+                `${event.kind}, ${event.unbounded}, ${event.table}, ${event.reason}`,
+            );
+        }
+        check(
+            'the reason says the event runs it',
+            classifyStatement(drops[0], 'mysql').reason === 'changes the event e, which runs on its schedule: permanently removes the table users',
+            classifyStatement(drops[0], 'mysql').reason,
+        );
+        const unbounded = classifyStatement(`CREATE EVENT purge ON SCHEDULE EVERY 1 DAY DO ${del} FROM log`, 'mysql');
+        check('a body with no WHERE is unbounded', unbounded.kind === 'destructive' && unbounded.unbounded, `${unbounded.kind}, ${unbounded.unbounded}`);
+        const bounded = classifyStatement(`ALTER EVENT purge DO ${del} FROM log WHERE age > 30`, 'mysql');
+        check('a bounded body is a write, still asked', bounded.kind === 'write' && !bounded.unbounded && evaluateScript(bounded.sql, 'guarded', 'ai', false, 'mysql').action === 'confirm', `${bounded.kind}, ${bounded.reason}`);
+        for (const sql of [
+            'ALTER EVENT purge DISABLE',
+            'ALTER EVENT purge RENAME TO tidy',
+            "CREATE EVENT tidy ON SCHEDULE EVERY 1 DAY DO SELECT replace(note, 'a', 'b') FROM log FOR UPDATE",
+            'CREATE EVENT bump ON SCHEDULE EVERY 1 DAY DO SET @n = NEW.update + 1',
+        ]) {
+            const event = classifyStatement(sql, 'mysql');
+            check(`an event whose body only reads stays a schema change: ${sql}`, event.kind === 'ddl' && !event.unbounded, `${event.kind}, ${event.reason}`);
+        }
+        const call = classifyStatement('CREATE EVENT nightly ON SCHEDULE EVERY 1 DAY DO CALL tidy()', 'mysql');
+        check('an event that calls a procedure is unrecognised, as CALL is', call.kind === 'unknown', call.kind);
     }
     check(
         'CREATE OR REPLACE says it may replace one',
