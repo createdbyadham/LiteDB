@@ -338,10 +338,17 @@ export interface AffectedLine {
  * when there is neither, for the card to fall back on the planner's estimate
  * or say why it has no number. A count past a probed size stands alone,
  * "Affects 1,204 rows in orders" (`tableTotal`).
+ *
+ * `format` writes each number. The agent's card keeps the default, the way
+ * the agent is told it; the SQL editor's writes them the machine's way, as
+ * the rest of the editor does.
  */
-export function affectedLine({ rows, tableRows, tableRowsCapped: capped, unbounded, table }: ImpactCounts): AffectedLine | null {
+export function affectedLine(
+    { rows, tableRows, tableRowsCapped: capped, unbounded, table }: ImpactCounts,
+    format: (n: number) => string = formatRows,
+): AffectedLine | null {
     const where = table ? ` in ${table}` : '';
-    const size = (n: number) => `${formatRows(n)}${capped ? '+' : ''} ${n === 1 && !capped ? 'row' : 'rows'}`;
+    const size = (n: number) => `${format(n)}${capped ? '+' : ''} ${n === 1 && !capped ? 'row' : 'rows'}`;
     if (rows === null) {
         // No WHERE, so every row. Said without a number: a probe that stopped
         // short is not a count.
@@ -349,7 +356,7 @@ export function affectedLine({ rows, tableRows, tableRowsCapped: capped, unbound
         return { text: `Affects every row${tableRows > 0 ? ` of ${size(tableRows)}` : ''}${where}`, everyRow: true };
     }
     const total = tableTotal(rows, tableRows, capped);
-    const counted = total === null ? `${formatRows(rows)} ${rows === 1 ? 'row' : 'rows'}` : `${formatRows(rows)} of ${size(total)}`;
+    const counted = total === null ? `${format(rows)} ${rows === 1 ? 'row' : 'rows'}` : `${format(rows)} of ${size(total)}`;
     const everyRow = unbounded || (total !== null && !capped && rows >= total);
     return { text: `Affects ${counted}${where}${everyRow ? ', every row in the table' : ''}`, everyRow };
 }

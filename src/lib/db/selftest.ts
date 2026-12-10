@@ -60,7 +60,7 @@ import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
-import { affectedLine } from '../impactPreview';
+import { affectedLine, type ImpactCounts } from '../impactPreview';
 import { answeredRequests } from '../auditLog';
 import {
     currentStateQueries,
@@ -533,6 +533,16 @@ process.stdout.write('\nWhat an approval says a write affects\n');
     equal('...or an empty table', affects(0, 0, false), { text: 'Affects 0 rows in users', everyRow: false });
     equal('no WHERE on a big table', affects(null, 200, true, 'users', true), { text: 'Affects every row of 200+ rows in users', everyRow: true });
     check('rows not counted: the card falls back on the estimate', affects(null, 200, true) === null && affects(null, null, false) === null);
+    // The SQL editor's card writes numbers the machine's way; the agent's, as the agent is told them.
+    const german = (counts: ImpactCounts) => affectedLine(counts, (n) => n.toLocaleString('de-DE'))?.text;
+    equal(
+        'each number is written the way the card asks',
+        [
+            german({ rows: 1204, tableRows: 4812, tableRowsCapped: false, unbounded: false }),
+            german({ rows: 1204, tableRows: 200, tableRowsCapped: true, unbounded: false }),
+        ],
+        ['Affects 1.204 of 4.812 rows', 'Affects 1.204 rows'],
+    );
 }
 
 process.stdout.write('\nWhich requests for approval the audit log shows answered\n');
