@@ -32,6 +32,15 @@ export function isSampleConnection(connection: Pick<OpenConnection, 'detail'> | 
 }
 
 /**
+ * The table to open a file on when it is the sample: the one the guide's
+ * change touches, so its rows are on screen when they change. Opened again
+ * from the saved list, the sample goes through the same path as any file.
+ */
+export function sampleFirstTable(path: string): string | undefined {
+    return isSampleConnection({ detail: path }) ? SAMPLE_TABLE : undefined;
+}
+
+/**
  * Make the sample if it is not there (or `reset`), fill it, and open it.
  * Saved as "Sample shop", so the list says what it is.
  */

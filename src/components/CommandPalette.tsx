@@ -43,6 +43,7 @@ import { isDataFile } from '@/lib/db/dataFiles';
 import { tauriService } from '@/lib/tauri';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import type { SafetyPolicy } from '@/lib/sqlPolicy';
+import { sampleFirstTable } from '@/lib/sampleDatabase';
 
 export function CommandPalette() {
   const [open, setOpen] = useState(false);
@@ -123,7 +124,7 @@ export function CommandPalette() {
       const path = create ? await tauriService.newSqliteDialog() : await tauriService.openSqliteDialog();
       if (!path) return;
       try {
-        const conn = await openSqliteFile(path, { create });
+        const conn = await openSqliteFile(path, { create, firstTable: sampleFirstTable(path) });
         for (const notice of conn.info.notices) toast({ title: conn.name, description: notice });
         navigate('/database');
       } catch (error) {

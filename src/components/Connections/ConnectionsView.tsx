@@ -45,7 +45,7 @@ import {
   type SavedConnection,
 } from '@/lib/db/savedConnections';
 import { takePendingCommand, useAppCommand } from '@/lib/commands';
-import { openSampleDatabase } from '@/lib/sampleDatabase';
+import { openSampleDatabase, sampleFirstTable } from '@/lib/sampleDatabase';
 import { restartTour } from '@/lib/sampleTour';
 import { ConnectionDialog, type ServerEngine } from './ConnectionDialog';
 
@@ -88,7 +88,7 @@ const ConnectionsView = () => {
     async (path: string, create = false) => {
       setConnecting(path);
       try {
-        const conn = await openSqliteFile(path, { create });
+        const conn = await openSqliteFile(path, { create, firstTable: sampleFirstTable(path) });
         for (const notice of conn.info.notices) toast({ title: conn.name, description: notice });
         navigate('/database');
       } catch (error) {
