@@ -40,9 +40,8 @@ If this would make you trust an agent with your database, a ⭐ helps others fin
   .dmg. Signed and notarized by Apple.
 - **Windows:** Scoop (below), `winget install AdhamEhab.LiteDB` once its winget
   listing is approved, or download the
-  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_x64-setup.exe)
-  or [.msi](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_x64_en-US.msi).
-  The installers are not code-signed yet, so SmartScreen may warn: choose
+  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_x64-setup.exe).
+  The installer is not code-signed yet, so SmartScreen may warn: choose
   **More info**, then **Run anyway**.
 - **Linux:** [AppImage](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_amd64.AppImage),
   [.deb](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_amd64.deb)
