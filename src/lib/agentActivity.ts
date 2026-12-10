@@ -90,6 +90,23 @@ export function onAgentConnected(fn: (client: string | null) => void): () => voi
     return () => window.removeEventListener(AGENT_CONNECTED, listener);
 }
 
+/**
+ * Announce the agent on one MCP connection when its handshake is done, once,
+ * however often the client repeats `notifications/initialized`. `announce` is
+ * swapped out by the self-test, which has no window.
+ */
+export function announceWhenInitialized(
+    server: { oninitialized?: () => void; getClientVersion(): { name: string } | undefined },
+    announce: (client: string | null) => void = announceAgentConnected,
+): void {
+    let announced = false;
+    server.oninitialized = () => {
+        if (announced) return;
+        announced = true;
+        announce(server.getClientVersion()?.name ?? null);
+    };
+}
+
 /** Call `fn` with each batch of statements an agent sends. Returns an unsubscribe. */
 export function onAgentActivity(fn: Listener): () => void {
     listeners.add(fn);

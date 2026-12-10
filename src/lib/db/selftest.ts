@@ -15,6 +15,10 @@ import { postgresConnectionId, sqliteConnectionId } from '../connectionId';
 import { parseLog, setAuditSink, type AuditEntry } from '../auditLog';
 import { record as recordAgentAudit } from '../../../mcp/src/audit';
 import { changedRows, fromAgent, isSampleEntry } from '../sampleTour';
+import { announceWhenInitialized } from '../agentActivity';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { pgSupabaseDirectHint } from '../pgSslHint';
 import { detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor } from './csv';
 import {
@@ -1775,12 +1779,47 @@ async function sampleGuideChecks(): Promise<void> {
     check('no entry does not', !isSampleEntry(undefined, sample));
 }
 
+/**
+ * The guide's first step also ticks when an agent connects to the window,
+ * before it has run anything: LiteDB --mcp announces each connection once its
+ * MCP handshake is done. Driven through the SDK's own client and server, since
+ * the announcement hangs on the SDK calling `oninitialized`.
+ */
+async function agentConnectedChecks(): Promise<void> {
+    process.stdout.write('\nagent connected\n');
+    const heard: (string | null)[] = [];
+    // The SDK hands a notification to its handler a tick after it arrives.
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const connect = async (name: string) => {
+        const server = new McpServer({ name: 'litedb', version: 'self-test' });
+        announceWhenInitialized(server.server, (client) => heard.push(client));
+        const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+        await server.connect(serverSide);
+        await settle();
+        const before = heard.length;
+        const client = new Client({ name, version: '1.0.0' });
+        await client.connect(clientSide);
+        await settle();
+        return { client, before };
+    };
+    const first = await connect('claude-code');
+    equal('nothing is announced before the handshake', first.before, 0);
+    equal('an agent is announced once its handshake is done, by its own name', heard, ['claude-code']);
+    await first.client.notification({ method: 'notifications/initialized' });
+    await settle();
+    equal('...once, however often it repeats the notice', heard, ['claude-code']);
+    const second = await connect('cursor');
+    equal('each connection is announced on its own', heard, ['claude-code', 'cursor']);
+    await Promise.all([first.client.close(), second.client.close()]);
+}
+
 definitionChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)
     .then(auditAuthorChecks)
     .then(sampleGuideChecks)
+    .then(agentConnectedChecks)
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)
