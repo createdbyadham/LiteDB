@@ -24,7 +24,7 @@ import { aiService, describeAIError } from '@/lib/aiService';
 import { tauriService } from '@/lib/tauri';
 import { csvRow, rowsToJson } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
-import { evaluateScript, type GateDecision, type Provenance } from '@/lib/sqlPolicy';
+import { evaluateScript, type GateDecision } from '@/lib/sqlPolicy';
 import { previewImpact, type ImpactEstimate, type PreviewRunner } from '@/lib/impactPreview';
 import { activePolicy, auditableStatements, isYolo, recordDecision, ReadOnlyConnectionError } from '@/lib/queryGate';
 import { canValidate, validateScript } from '@/lib/sqlValidator';
@@ -33,6 +33,7 @@ import { UndoCollector, undoRefusal } from '@/lib/db/undoCapture';
 import { runScriptWithUndo, UNDO_MAX_STATEMENTS, countsRows, statementOutcomes, type StatementOutcome } from '@/lib/db/runWithUndo';
 import { countedRows } from '../../../mcp/src/directWrites';
 import type { AuditDecision, AuditOutcome } from '@/lib/auditLog';
+import { authorOf, followRange, runAuthor, writtenAt, writtenByAi, YOU, type Author, type TextChange } from '@/lib/authorship';
 import { placeAfterStatement, statementAt, statementRanges, type StatementRange } from '@/lib/sqlCursor';
 import { completionName } from '@/lib/types';
 import type { ColumnCatalog } from '@/lib/sqlComplete';
@@ -68,17 +69,16 @@ interface SqlEditorProps {
 }
 
 /**
- * Who wrote the script being run, and what they asked for. Carried with the
- * script rather than read from state, because YOLO runs a generated script in
- * the same tick it arrives, before React has flushed it into the editor.
+ * Who wrote each statement of the script being run, and the script. Read
+ * from the editor when the run starts, not from the tab, because YOLO runs a
+ * generated script in the same tick it arrives, before React has flushed it
+ * into the tab.
  */
 interface ScriptOrigin {
-  provenance: Provenance;
-  prompt: string | null;
+  /** One per statement the gate found, in order; see lib/authorship.ts. */
+  authors: Author[];
   /** The script as written, so a failure can be explained or fixed. */
   script: string;
-  /** The model that wrote it, when not the configured one. */
-  model?: string | null;
 }
 
 /** Inline suggestions through the app's AI settings, where they are off until turned on. */
@@ -87,9 +87,24 @@ const INLINE_SUGGESTIONS: InlineSuggestionSource = {
   suggest: (prompt) => aiService.suggestInline(prompt),
 };
 
-/** For the audit log: who wrote generated SQL. */
-function authorModel(origin: ScriptOrigin): string | null {
-  return origin.provenance === 'ai' ? (origin.model ?? aiService.activeModelName()) : null;
+/**
+ * What each audit entry of a run shares: the statements worth an entry,
+ * each judged by who wrote it (a model's read is logged, yours is not), and
+ * that author with the model named.
+ */
+function auditBase(decision: GateDecision, origin: ScriptOrigin) {
+  const authors = new Map(
+    decision.statements.map((s, i) => {
+      const author = origin.authors[i] ?? YOU;
+      return [s, author.provenance === 'ai' ? { ...author, model: author.model ?? aiService.activeModelName() } : author] as const;
+    }),
+  );
+  return {
+    statements: decision.statements.filter((s) => auditableStatements([s], authors.get(s)?.provenance ?? 'ai', decision.appliedPolicy).length > 0),
+    authors,
+    provenance: runAuthor(origin.authors).provenance,
+    policy: decision.appliedPolicy,
+  };
 }
 
 /** The last run that failed: what ran, what the database said, and where it sits in the editor. */
@@ -97,6 +112,8 @@ interface Failure {
   sql: string;
   error: string;
   range: StatementRange | null;
+  /** The tab it ran from. A fix goes into the editor, so help is offered only there. */
+  tabId: string;
 }
 
 const ROW_LIMITS = [100, 500, 1000, 5000, 10000];
@@ -218,7 +235,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     [updateTabs],
   );
 
-  const closeTab = (id: string) =>
+  const closeTab = (id: string) => {
+    if (errorAt.current?.tabId === id) dropStaleError();
     updateTabs((s) => {
       if (s.tabs.length === 1) {
         const fresh = newTab(1);
@@ -229,6 +247,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       const activeId = s.activeId === id ? tabs[Math.max(0, index - 1)].id : s.activeId;
       return { tabs, activeId };
     });
+  };
 
   // --- run state ----------------------------------------------------------------
   const [running, setRunning] = useState<{ queryId: string; startedAt: number } | null>(null);
@@ -259,6 +278,45 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const { policy } = useSafetyPolicy();
   // Suggestions are always off on production; say so when the user expects them.
   const inlineSuggestionsOn = useInlineSuggestionsSetting();
+
+  // The error on screen belongs to the last run, not to a tab: the results
+  // show it whichever tab is in front (only the underline lives in a tab's
+  // editor state), so it can outlive the SQL it is about. This is that SQL:
+  // the statement that failed, or all of a run that was refused or never
+  // started, in the tab it ran from, followed through edits. The error stays
+  // while any character of it is left, and goes once every one has been
+  // deleted or typed over, or its tab is closed. Fixing a typo in the failed
+  // statement keeps the message beside it, while pasting a new script over
+  // the old one or clearing the tab takes it away. Going at the first edit
+  // would hide the message just as you act on it, and waiting for the next
+  // run leaves it describing SQL you can no longer see.
+  const errorAt = useRef<{ tabId: string; from: number; to: number } | null>(null);
+
+  /** Note what an error on screen is about: statement `index` of the run at `ranges`, or with null, all of it. */
+  const noteError = (ranges: StatementRange[] | null, index: number | null) => {
+    const range = !ranges?.length ? null : index === null ? { from: ranges[0].from, to: ranges[ranges.length - 1].to } : ranges[index];
+    errorAt.current = range ? { tabId: activeTab.id, from: range.from, to: range.to } : null;
+  };
+
+  /**
+   * The text an error was about is gone: so is the run's outcome, which
+   * would describe SQL no longer there, and what was offered for it.
+   */
+  const dropStaleError = () => {
+    errorAt.current = null;
+    setOutcome((o) => (o && o.errors.length > 0 ? null : o));
+    setFailure(null);
+    setExplanation(null);
+  };
+
+  /** An edit to the active tab: the error's text moves with it, or is gone. */
+  const followError = (changes: TextChange[]) => {
+    const at = errorAt.current;
+    if (!at || at.tabId !== activeTab.id) return;
+    const left = followRange(at, changes);
+    if (left) errorAt.current = { ...at, ...left };
+    else dropStaleError();
+  };
 
   const [editorFraction, setEditorFraction] = useState(0.5);
   const splitRef = useRef<HTMLDivElement>(null);
@@ -324,7 +382,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       ns[schemaName][table.table ?? table.name] = (columnsByTable.get(table.name) ?? []).map(completion);
     }
     return ns;
-  }, [conn.tables, columnsByTable, pg, dialect]);
+  }, [conn.tables, columnsByTable, pg, dialect, defaultSchemaName]);
 
   // The same tables and columns, for column names without `table.` first.
   const catalog: ColumnCatalog = useMemo(
@@ -337,7 +395,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         columns: columnsByTable.get(table.name) ?? [],
       })),
     }),
-    [conn.tables, columnsByTable, pg, dialect],
+    [conn.tables, columnsByTable, pg, dialect, defaultSchemaName],
   );
 
   // --- helpers ----------------------------------------------------------------------
@@ -394,6 +452,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     const startedAt = Date.now();
     setRunning({ queryId, startedAt });
     setOutcome(null);
+    errorAt.current = null;
     setExplanation(null);
     editorRef.current?.clearErrors();
     const transaction = useTransaction && statements.length > 1 && !managesTransaction(statements);
@@ -458,7 +517,10 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         rows: lastSet ? lastSet.rows.length : counted.some(Boolean) ? rowsAffected : null,
         error: response.errors[0]?.message,
       });
-      if (!success) markError(response.errors[0], ranges);
+      if (!success) {
+        markError(response.errors[0], ranges);
+        noteError(ranges, response.errors[0].statement);
+      }
       // Star winces at a failed run. At a clean one it cheers, unless the
       // rows say otherwise: a shrug when a query found nothing, and now and
       // then a "whoa" when it found more than the editor will show.
@@ -493,6 +555,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         limit: rowLimit,
         writes,
       });
+      noteError(ranges, null);
       if (error instanceof ReadOnlyConnectionError) {
         // A refusal, not a failure: Star gives you a look rather than a wince.
         mascot.gesture('refuse');
@@ -534,7 +597,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     } else if (!result.errors[0]?.startsWith('Cancelled')) {
       const index = result.failedStatement ?? 0;
       const range = ranges?.[index] ?? null;
-      setFailure({ sql: range?.sql ?? decision.statements[index]?.sql ?? origin.script, error: result.errors[0] ?? '', range });
+      setFailure({ sql: range?.sql ?? decision.statements[index]?.sql ?? origin.script, error: result.errors[0] ?? '', range, tabId: activeTab.id });
       mascot.say('Click me to explain or fix it', 2800);
     }
 
@@ -543,11 +606,9 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     if (stuck && refreshTables) await Promise.resolve(refreshTables());
 
     void recordDecision({
-      statements: auditableStatements(decision.statements, origin.provenance, decision.appliedPolicy),
+      ...auditBase(decision, origin),
       decision: auditDecision,
       outcome: outcomeKind,
-      provenance: origin.provenance,
-      policy: decision.appliedPolicy,
       error: result.errors.join('; ') || null,
       estimatedRows: impact.reduce<number | null>((total, p) => (p.exactRows === null ? total : (total ?? 0) + p.exactRows), null),
       perStatement: new Map(
@@ -563,8 +624,6 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         ]),
       ),
       durationMs: Math.round(performance.now() - started),
-      prompt: origin.prompt,
-      model: authorModel(origin),
       undo: undo.notesFor(decision.statements),
     });
   };
@@ -572,23 +631,35 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   /**
    * The one entry point to execution: every run from this editor goes through
    * the gate, so the policy cannot be bypassed by a path added later.
+   * `baseOffset` is where `script` starts in the editor, or null for SQL
+   * that is not in it (Commit, Roll back), which is yours.
    */
-  const runScript = async (script: string, origin: ScriptOrigin, baseOffset: number | null) => {
+  const runScript = async (script: string, baseOffset: number | null) => {
     const gen = ++previewGen.current;
     setPreviews([]);
     if (!script.trim()) {
       toast({ title: 'Nothing to run', description: 'Write a statement first.' });
       return;
     }
-    const decision = evaluateScript(script, activePolicy(), origin.provenance, conn.dataFile, dialect);
-    if (decision.statements.length === 0) {
-      toast({ title: 'Nothing to run', description: 'No SQL statements found.' });
-      return;
-    }
     const ranges =
       baseOffset === null
         ? null
         : statementRanges(script, dialect).map((r) => ({ from: r.from + baseOffset, to: r.to + baseOffset, sql: r.sql }));
+    const editor = editorRef.current;
+    const text = editor?.getValue() ?? '';
+    const written = editor?.written() ?? [];
+    const authors = (ranges ?? []).map((r) => authorOf(text, written, r.from, r.to));
+    const decision = evaluateScript(script, activePolicy(), runAuthor(authors).provenance, conn.dataFile, dialect);
+    if (decision.statements.length === 0) {
+      toast({ title: 'Nothing to run', description: 'No SQL statements found.' });
+      return;
+    }
+    // The gate and the editor split a script alike. Should they ever not,
+    // each statement goes down as the run's: the model's if it wrote any.
+    const origin: ScriptOrigin = {
+      script,
+      authors: authors.length === decision.statements.length ? authors : decision.statements.map(() => runAuthor(authors)),
+    };
     lastRanges.current = ranges;
 
     if (decision.action === 'block') {
@@ -604,17 +675,14 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         limit: rowLimit,
         writes: decision.statements.map((s) => s.kind !== 'read'),
       });
+      noteError(ranges, null);
       toast({ title: 'Blocked by connection policy', description: decision.reason, variant: 'destructive' });
       mascot.gesture('refuse');
       void recordDecision({
-        statements: auditableStatements(decision.statements, origin.provenance, decision.appliedPolicy),
+        ...auditBase(decision, origin),
         decision: 'blocked',
         outcome: 'not-run',
-        provenance: origin.provenance,
-        policy: decision.appliedPolicy,
         error: decision.reason,
-        prompt: origin.prompt,
-        model: authorModel(origin),
       });
       return;
     }
@@ -644,21 +712,16 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     }
   };
 
-  const currentOrigin = (script: string): ScriptOrigin => ({
-    provenance: activeTab.provenance,
-    prompt: activeTab.aiPrompt,
-    script,
-    model: activeTab.aiModel ?? null,
-  });
-
   /**
-   * Tab took an inline suggestion. The tab now holds SQL a model wrote, so
-   * the gate treats it as generated, as it does Text to SQL's: writes ask
-   * first even in Unrestricted. A tab already marked keeps its prompt and model.
+   * Tab took an inline suggestion at `from..to`: SQL a model wrote, so the
+   * statement it went into is the model's while it holds most of it, and the
+   * gate treats it as generated, as it does Text to SQL's: writes ask first
+   * even in Unrestricted.
    */
-  const acceptSuggestion = () => {
-    if (activeTab.provenance === 'ai') return;
-    patchActiveTab({ provenance: 'ai', aiPrompt: null, aiModel: aiService.inlineModelName() });
+  const acceptSuggestion = (from: number, to: number) => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.markWritten([writtenAt(from, editor.getValue().slice(from, to), { prompt: null, model: aiService.inlineModelName() })]);
   };
 
   /** Mod-Enter: the selection, or the statement under the cursor. */
@@ -667,7 +730,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     if (!editor || running) return;
     const selection = editor.getSelection();
     if (selection.text.trim()) {
-      void runScript(selection.text, currentOrigin(selection.text), selection.from);
+      void runScript(selection.text, selection.from);
       return;
     }
     const doc = editor.getValue();
@@ -677,15 +740,14 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       return;
     }
     editor.select(range.from, range.to);
-    void runScript(range.sql, currentOrigin(range.sql), range.from);
+    void runScript(range.sql, range.from);
   };
 
   /** Shift-Mod-Enter or F5: every statement in the tab. */
   const runAll = () => {
     const editor = editorRef.current;
     if (!editor || running) return;
-    const doc = editor.getValue();
-    void runScript(doc, currentOrigin(doc), 0);
+    void runScript(editor.getValue(), 0);
   };
 
   const cancel = async () => {
@@ -723,13 +785,9 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     setIsPreviewing(false);
     if (!decision || !origin) return;
     void recordDecision({
-      statements: auditableStatements(decision.statements, origin.provenance, decision.appliedPolicy),
+      ...auditBase(decision, origin),
       decision: 'declined',
       outcome: 'not-run',
-      provenance: origin.provenance,
-      policy: decision.appliedPolicy,
-      prompt: origin.prompt,
-      model: authorModel(origin),
     });
   };
 
@@ -744,17 +802,17 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     const editor = editorRef.current;
     if (!editor) return;
     const place = placeAfterStatement(editor.getValue(), editor.getSelection().to, query, dialect);
-    editor.replaceRange(place.from, place.to, place.insert);
     const from = place.start;
+    // The model is named now, not when the SQL runs: by then the settings may name another.
+    editor.replaceRange(place.from, place.to, place.insert, [writtenAt(from, query, { prompt, model: aiService.activeModelName() || null })]);
     editor.select(from, from + query.length);
-    patchActiveTab({ provenance: 'ai', aiPrompt: prompt, aiModel: null });
     setFailure(null);
     setExplanation(null);
     if (isYolo()) {
       // Nobody is reviewing this, so Star rattles.
       mascot.gesture('rattle');
       mascot.say('Running it now, no review', 1800);
-      void runScript(query, { provenance: 'ai', prompt, script: query }, from);
+      void runScript(query, from);
     }
   };
 
@@ -783,7 +841,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     }
   };
 
-  /** Apply a fix: into the failing statement's place, marked as generated. */
+  /** Apply a fix: into the failing statement's place, marked as the model's. */
   const applyFix = (f: Failure, fixed: string) => {
     const editor = editorRef.current;
     if (!editor) return;
@@ -793,17 +851,16 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     // the model ends its fix with one too, and two read as an empty statement.
     const keepsSemicolon = !!range && /^\s*;/.test(doc.slice(range.to));
     if (keepsSemicolon) fixed = fixed.replace(/;\s*$/, '');
-    if (range) editor.replaceRange(range.from, range.to, fixed);
-    else editor.replaceRange(0, doc.length, fixed);
-    const prompt = `Fix this error: ${f.error}`;
-    patchActiveTab({ provenance: 'ai', aiPrompt: prompt, aiModel: null });
+    const from = range ? range.from : 0;
+    const written = writtenAt(from, fixed, { prompt: `Fix this error: ${f.error}`, model: aiService.activeModelName() || null });
+    editor.replaceRange(from, range ? range.to : doc.length, fixed, [written]);
     setFailure(null);
     setExplanation(null);
     setFixState(null);
     if (isYolo()) {
       mascot.gesture('rattle');
       mascot.say('Fixed. Running it now, no review', 2000);
-      void runScript(fixed, { provenance: 'ai', prompt, script: fixed }, range ? range.from : 0);
+      void runScript(fixed, from);
     } else {
       mascot.setMood('happy', 1400);
       mascot.say('Fixed. Look it over, then run it', 2600);
@@ -841,19 +898,23 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     }
   };
 
+  // The results stay on screen in every tab, but a fix is written into the
+  // editor, so the failure is acted on only from the tab it ran in.
+  const helpFor = failure?.tabId === activeTab.id ? failure : null;
+
   // Star offers to explain or fix while a failure is on screen and nothing is running.
   const helpers = useRef({ explainFailure, fixFailure });
   helpers.current = { explainFailure, fixFailure };
   useEffect(() => {
-    if (!failure || explaining || fixState?.loading) {
+    if (!helpFor || explaining || fixState?.loading) {
       mascot.offerHelp(null);
       return;
     }
     mascot.offerHelp({
-      explain: () => void helpers.current.explainFailure(failure),
-      fix: () => void helpers.current.fixFailure(failure),
+      explain: () => void helpers.current.explainFailure(helpFor),
+      fix: () => void helpers.current.fixFailure(helpFor),
     });
-  }, [failure, explaining, fixState?.loading]);
+  }, [helpFor, explaining, fixState?.loading]);
   useEffect(() => () => mascot.offerHelp(null), []);
 
   // Star sweats while the statement under the cursor (the one Mod+Enter would
@@ -873,7 +934,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
       const statement = editor && shown && mode !== 'read-only' ? statementAt(editor.getValue(), editor.getCursor(), dialect) : null;
       mascot.setSweating(!!statement?.sql.trim() && losesData(classifyStatement(statement.sql, dialect)));
     }, 600);
-  }, []);
+  }, [dialect]);
   useEffect(() => {
     if (active) {
       recheckSweat();
@@ -965,7 +1026,8 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
 
   const openSql = (sql: string) => {
     if (!activeTab.sql.trim()) {
-      patchActiveTab({ sql, provenance: 'user', aiPrompt: null, aiModel: null });
+      // History and saved scripts keep the SQL, not who wrote it, so what opens from them counts as yours.
+      patchActiveTab({ sql, provenance: 'user', ai: [] });
     } else {
       addTab(sql);
     }
@@ -1170,10 +1232,10 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
           <span className="font-medium text-warning">Transaction open</span>
           <span className="text-muted-foreground">Changes are not visible to anyone else until you commit.</span>
           <div className="ml-auto flex gap-1.5">
-            <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => void runScript('COMMIT', { provenance: 'user', prompt: null, script: 'COMMIT' }, null)}>
+            <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => void runScript('COMMIT', null)}>
               Commit
             </Button>
-            <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => void runScript('ROLLBACK', { provenance: 'user', prompt: null, script: 'ROLLBACK' }, null)}>
+            <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => void runScript('ROLLBACK', null)}>
               Roll back
             </Button>
           </div>
@@ -1199,13 +1261,17 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               ref={editorRef}
               docKey={activeTab.id}
               value={activeTab.sql}
-              onChange={(sql) => {
-                // Provenance is sticky: editing generated SQL does not make the
-                // user its author. Emptying the box is the one edit that clears it.
-                const cleared = !sql.trim();
-                patchActiveTab({ sql, ...(cleared ? { provenance: 'user' as Provenance, aiPrompt: null, aiModel: null } : {}) });
-                // Fixing would overwrite these edits, so the offer goes once the text changes.
-                if (failure) setFailure(null);
+              written={activeTab.ai}
+              onChange={(sql, edit) => {
+                // The sparkle follows who wrote the text now: it stays while
+                // a statement is still the model's by the rule in
+                // lib/authorship.ts, and goes once you have typed over it.
+                const ai = edit.written.length > 0 && writtenByAi(sql, edit.written, statementRanges(sql, dialect));
+                patchActiveTab({ sql, ai: edit.written, provenance: ai ? 'ai' : 'user' });
+                if (edit.changes.length === 0) return;
+                // Fixing would overwrite these edits, so the offer goes once the failed tab's text changes.
+                if (failure?.tabId === activeTab.id) setFailure(null);
+                followError(edit.changes);
               }}
               dialect={dialect}
               schema={schema}
@@ -1242,13 +1308,13 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               outcome={outcome}
               running={running}
               onCancel={() => void cancel()}
-              onFix={() => failure && void fixFailure(failure)}
-              onExplainError={() => failure && void explainFailure(failure)}
+              onFix={() => helpFor && void fixFailure(helpFor)}
+              onExplainError={() => helpFor && void explainFailure(helpFor)}
               explanation={explanation}
               explaining={explaining}
               onExport={(result, format) => void exportResult(result, format)}
               dialect={dialect}
-              aiConfigured
+              offerHelp={helpFor !== null}
             />
           </div>
         </div>
@@ -1268,7 +1334,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
 
       <FixDialog
         state={fixState}
-        onApply={(fixed) => failure && applyFix(failure, fixed)}
+        onApply={(fixed) => helpFor && applyFix(helpFor, fixed)}
         onClose={() => setFixState(null)}
       />
 

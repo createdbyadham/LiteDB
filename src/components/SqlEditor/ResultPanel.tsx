@@ -34,7 +34,13 @@ interface ResultPanelProps {
   explaining: boolean;
   onExport: (result: StatementResult, format: 'csv' | 'json' | 'xlsx') => void;
   dialect: SqlDialect;
-  aiConfigured: boolean;
+  /**
+   * Explain and Fix with AI, beside an error they can act on. Not for a
+   * refusal by policy, not once the failed text has been edited (a fix would
+   * overwrite the edits), and not while another tab is in front, since the
+   * fix would go into that one.
+   */
+  offerHelp: boolean;
 }
 
 function Elapsed({ since }: { since: number }) {
@@ -50,7 +56,7 @@ function plural(n: number, word: string): string {
   return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 }
 
-export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError, explanation, explaining, onExport, dialect, aiConfigured }: ResultPanelProps) {
+export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError, explanation, explaining, onExport, dialect, offerHelp }: ResultPanelProps) {
   const resultSets = useMemo(() => outcome?.results.filter((r) => r.returnsRows) ?? [], [outcome]);
   const [selected, setSelected] = useState(0);
   useEffect(() => setSelected(Math.max(0, resultSets.length - 1)), [resultSets]);
@@ -210,7 +216,7 @@ export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError,
           <div className="flex items-start gap-3">
             <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
             <pre className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-destructive">{error.message}</pre>
-            {aiConfigured && (
+            {offerHelp && (
               <div className="flex shrink-0 gap-1.5">
                 <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onExplainError(error)} disabled={explaining}>
                   {explaining ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Lightbulb className="mr-1.5 h-3.5 w-3.5" />} Explain

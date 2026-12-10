@@ -23,11 +23,13 @@ import { MySQL, PostgreSQL, SQLDialect, SQLite, sql, type SQLNamespace } from '@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionSource } from '@codemirror/autocomplete';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting, syntaxTree } from '@codemirror/language';
-import { lintGutter, setDiagnostics } from '@codemirror/lint';
+import { diagnosticCount, lintGutter, setDiagnostics } from '@codemirror/lint';
 import { tags as t } from '@lezer/highlight';
+import type { AiSpan, TextChange } from '@/lib/authorship';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import { columnOptions, type ColumnCatalog } from '@/lib/sqlComplete';
 import { InlineSuggester, type InlinePrompt } from '@/lib/inlineSuggest';
+import { addWritten, authorship, changesOf, writtenSpans } from './authorshipField';
 import { ghostText, setGhost } from './ghostText';
 
 /** Where inline suggestions come from, and whether they are on. */
@@ -42,18 +44,33 @@ export interface SqlCodeEditorHandle {
   getValue(): string;
   getSelection(): { from: number; to: number; text: string };
   getCursor(): number;
-  replaceRange(from: number, to: number, text: string): void;
+  /** Replace part of the text. `written` is what a model wrote of it, at its place in the new text. */
+  replaceRange(from: number, to: number, text: string, written?: AiSpan[]): void;
+  /** Mark text already in the editor as a model's: an accepted suggestion. */
+  markWritten(spans: AiSpan[]): void;
+  /** The text models wrote, as it stands now: read this rather than the tab, which lags a render. */
+  written(): AiSpan[];
   /** Put a red underline (and gutter marker) over part of the text. */
   markError(from: number, to: number, message: string): void;
   clearErrors(): void;
   select(from: number, to: number): void;
 }
 
+/** What an edit did, besides leaving `value`. */
+export interface EditorEdit {
+  /** The ranges it changed, to follow a place in the text through it. */
+  changes: TextChange[];
+  /** The text models wrote, after it. */
+  written: AiSpan[];
+}
+
 export interface SqlCodeEditorProps {
   /** Which tab's state to show. Changing it swaps the whole editor state. */
   docKey: string;
   value: string;
-  onChange: (value: string) => void;
+  /** What models wrote of `value`, for a tab whose editor state is made from it; edits keep it after that. */
+  written?: AiSpan[];
+  onChange: (value: string, edit: EditorEdit) => void;
   dialect: SqlDialect;
   schema: SQLNamespace;
   defaultSchema?: string;
@@ -62,8 +79,8 @@ export interface SqlCodeEditorProps {
   placeholder?: string;
   /** Ghost-text suggestions; null turns them off for this editor (a production connection). */
   inlineSuggestions?: InlineSuggestionSource | null;
-  /** A suggestion went in with Tab: the tab now holds SQL a model wrote. */
-  onSuggestionAccepted?: () => void;
+  /** A suggestion went in with Tab, at `from..to`: SQL a model wrote. */
+  onSuggestionAccepted?: (from: number, to: number) => void;
   onRunStatement: () => void;
   onRunAll: () => void;
   onAi: () => void;
@@ -193,6 +210,7 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
   {
     docKey,
     value,
+    written,
     onChange,
     dialect,
     schema,
@@ -222,7 +240,9 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
    * differs from what we sent counts as a change from outside.
    */
   const lastEmitted = useRef(value);
-  const hasErrors = useRef(false);
+  // Read when a tab's state is made, with `value`: what models wrote of it.
+  const writtenRef = useRef(written);
+  writtenRef.current = written;
   const handlers = useRef({ onChange, onRunStatement, onRunAll, onAi, onExplain, onSuggestionAccepted, onCursorMove });
   handlers.current = { onChange, onRunStatement, onRunAll, onAi, onExplain, onSuggestionAccepted, onCursorMove };
   // Read on each pause, like the catalog, so switching connections needs no reconfigure.
@@ -261,7 +281,7 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
           enabled: () => inlineRef.current?.enabled() ?? false,
           dialect: () => languageConfig.current.dialect,
           catalog: getCatalog,
-          onAccept: () => handlers.current.onSuggestionAccepted?.(),
+          onAccept: (from, to) => handlers.current.onSuggestionAccepted?.(from, to),
         }),
         autocompletion({ activateOnTyping: true, icons: false }),
         rectangularSelection(),
@@ -269,6 +289,7 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
         highlightActiveLine(),
         highlightSelectionMatches(),
         lintGutter(),
+        authorship(writtenRef.current ?? []),
         theme,
         languageRef.current.of(languageFor(config.dialect, config.schema, config.defaultSchema, getCatalog)),
         placeholderRef.current.of(placeholderExt(config.placeholder ?? '')),
@@ -286,14 +307,17 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
         EditorView.updateListener.of((update) => {
           // A click or an arrow key: an edit reports through onChange instead.
           if (update.selectionSet && !update.docChanged) handlers.current.onCursorMove?.();
-          if (!update.docChanged) return;
+          // Marking an accepted suggestion changes who wrote the text, not the text.
+          const now = writtenSpans(update.state);
+          if (!update.docChanged && now === writtenSpans(update.startState)) return;
           const text = update.state.doc.toString();
           lastEmitted.current = text;
-          handlers.current.onChange(text);
+          handlers.current.onChange(text, { changes: update.docChanged ? changesOf(update.changes) : [], written: now });
           // An edit makes the last error's position meaningless. Cleared on
           // the next tick: dispatching inside an update listener is not allowed.
-          if (hasErrors.current) {
-            hasErrors.current = false;
+          // Counted in the state rather than remembered here, since a tab
+          // switched back to brings its underline with it.
+          if (update.docChanged && diagnosticCount(update.state) > 0) {
             const view = update.view;
             queueMicrotask(() => view.dispatch(setDiagnostics(view.state, [])));
           }
@@ -321,7 +345,6 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
     states.current.set(currentKey.current, view.state);
     currentKey.current = docKey;
     lastEmitted.current = value;
-    hasErrors.current = false;
     const saved = states.current.get(docKey);
     view.setState(saved && saved.doc.toString() === value ? saved : createState(value));
     // Settings may have changed while the tab was away, and a suggestion it showed then is stale.
@@ -367,12 +390,18 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
         return { from: range.from, to: range.to, text: state.sliceDoc(range.from, range.to) };
       },
       getCursor: () => viewRef.current?.state.selection.main.head ?? 0,
-      replaceRange: (from, to, text) => {
+      replaceRange: (from, to, text, written = []) => {
         const view = viewRef.current;
         if (!view) return;
-        view.dispatch({ changes: { from, to, insert: text }, selection: EditorSelection.range(from, from + text.length) });
+        view.dispatch({
+          changes: { from, to, insert: text },
+          selection: EditorSelection.range(from, from + text.length),
+          effects: written.length > 0 ? addWritten.of(written) : [],
+        });
         view.focus();
       },
+      markWritten: (spans) => viewRef.current?.dispatch({ effects: addWritten.of(spans) }),
+      written: () => (viewRef.current ? writtenSpans(viewRef.current.state) : []),
       markError: (from, to, message) => {
         const view = viewRef.current;
         if (!view) return;
@@ -380,7 +409,6 @@ export const SqlCodeEditor = forwardRef<SqlCodeEditorHandle, SqlCodeEditorProps>
         const start = Math.max(0, Math.min(from, length));
         const end = Math.max(start, Math.min(to, length));
         view.dispatch(setDiagnostics(view.state, [{ from: start, to: end === start ? Math.min(length, start + 1) : end, severity: 'error', message }]));
-        hasErrors.current = true;
       },
       clearErrors: () => {
         const view = viewRef.current;

@@ -108,8 +108,9 @@ one since, nothing is saved and the grid shows their value. Every change goes in
      completes best and fastest; set it as the model for suggestions to keep a
      larger model for Text to SQL. Models that refuse fill-in-the-middle, and
      the other providers, are asked through chat.
-   - Accepting a suggestion marks the tab as AI-written, as Text to SQL output
-     is, so its writes ask first even in **Unrestricted**.
+   - Accepting a suggestion marks the statement you were typing as AI-written,
+     as Text to SQL output is, so its writes ask first even in
+     **Unrestricted**.
 5. Tabs keep their text across restarts. The panel on the right has
    **History**, **Saved** scripts and the **Audit** log, where every change
    has its **Undo**.

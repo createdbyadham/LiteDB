@@ -26,7 +26,7 @@ import {
     type NewFileSystem,
 } from './dataFiles';
 import { evaluateScript } from '../sqlPolicy';
-import { setDefaultPolicy, setReadOnlyLock } from '../queryGate';
+import { recordDecision, setDefaultPolicy, setReadOnlyLock } from '../queryGate';
 import { canValidate } from '../sqlValidator';
 import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
@@ -35,7 +35,26 @@ import { PG_ROW_LOCATOR_EXPR, parsePgRowAddress, pgLocatorWhere } from './pgClie
 import { OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
 import { placeAfterStatement, statementAt, statementRanges } from '../sqlCursor';
-import { titleFromSql } from '../editorTabs';
+import { restoredTab, titleFromSql } from '../editorTabs';
+import { EditorState, Transaction, type StateCommand, type TransactionSpec } from '@codemirror/state';
+import { history, redo, undo } from '@codemirror/commands';
+import {
+    authorOf,
+    followRange,
+    mapSpans,
+    nonSpace,
+    removedSpans,
+    runAuthor,
+    storedSpans,
+    writtenAt,
+    writtenByAi,
+    YOU,
+    type AiSpan,
+    type AiWriting,
+    type Author,
+} from '../authorship';
+import { addWritten, authorship, changesOf, writtenSpans } from '../../components/SqlEditor/authorshipField';
+import { parseLog, setAuditSink } from '../auditLog';
 import { mysqlTarget, postgresTarget, serverHandoff } from '../mcpHandoff';
 import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
@@ -693,6 +712,121 @@ equal(
     [`${trigger};\n\nSELECT 2;\nSELECT 3;`, 'SELECT 2'],
 );
 equal('tab titles come from the first line of SQL', titleFromSql('-- note\nselect * from orders where id = 1', 'Query 1'), 'select * from orders where i…');
+
+process.stdout.write("\nWho wrote the editor's text\n");
+{
+    const span = [{ from: 5, to: 10 }];
+    const insert = (at: number, length: number) => ({ fromA: at, toA: at, fromB: at, toB: at + length });
+    equal("typing before the model's text moves it", mapSpans(span, [insert(0, 3)]), [{ from: 8, to: 13 }]);
+    equal('typing into it splits it around what was typed', mapSpans(span, [insert(7, 2)]), [{ from: 5, to: 7 }, { from: 9, to: 12 }]);
+    equal('typing right after it does not join it', mapSpans(span, [insert(10, 2)]), [{ from: 5, to: 10 }]);
+    equal('deleting from the middle leaves one span', mapSpans(span, [{ fromA: 6, toA: 8, fromB: 6, toB: 6 }]), [{ from: 5, to: 8 }]);
+    equal('several changes in one edit', mapSpans(span, [insert(0, 2), { fromA: 6, toA: 7, fromB: 8, toB: 8 }]), [{ from: 7, to: 11 }]);
+    equal('deleting all of it leaves nothing', mapSpans(span, [{ fromA: 4, toA: 11, fromB: 4, toB: 4 }]), []);
+
+    const ask = 'customers in Germany';
+    const query = "SELECT name FROM customers WHERE country = 'DE'";
+    const answer: AiWriting = { id: 'q', prompt: ask, model: 'model-a', size: nonSpace(query, 0, query.length) };
+    const model: Author = { provenance: 'ai', prompt: ask, model: 'model-a' };
+    const asWritten: AiSpan[] = [{ from: 0, to: query.length, writing: answer }];
+    /** `text` with `from..to` replaced by `insert`, and the spans after that edit. */
+    const edit = (text: string, spans: AiSpan[], from: number, to: number, insert: string): [string, AiSpan[]] => [
+        text.slice(0, from) + insert + text.slice(to),
+        mapSpans(spans, [{ fromA: from, toA: to, fromB: from, toB: from + insert.length }]),
+    ];
+    const whole = (text: string, spans: AiSpan[]) => authorOf(text, spans, 0, text.length);
+    equal('what undo gives back is what an edit removed, where it was', removedSpans(asWritten, [{ fromA: 40, toA: 60, fromB: 40, toB: 41 }]), [{ from: 40, to: 47, writing: answer }]);
+    equal('only what is not whitespace counts as written', nonSpace(' a\n\tbc ', 0, 7), 3);
+    equal("the model's query is the model's, with what it was asked", whole(query, asWritten), model);
+    const value = query.indexOf("'DE'") + 1;
+    equal("a tweak leaves it the model's", whole(...edit(query, asWritten, value, value + 2, 'FR')), model);
+    equal("cutting a clause leaves the rest the model's", whole(...edit(query, asWritten, query.indexOf(' WHERE'), query.length, '')), model);
+    equal('so does adding a longer one', whole(...edit(query, asWritten, query.length, query.length, " AND city = 'Berlin' AND signed_up > '2026-01-01' ORDER BY name")), model);
+    equal('typing over all of it makes it yours', whole(...edit(query, asWritten, 0, query.length, 'SELECT 1')), YOU);
+    equal('so does rewriting most of it, even with its first word kept', whole(...edit(query, asWritten, query.indexOf('name'), query.length, 'id, total FROM orders WHERE total > 5')), YOU);
+
+    const typed = 'DELETE FROM orders WHERE ';
+    const statement = `${typed}status = 'void'`;
+    const completed = [writtenAt(typed.length, "status = 'void'", { prompt: null, model: 'inline-model' })];
+    equal("an accepted suggestion makes the statement you were typing the model's", whole(statement, completed), { provenance: 'ai', prompt: null, model: 'inline-model' });
+    equal('typing over most of the suggestion makes it yours', whole(...edit(statement, completed, typed.length, typed.length + 12, 'total > 5')), YOU);
+
+    const mixed = `SELECT 1;\n\n${query}`;
+    const placed: AiSpan[] = [{ from: mixed.length - query.length, to: mixed.length, writing: answer }];
+    const statements = statementRanges(mixed);
+    equal('in a mix, each statement is put down to whoever wrote it', statements.map((r) => authorOf(mixed, placed, r.from, r.to)), [YOU, model]);
+    equal("a run with any of the model's statements is the model's, for the gate", [runAuthor([YOU, model]), runAuthor([YOU])], [model, YOU]);
+    check("the tab shows the sparkle while a statement in it is the model's", writtenByAi(mixed, placed, statements));
+    const [retyped, gone] = edit(mixed, placed, mixed.length - query.length, mixed.length, 'SELECT 2');
+    check('...and not once you have typed over it', !writtenByAi(retyped, gone, statementRanges(retyped)));
+    equal(
+        'spans saved with a tab are kept only where they fit its text',
+        storedSpans([{ from: 0, to: 5, writing: answer }, { from: 3, to: 50, writing: answer }, { from: 2, to: 2, writing: answer }, { from: 0, to: 4 }, null], 10),
+        [{ from: 0, to: 5, writing: answer }],
+    );
+    check('anything else saved there is ignored', storedSpans('nonsense', 10).length === 0);
+    const before = restoredTab({ id: 't', title: 'Query 1', sql: 'DELETE FROM t', provenance: 'ai', aiPrompt: 'empty t', aiModel: null });
+    equal(
+        "a tab saved as the model's before spans stays the model's from end to end",
+        before.ai?.map((s) => [s.from, s.to, s.writing.prompt, s.writing.size]),
+        [[0, 13, 'empty t', 11]],
+    );
+    check('...and keeps its sparkle', before.provenance === 'ai');
+    check('...and one saved as yours has none', restoredTab({ id: 't', title: 'Query 1', sql: 'SELECT 1', provenance: 'user', aiPrompt: null }).ai?.length === 0);
+    check(
+        'a tab whose saved spans no longer fit its text has no sparkle',
+        restoredTab({ id: 't', title: 'Query 1', sql: 'SELECT 1', provenance: 'ai', ai: [{ from: 0, to: 50, writing: answer }] }).provenance === 'user',
+    );
+
+    // The editor keeps the spans through its history, as a tab's editor state does.
+    let state = EditorState.create({ doc: 'SELECT 1;\n', extensions: [history(), authorship([])] });
+    let clock = 0;
+    // Each edit a second apart, so the history keeps them apart as it would a person's.
+    const apply = (spec: TransactionSpec) => {
+        clock += 1000;
+        state = state.update({ ...spec, annotations: Transaction.time.of(clock) }).state;
+    };
+    const press = (command: StateCommand) => command({ state, dispatch: (tr) => (state = tr.state) });
+    const spansNow = () => writtenSpans(state).map((s) => [s.from, s.to]);
+    apply({ changes: { from: 10, insert: 'DELETE FROM orders' }, effects: addWritten.of([writtenAt(10, 'DELETE FROM orders', { prompt: 'empty orders', model: 'model-a' })]) });
+    equal('Text to SQL marks what it wrote', spansNow(), [[10, 28]]);
+    apply({ changes: { from: 10, to: 28, insert: 'SELECT 2' }, userEvent: 'input.type' });
+    equal('typing over it takes it out', spansNow(), []);
+    press(undo);
+    check("undo gives the model's text back as the model's", state.doc.toString() === 'SELECT 1;\nDELETE FROM orders' && JSON.stringify(spansNow()) === '[[10,28]]');
+    press(redo);
+    equal('redo takes it out again', spansNow(), []);
+    press(undo);
+    press(undo);
+    check('undoing the answer takes it out with its text', state.doc.toString() === 'SELECT 1;\n' && spansNow().length === 0);
+    press(redo);
+    equal('redoing it puts both back', spansNow(), [[10, 28]]);
+    const end = state.doc.length;
+    apply({ changes: { from: end, insert: ' WHERE id = 1' }, userEvent: 'input.complete' });
+    apply({ effects: addWritten.of([writtenAt(end, ' WHERE id = 1', { prompt: null, model: 'inline-model' })]) });
+    equal('an accepted suggestion is marked once it is in', spansNow(), [[10, 28], [28, 41]]);
+    press(undo);
+    equal('undo takes it out with its text', spansNow(), [[10, 28]]);
+    press(redo);
+    equal("...and redo puts it back as the model's", spansNow(), [[10, 28], [28, 41]]);
+
+    process.stdout.write('\nWhen an error on screen goes stale\n');
+    const failed = { from: 10, to: 20 };
+    equal('an error stays with its statement while any of it is left', followRange(failed, [{ fromA: 12, toA: 15, fromB: 12, toB: 18 }]), { from: 10, to: 23 });
+    equal('fixing its start keeps the rest', followRange(failed, [{ fromA: 10, toA: 15, fromB: 10, toB: 16 }]), { from: 16, to: 21 });
+    equal('an edit before it moves it', followRange(failed, [insert(0, 5)]), { from: 15, to: 25 });
+    check(
+        'it goes once all of it is typed over or deleted',
+        followRange(failed, [{ fromA: 0, toA: 30, fromB: 0, toB: 8 }]) === null && followRange(failed, [{ fromA: 10, toA: 20, fromB: 10, toB: 10 }]) === null,
+    );
+    // The same, with the edits as the editor reports them.
+    const script = EditorState.create({ doc: 'SELEC * FROM orders;\nSELECT 2;' });
+    const [failedAt] = statementRanges(script.doc.toString());
+    const byHand = script.update({ changes: { from: 0, to: script.doc.length, insert: 'SELECT id FROM customers;' } });
+    check('replacing the whole script by hand leaves the error nothing to be about', followRange(failedAt, changesOf(byHand.changes)) === null);
+    const typo = script.update({ changes: { from: 0, to: 5, insert: 'SELECT' } });
+    equal('fixing the typo keeps it beside the statement', followRange(failedAt, changesOf(typo.changes)), { from: 6, to: 20 });
+}
 
 process.stdout.write('\nInline suggestions: what is sent\n');
 /** Prefix and suffix of the statement at the cursor, with the cursor where `|` is. */
@@ -1473,10 +1607,43 @@ async function triggerChecks(): Promise<void> {
     db.close();
 }
 
+/** A run that mixes your SQL with a model's puts each statement in the audit log under whoever wrote it. */
+async function auditAuthorChecks(): Promise<void> {
+    process.stdout.write('\nThe audit log says who wrote each statement\n');
+    const lines: string[] = [];
+    setAuditSink({ append: async (line) => void lines.push(line), read: async () => lines.join(''), location: () => 'memory' });
+    try {
+        const yours = classifyStatement('UPDATE orders SET status = 1 WHERE id = 2');
+        const theirs = classifyStatement('DELETE FROM orders WHERE id = 3');
+        await recordDecision({
+            statements: [yours, theirs],
+            decision: 'approved',
+            outcome: 'ok',
+            provenance: 'ai',
+            policy: 'guarded',
+            authors: new Map([
+                [yours, YOU],
+                [theirs, { provenance: 'ai', prompt: 'remove order 3', model: 'model-a' }],
+            ]),
+        });
+        equal(
+            'each entry names its own author',
+            parseLog(lines.join('')).map((e) => [e.provenance, e.prompt, e.model]),
+            [
+                ['user', null, null],
+                ['ai', 'remove order 3', 'model-a'],
+            ],
+        );
+    } finally {
+        setAuditSink(null);
+    }
+}
+
 definitionChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)
+    .then(auditAuthorChecks)
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)

@@ -265,6 +265,12 @@ export interface DecisionRecord {
     durationMs?: number | null;
     model?: string | null;
     prompt?: string | null;
+    /**
+     * Per statement, who wrote it, where a script mixes your SQL with a
+     * model's. Wins over provenance, model and prompt above, so no entry says
+     * a model wrote what you typed, or the other way round.
+     */
+    authors?: Map<StatementClassification, { provenance: Provenance; model: string | null; prompt: string | null }>;
     /** The connection it ran on, when that is not the active one. */
     connection?: { label: string; dialect: SqlDialect };
     /** Per statement, where statements of one script fared differently. Wins over the fields above. */
@@ -314,10 +320,15 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
             actualRows: record.actualRows ?? null,
             estimatedRows: record.estimatedRows ?? null,
         };
+        const author = record.authors?.get(statement) ?? {
+            provenance: record.provenance,
+            model: record.model ?? null,
+            prompt: record.prompt ?? null,
+        };
         const entry: AuditEntry = {
             id,
             at,
-            provenance: record.provenance,
+            provenance: author.provenance,
             connection: connection?.label ?? 'unknown',
             dialect: connection?.dialect ?? 'sqlite',
             sql: statement.sql,
@@ -331,8 +342,8 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
             estimatedRows: own.estimatedRows,
             actualRows: own.actualRows,
             durationMs: record.durationMs ?? null,
-            model: record.model ?? null,
-            prompt: record.prompt ?? null,
+            model: author.model,
+            prompt: author.prompt,
         };
         // Only a change that stuck can be undone.
         const undo = own.outcome === 'ok' ? record.undo?.get(statement) : undefined;

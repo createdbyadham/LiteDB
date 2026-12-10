@@ -63,10 +63,15 @@ is on. It is also the one mode where the audit log stops being a convenience
 and becomes the only record that anything happened, which is why, in YOLO,
 the log records your reads too.
 
-Provenance is sticky. Editing generated SQL does not make you its author
-(someone who tweaks one clause has not read the rest), and `ai` only ever
-tightens the gate. Accepting an inline suggestion makes a tab `ai` too.
-Clearing the editor resets it.
+Provenance follows the text, statement by statement. A statement is `ai`
+while a model wrote at least half of it, or while it still holds at least half
+of one answer a model gave. Editing generated SQL does not make you its author
+(someone who tweaks one clause has not read the rest), and accepting an inline
+suggestion makes the statement you were typing `ai`. Typing or pasting your
+own SQL over most of it makes it yours, and Undo brings the model's text back
+as the model's. A run with any `ai` statement in it is gated as generated, so
+`ai` only ever tightens the gate, and the audit log names each statement's own
+author.
 
 A connection tagged **production** opens read-only, for you and for any agent
 following the app, and turns the title bar red while it is on screen. Leaving

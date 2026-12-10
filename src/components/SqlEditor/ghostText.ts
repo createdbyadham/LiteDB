@@ -31,8 +31,8 @@ export interface GhostTextOptions {
   enabled: () => boolean;
   dialect: () => SqlDialect;
   catalog: () => ColumnCatalog | null;
-  /** A suggestion went in with Tab. */
-  onAccept: () => void;
+  /** A suggestion went in with Tab, at `from..to`. */
+  onAccept: (from: number, to: number) => void;
 }
 
 /** Show a suggestion, or clear it with null. */
@@ -88,7 +88,7 @@ export function currentGhost(view: EditorView): Ghost | null {
   return view.state.field(ghostField, false) ?? null;
 }
 
-function accept(view: EditorView, onAccept: () => void): boolean {
+function accept(view: EditorView, onAccept: GhostTextOptions['onAccept']): boolean {
   const ghost = currentGhost(view);
   if (!ghost) return false;
   view.dispatch({
@@ -98,7 +98,7 @@ function accept(view: EditorView, onAccept: () => void): boolean {
     userEvent: 'input.complete',
     scrollIntoView: true,
   });
-  onAccept();
+  onAccept(ghost.pos, ghost.pos + ghost.text.length);
   return true;
 }
 
