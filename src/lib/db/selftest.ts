@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatPostgresUrl, looksLikePostgresUrl, parsePostgresUrl } from './pgUrl';
 import { postgresConnectionId, sqliteConnectionId } from '../connectionId';
-import { parseLog, setAuditSink, type AuditEntry } from '../auditLog';
+import { parseLog, setAuditSink } from '../auditLog';
 import { record as recordAgentAudit } from '../../../mcp/src/audit';
 import { changedRows, fromAgent, isSampleEntry } from '../sampleTour';
 import { announceWhenInitialized } from '../agentActivity';
@@ -1770,7 +1770,7 @@ async function sampleGuideChecks(): Promise<void> {
         `entry for ${agent?.connection}, sample ${sample.label}`,
     );
     check("...and is read as the agent's change of rows", !!agent && fromAgent(agent) && changedRows(agent));
-    const own: AuditEntry = { ...agent, provenance: 'user', connection: sample.label, client: null };
+    const own = { ...agent, provenance: 'user' as const, connection: sample.label, client: null };
     check('a change run in the editor still counts', isSampleEntry(own, sample));
     check(
         "another database's entries do not",
