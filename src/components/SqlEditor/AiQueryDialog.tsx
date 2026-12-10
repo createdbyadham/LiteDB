@@ -106,12 +106,21 @@ function ModelCheck({ onOpenSettings }: { onOpenSettings: () => void }) {
   }, []);
   const missing = readiness?.status === 'missing' ? readiness : null;
 
+  // A live region has to be in the page before its text, or the text is not
+  // read out. The region mounts with the dialog, and a hosted provider's
+  // answer (no key saved) can come within the same frame, so the text is put
+  // in a moment later rather than as soon as it is known.
+  const spoken = missing ? `${missing.title}. ${missing.detail}` : '';
+  const [announced, setAnnounced] = useState('');
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnnounced(spoken), 250);
+    return () => window.clearTimeout(timer);
+  }, [spoken]);
+
   return (
     <>
-      {/* Read out when the check finds something missing, which is after the
-          dialog opened: a live region has to be in the page before its text. */}
       <p role="status" aria-live="polite" className="sr-only">
-        {missing ? `${missing.title}. ${missing.detail}` : ''}
+        {announced}
       </p>
       {missing && (
         <div className="flex items-start justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">

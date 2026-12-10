@@ -918,82 +918,6 @@ process.stdout.write("\nWho wrote the editor's text\n");
     equal('fixing the typo keeps it beside the statement', followRange(failedAt, changesOf(typo.changes)), { from: 6, to: 20 });
 }
 
-process.stdout.write('\nWhether Text to SQL can work, before a question is typed\n');
-{
-    const fresh: ProviderSetup = { provider: 'ollama', apiKey: '', endpoint: 'http://localhost:11434/v1', model: 'llama3' };
-    equal('a fresh install asks Ollama first', textToSqlReadiness(fresh), { status: 'ask', endpoint: 'http://localhost:11434/v1' });
-    equal(
-        'Ollama not running: it says so, and what else works',
-        textToSqlReadiness(fresh, { reached: false }),
-        {
-            status: 'missing',
-            title: 'Text to SQL needs a model',
-            detail: 'Ollama did not answer at http://localhost:11434/v1. Start Ollama, or add an OpenAI, Claude or Gemini key.',
-        },
-    );
-    equal('Ollama with the model: ready, llama3 being llama3:latest', textToSqlReadiness(fresh, { reached: true, models: ['qwen2.5-coder:7b', 'llama3:latest'] }), { status: 'ready' });
-    const pull = textToSqlReadiness(fresh, { reached: true, models: ['qwen2.5-coder:7b'] });
-    equal('Ollama without it: the command that downloads it', pull, {
-        status: 'missing',
-        title: 'Ollama does not have llama3',
-        detail: 'Download it with ollama pull llama3, or choose a model it has in Settings.',
-        command: 'ollama pull llama3',
-    });
-    check('...which the detail spells out word for word', pull.status === 'missing' && !!pull.command && pull.detail.includes(pull.command));
-    equal('...and with none pulled at all, the same', textToSqlReadiness(fresh, { reached: true, models: [] }).status, 'missing');
-    equal(
-        'a model named with its tag is matched by the whole name',
-        [
-            textToSqlReadiness({ ...fresh, model: 'qwen2.5-coder:7b' }, { reached: true, models: ['qwen2.5-coder:7b'] }).status,
-            textToSqlReadiness({ ...fresh, model: 'qwen2.5-coder:7b' }, { reached: true, models: ['qwen2.5-coder:latest'] }).status,
-        ],
-        ['ready', 'missing'],
-    );
-    equal('...whatever its case: only a model surely not there counts as missing', textToSqlReadiness({ ...fresh, model: 'Llama3' }, { reached: true, models: ['llama3:latest'] }).status, 'ready');
-    equal('Ollama answering without a list (an older one): ready, it cannot tell', textToSqlReadiness(fresh, { reached: true, models: null }), { status: 'ready' });
-    equal(
-        'a blank model name names no download: the request says what is wrong',
-        textToSqlReadiness({ ...fresh, model: '  ' }, { reached: true, models: ['qwen2.5-coder:7b'] }),
-        { status: 'ready' },
-    );
-    equal('Ollama with no endpoint: set one, by the name the field has', textToSqlReadiness({ ...fresh, endpoint: '  ' }), {
-        status: 'missing',
-        title: 'Text to SQL needs an endpoint',
-        detail: 'Set the endpoint of your Ollama server in Settings, or add an OpenAI, Claude or Gemini key.',
-    });
-
-    const claude: ProviderSetup = { provider: 'anthropic', apiKey: 'sk-ant-1', model: 'claude-sonnet-5-5' };
-    equal('a hosted provider with a key is ready, and nothing is asked', textToSqlReadiness(claude), { status: 'ready' });
-    equal('...without one, it names the key to paste', textToSqlReadiness({ ...claude, apiKey: ' ' }), {
-        status: 'missing',
-        title: 'Claude needs an API key',
-        detail: 'Paste an Anthropic API key in Settings, or choose another provider.',
-    });
-    equal(
-        'OpenAI and Gemini name theirs',
-        [
-            textToSqlReadiness({ provider: 'openai', apiKey: '', model: 'gpt-4o-mini' }),
-            textToSqlReadiness({ provider: 'gemini', apiKey: '', model: 'gemini-2.5-flash' }),
-        ].map((r) => (r.status === 'missing' ? r.detail : r.status)),
-        ['Paste an OpenAI API key in Settings, or choose another provider.', 'Paste a Google AI Studio key in Settings, or choose another provider.'],
-    );
-
-    const lmStudio: ProviderSetup = { provider: 'openai-compatible', apiKey: '', endpoint: 'http://localhost:1234/v1', model: 'qwen2.5-7b-instruct' };
-    equal('a compatible server over http (LM Studio, one on the network) is asked', [textToSqlReadiness(lmStudio).status, textToSqlReadiness({ ...lmStudio, endpoint: 'http://192.168.1.20:8000/v1' }).status], ['ask', 'ask']);
-    equal(
-        '...and not running, it says where it looked',
-        textToSqlReadiness(lmStudio, { reached: false }),
-        { status: 'missing', title: 'Text to SQL needs a model', detail: 'Nothing answered at http://localhost:1234/v1. Start the server, or choose another provider.' },
-    );
-    equal('...answering at all, it is ready: only Ollama names its models reliably', textToSqlReadiness(lmStudio, { reached: true, models: ['other-model'] }), { status: 'ready' });
-    equal(
-        'a compatible endpoint over https is a hosted service: never asked, ready with or without a key',
-        textToSqlReadiness({ ...lmStudio, endpoint: 'https://openrouter.ai/api/v1' }),
-        { status: 'ready' },
-    );
-    equal('a compatible provider with no endpoint: set one', textToSqlReadiness({ ...lmStudio, endpoint: undefined }).status, 'missing');
-}
-
 process.stdout.write('\nInline suggestions: what is sent\n');
 /** Prefix and suffix of the statement at the cursor, with the cursor where `|` is. */
 function around(sqlWithCursor: string): [string, string] | null {
@@ -1123,6 +1047,82 @@ async function suggesterChecks(): Promise<void> {
 
     const hung = new InlineSuggester(() => new Promise<string | null>(() => undefined), { timeoutMs: 20 });
     check('a request that never answers frees the slot', (await hung.suggest(prompt('f'))).kind === 'failed');
+}
+
+process.stdout.write('\nWhether Text to SQL can work, before a question is typed\n');
+{
+    const fresh: ProviderSetup = { provider: 'ollama', apiKey: '', endpoint: 'http://localhost:11434/v1', model: 'llama3' };
+    equal('a fresh install asks Ollama first', textToSqlReadiness(fresh), { status: 'ask', endpoint: 'http://localhost:11434/v1' });
+    equal(
+        'Ollama not running: it says so, and what else works',
+        textToSqlReadiness(fresh, { reached: false }),
+        {
+            status: 'missing',
+            title: 'Text to SQL needs a model',
+            detail: 'Ollama did not answer at http://localhost:11434/v1. Start Ollama, or add an OpenAI, Claude or Gemini key.',
+        },
+    );
+    equal('Ollama with the model: ready, llama3 being llama3:latest', textToSqlReadiness(fresh, { reached: true, models: ['qwen2.5-coder:7b', 'llama3:latest'] }), { status: 'ready' });
+    const pull = textToSqlReadiness(fresh, { reached: true, models: ['qwen2.5-coder:7b'] });
+    equal('Ollama without it: the command that downloads it', pull, {
+        status: 'missing',
+        title: 'Ollama does not have llama3',
+        detail: 'Download it with ollama pull llama3, or choose a model it has in Settings.',
+        command: 'ollama pull llama3',
+    });
+    check('...which the detail spells out word for word', pull.status === 'missing' && !!pull.command && pull.detail.includes(pull.command));
+    equal('...and with none pulled at all, the same', textToSqlReadiness(fresh, { reached: true, models: [] }).status, 'missing');
+    equal(
+        'a model named with its tag is matched by the whole name',
+        [
+            textToSqlReadiness({ ...fresh, model: 'qwen2.5-coder:7b' }, { reached: true, models: ['qwen2.5-coder:7b'] }).status,
+            textToSqlReadiness({ ...fresh, model: 'qwen2.5-coder:7b' }, { reached: true, models: ['qwen2.5-coder:latest'] }).status,
+        ],
+        ['ready', 'missing'],
+    );
+    equal('...whatever its case: only a model surely not there counts as missing', textToSqlReadiness({ ...fresh, model: 'Llama3' }, { reached: true, models: ['llama3:latest'] }).status, 'ready');
+    equal('Ollama answering without a list (an older one): ready, it cannot tell', textToSqlReadiness(fresh, { reached: true, models: null }), { status: 'ready' });
+    equal(
+        'a blank model name names no download: the request says what is wrong',
+        textToSqlReadiness({ ...fresh, model: '  ' }, { reached: true, models: ['qwen2.5-coder:7b'] }),
+        { status: 'ready' },
+    );
+    equal('Ollama with no endpoint: set one, by the name the field has', textToSqlReadiness({ ...fresh, endpoint: '  ' }), {
+        status: 'missing',
+        title: 'Text to SQL needs an endpoint',
+        detail: 'Set the endpoint of your Ollama server in Settings, or add an OpenAI, Claude or Gemini key.',
+    });
+
+    const claude: ProviderSetup = { provider: 'anthropic', apiKey: 'sk-ant-1', model: 'claude-sonnet-5-5' };
+    equal('a hosted provider with a key is ready, and nothing is asked', textToSqlReadiness(claude), { status: 'ready' });
+    equal('...without one, it names the key to paste', textToSqlReadiness({ ...claude, apiKey: ' ' }), {
+        status: 'missing',
+        title: 'Claude needs an API key',
+        detail: 'Paste an Anthropic API key in Settings, or choose another provider.',
+    });
+    equal(
+        'OpenAI and Gemini name theirs',
+        [
+            textToSqlReadiness({ provider: 'openai', apiKey: '', model: 'gpt-4o-mini' }),
+            textToSqlReadiness({ provider: 'gemini', apiKey: '', model: 'gemini-2.5-flash' }),
+        ].map((r) => (r.status === 'missing' ? r.detail : r.status)),
+        ['Paste an OpenAI API key in Settings, or choose another provider.', 'Paste a Google AI Studio key in Settings, or choose another provider.'],
+    );
+
+    const lmStudio: ProviderSetup = { provider: 'openai-compatible', apiKey: '', endpoint: 'http://localhost:1234/v1', model: 'qwen2.5-7b-instruct' };
+    equal('a compatible server over http (LM Studio, one on the network) is asked', [textToSqlReadiness(lmStudio).status, textToSqlReadiness({ ...lmStudio, endpoint: 'http://192.168.1.20:8000/v1' }).status], ['ask', 'ask']);
+    equal(
+        '...and not running, it says where it looked',
+        textToSqlReadiness(lmStudio, { reached: false }),
+        { status: 'missing', title: 'Text to SQL needs a model', detail: 'Nothing answered at http://localhost:1234/v1. Start the server, or choose another provider.' },
+    );
+    equal('...answering at all, it is ready: only Ollama names its models reliably', textToSqlReadiness(lmStudio, { reached: true, models: ['other-model'] }), { status: 'ready' });
+    equal(
+        'a compatible endpoint over https is a hosted service: never asked, ready with or without a key',
+        textToSqlReadiness({ ...lmStudio, endpoint: 'https://openrouter.ai/api/v1' }),
+        { status: 'ready' },
+    );
+    equal('a compatible provider with no endpoint: set one', textToSqlReadiness({ ...lmStudio, endpoint: undefined }).status, 'missing');
 }
 
 process.stdout.write('\nCSV, Excel and JSON files opened read-only\n');
@@ -1477,10 +1477,11 @@ equal(
     perchAt('approval', { left: 0, right: 640, top: 20 }, 640),
     { x: 504, y: 0, edge: 20 },
 );
-// A dialog's height is capped at the window's less 8rem (ui/dialog.tsx), so
-// a centred one's top edge is at least 4rem, 64 px, down.
+// 64 px is as high as a centred dialog's top edge goes, its height being
+// capped at the window's less 8rem in ui/dialog.tsx. That cap is CSS, which
+// this check cannot see: it checks only that Star fits above such an edge.
 equal(
-    'a centred dialog of capped height is at least 64 px down, and there Star peeks out in full',
+    'a dialog edge 64 px down: Star peeks out in full at y 20',
     perchAt('approval', { left: 280, right: 920, top: 64 }, 1200),
     { x: 784, y: 20, edge: 64 },
 );
