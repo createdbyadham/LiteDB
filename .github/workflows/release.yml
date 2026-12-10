@@ -36,6 +36,12 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# Text search's @huggingface/transformers brings in onnxruntime-node, whose
+# install downloads its CUDA libraries from NuGet on Linux x64. Nothing here
+# runs a model on a GPU, so the download is only time and a way to fail.
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
 jobs:
   publish:
     name: ${{ matrix.name }}
