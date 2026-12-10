@@ -136,8 +136,9 @@ export function CommandPalette() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      {/* Marked so Ctrl+, can open Settings in its place (see settings-dialog.tsx). */}
-      <DialogContent data-command-palette className="overflow-hidden p-0 sm:max-w-xl top-[22%] translate-y-0">
+      {/* Marked so Ctrl+, can open Settings in its place (see settings-dialog.tsx). A column, so in a
+          window too short for all of it the list gives up room (it scrolls) and the line of keys under it stays. */}
+      <DialogContent data-command-palette className="flex flex-col overflow-hidden p-0 sm:max-w-xl top-[22%] translate-y-0">
         <DialogTitle className="sr-only">Command palette</DialogTitle>
         <Command loop>
           <CommandInput placeholder={onDatabase ? `Search tables and commands in ${active?.name}…` : 'Search commands and connections…'} />

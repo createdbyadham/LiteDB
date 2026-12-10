@@ -1400,6 +1400,13 @@ equal(
     perchAt('approval', { left: 0, right: 640, top: 20 }, 640),
     { x: 504, y: 0, edge: 20 },
 );
+// A dialog's height is capped at the window's less 8rem (ui/dialog.tsx), so
+// a centred one's top edge is at least 4rem, 64 px, down.
+equal(
+    'a centred dialog of capped height is at least 64 px down, and there Star peeks out in full',
+    perchAt('approval', { left: 280, right: 920, top: 64 }, 1200),
+    { x: 784, y: 20, edge: 64 },
+);
 equal('a dialog taller than the window hides it, still inside the window', perchAt('dialog', { left: 0, right: 480, top: -30 }, 480), { x: 344, y: 0, edge: -30 });
 equal(
     'measured again in a window made taller, it peeks out in full',
