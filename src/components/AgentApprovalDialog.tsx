@@ -6,7 +6,8 @@
 // Closing the card declines: the safe way to be wrong is that nothing runs.
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { Bot, ShieldAlert } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
+import { AgentIcon } from '@/components/AgentIcon';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -182,7 +183,7 @@ export function AgentApprovalDialog() {
             {request.destructive ? (
               <ShieldAlert className="h-4 w-4 text-destructive" />
             ) : (
-              <Bot className="h-4 w-4 text-key" />
+              <AgentIcon client={request.client} className="h-4 w-4 text-key" />
             )}
             {agent} wants to change {target}
           </DialogTitle>

@@ -21,6 +21,7 @@ const HOSTS: [RegExp, string][] = [
   [/goose/i, 'Goose'],
   [/copilot|vscode|visual studio code/i, 'VS Code'],
   [/codex/i, 'Codex'],
+  [/opencode/i, 'OpenCode'],
   [/gemini/i, 'Gemini CLI'],
 ];
 

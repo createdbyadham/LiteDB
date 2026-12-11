@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bot, Check, RefreshCw, ShieldX, User } from 'lucide-react';
+import { AgentIcon } from '@/components/AgentIcon';
 import { agentName } from '@/components/Mascot/narrate';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -169,7 +170,11 @@ export function AuditLogView() {
                                         {/* Who and what, and when. */}
                                         <div className="flex min-w-0 items-center gap-1.5 text-xs leading-5">
                                             {entry.provenance === 'ai' ? (
-                                                <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                                entry.client ? (
+                                                    <AgentIcon client={entry.client} className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                                ) : (
+                                                    <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                                )
                                             ) : (
                                                 <User className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                                             )}
