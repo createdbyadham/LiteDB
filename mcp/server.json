@@ -8,12 +8,12 @@
     { "src": "https://raw.githubusercontent.com/createdbyadham/LiteDB/main/src-tauri/icons/256x256.png", "mimeType": "image/png", "sizes": ["256x256"] }
   ],
   "repository": { "url": "https://github.com/createdbyadham/LiteDB", "source": "github", "subfolder": "mcp" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "litedb-mcp",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "transport": { "type": "stdio" },
       "environmentVariables": [
         { "name": "LITEDB_SQLITE_PATH", "description": "Path to a SQLite file. Leave both unset to follow the database open in the LiteDB app." },

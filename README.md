@@ -18,9 +18,9 @@ Claude Code to Undo.
 
 <div align="center">
 
-[![Download for macOS](https://img.shields.io/badge/macOS-Download-111111?style=for-the-badge&logo=apple)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0)
-[![Download for Windows](https://img.shields.io/badge/Windows-Download-0078D4?style=for-the-badge&logo=windows)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0)
-[![Download for Linux](https://img.shields.io/badge/Linux-Download-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0)
+[![Download for macOS](https://img.shields.io/badge/macOS-Download-111111?style=for-the-badge&logo=apple)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0)
+[![Download for Windows](https://img.shields.io/badge/Windows-Download-0078D4?style=for-the-badge&logo=windows)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0)
+[![Download for Linux](https://img.shields.io/badge/Linux-Download-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0)
 
 </div>
 
@@ -35,17 +35,17 @@ If this would make you trust an agent with your database, a ⭐ helps others fin
 ## Install
 
 - **macOS:** `brew install --cask createdbyadham/tap/litedb`, or download the
-  [Apple silicon](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_aarch64.dmg)
-  or [Intel](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_x64.dmg)
+  [Apple silicon](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB_2.11.0_aarch64.dmg)
+  or [Intel](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB_2.11.0_x64.dmg)
   .dmg. Signed and notarized by Apple.
 - **Windows:** Scoop (below), `winget install AdhamEhab.LiteDB` once its winget
   listing is approved, or download the
-  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_x64-setup.exe).
+  [installer](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB_2.11.0_x64-setup.exe).
   The installer is not code-signed yet, so SmartScreen may warn: choose
   **More info**, then **Run anyway**.
-- **Linux:** [AppImage](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_amd64.AppImage),
-  [.deb](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB_2.10.0_amd64.deb)
-  or [.rpm](https://github.com/createdbyadham/LiteDB/releases/download/v2.10.0/LiteDB-2.10.0-1.x86_64.rpm).
+- **Linux:** [AppImage](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB_2.11.0_amd64.AppImage),
+  [.deb](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB_2.11.0_amd64.deb)
+  or [.rpm](https://github.com/createdbyadham/LiteDB/releases/download/v2.11.0/LiteDB-2.11.0-1.x86_64.rpm).
 
 ```powershell
 scoop bucket add litedb https://github.com/createdbyadham/scoop-bucket

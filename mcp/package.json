@@ -1,6 +1,6 @@
 {
   "name": "litedb-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mcpName": "io.github.createdbyadham/litedb",
   "description": "MCP server for SQLite, PostgreSQL and MySQL from LiteDB desktop: an agent's writes are previewed with their row count and held for approval",
   "license": "MIT",
