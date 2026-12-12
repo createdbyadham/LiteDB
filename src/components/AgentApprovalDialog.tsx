@@ -6,7 +6,6 @@
 // Closing the card declines: the safe way to be wrong is that nothing runs.
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { ShieldAlert } from 'lucide-react';
 import { AgentIcon } from '@/components/AgentIcon';
 import { Button } from '@/components/ui/button';
 import {
@@ -122,16 +121,19 @@ function DiffTable({ diff, affected }: { diff: ApprovalDiff; affected: number | 
   );
 }
 
-function useCountdown(until: string | undefined): string {
+/**
+ * Time left to answer. Its own component, keyed by the request, so its clock
+ * starts when the card shows. The dialog is mounted for the app's whole life:
+ * a clock kept there is as old as its last tick when the next request arrives.
+ */
+function Countdown({ until }: { until: string }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!until) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [until]);
-  if (!until) return '';
+  }, []);
   const left = Math.max(0, Math.round((Date.parse(until) - now) / 1000));
-  return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+  return <>{`${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`}</>;
 }
 
 export function AgentApprovalDialog() {
@@ -141,7 +143,6 @@ export function AgentApprovalDialog() {
   const token = request?.token;
   const [typed, setTyped] = useState('');
   const [sending, setSending] = useState(false);
-  const left = useCountdown(request?.expiresAt);
 
   // A new request starts clean: a phrase typed for one can never approve the next.
   useEffect(() => {
@@ -180,11 +181,7 @@ export function AgentApprovalDialog() {
       <DialogContent data-mascot-perch="approval" className="z-[61] sm:max-w-[640px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            {request.destructive ? (
-              <ShieldAlert className="h-4 w-4 text-destructive" />
-            ) : (
-              <AgentIcon client={request.client} className="h-4 w-4 text-key" />
-            )}
+            <AgentIcon client={request.client} className="h-4 w-4 text-key" />
             {agent} wants to change {target}
           </DialogTitle>
           <DialogDescription>
@@ -220,7 +217,7 @@ export function AgentApprovalDialog() {
         <DialogFooter className="items-center gap-2 sm:justify-between">
           <span className="text-xs text-muted-foreground">
             {requests.length > 1 ? `${requests.length - 1} more waiting · ` : ''}
-            {agent} is waiting · expires in {left}
+            {agent} is waiting · expires in <Countdown key={request.token} until={request.expiresAt} />
           </span>
           <div className="flex gap-2">
             <Button variant="outline" onClick={() => void answer('declined')} disabled={sending}>

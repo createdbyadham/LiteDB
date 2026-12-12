@@ -9,9 +9,8 @@ change, or your own, can be undone from the audit log.
 It is also an everyday client: a real SQL editor with Text to SQL, inline
 editing, saved connections, SSH tunnels and production tags.
 
-To try it in about a minute, click **Try it with a sample database** on the
-first screen: a small shop database, with a guide that goes from connecting
-Claude Code to Undo.
+To try it in about a minute, click **Try it on a sample shop database** on the
+first screen. A guide takes you from connecting Claude Code to Undo.
 
 <sub>Not the LiteDB embedded database for .NET, which is
 [litedb-org/LiteDB](https://github.com/litedb-org/LiteDB).</sub>

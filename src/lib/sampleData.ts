@@ -30,6 +30,14 @@ const COUNTRIES = [
     'DE', 'FR', 'NL', 'ES', 'FR', 'FR', 'GB', 'IT', 'FR', 'US',
     'DE', 'SE', 'FR', 'NL', 'GB', 'US', 'DE', 'ES', 'SE', 'IT',
 ];
+/** What that change does, row by row, for the first screen to show before it is made. */
+export const SAMPLE_CHANGE = {
+    column: 'country',
+    from: 'FR',
+    to: 'DE',
+    ids: COUNTRIES.flatMap((country, i) => (country === 'FR' ? [i + 1] : [])),
+    tableRows: FIRST.length,
+};
 const PLANS = ['free', 'pro', 'team'];
 const STATUSES = ['shipped', 'shipped', 'shipped', 'pending', 'refunded'];
 const PRODUCTS: [string, number][] = [

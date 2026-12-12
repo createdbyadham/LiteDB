@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The first screen says what LiteDB is for.** With nothing saved yet, it says that by default no change from an agent runs until you have seen it and approved it. A Connect your agent card opens the Agents tab in Settings, and the sample database's card names Cursor and other MCP agents besides Claude Code.
-- **Approvals and the audit log show the agent's own logo.** Claude Code, Claude, Cursor, VS Code, Windsurf, Zed, Cline, Gemini CLI and OpenCode show theirs in place of a robot. Any other agent keeps the robot.
+- **The first screen says what LiteDB is for.** With nothing saved yet, it says that no change runs until you approve it. The sample database's card is redrawn: it shows the approval the sample leads to, with the rows an agent would change, and names Cursor and other MCP agents besides Claude Code. A Connect your agent card opens the Agents tab in Settings.
+- **Approvals and the audit log show the agent's own logo.** Claude Code, Claude, Cursor, VS Code, Windsurf, Zed, Cline, Gemini CLI and OpenCode show theirs in place of a robot, and on a destructive statement in place of the red shield. Any other agent keeps the robot.
 - **Text to SQL says what it needs before you type a question.** On a fresh install it failed only after you had asked, and pointed to a Settings tab that does not exist. It now checks for a saved key, or for a running Ollama with its model, as it opens, says what is missing, and links to the AI provider tab.
 - **Approval cards drop a table size they do not know.** On a table of more than 200 rows a card could say "Affects 1,204 of 200+ rows". It now says "Affects 1,204 rows".
 - **The update prompt is shorter.** It says which version is ready to install, and no longer shows the release notes as raw text.
@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A MySQL event that drops a table or deletes every row could ask only for a schema change.** CREATE EVENT was approved as a change to the event, whatever its body did, and so was an ALTER EVENT whose new body deletes every row. The body after DO runs on the schedule with nobody asked again, so it now counts: an event that drops a table or deletes every row is destructive and asks for the table's name to be typed. An event whose body only reads is still a schema change.
 - **The window could open past the edge of a small screen.** On a 1366x768 laptop its bottom ran off the screen. It now opens centered and fits the screen, and can be made as small as 640x520.
 - **A long approval hid its Approve and Decline buttons in a short window.** Dialogs now stay inside the window and scroll.
-- **The sample guide could get stuck on "Connect your agent".** It did not recognize an agent's changes, or an agent that had connected before the guide opened. It now ticks that step off when the agent connects, follows the change through to Undo, and gives you the prompt to paste from the start.
+- **The sample guide could get stuck on "Connect your agent".** It did not recognize an agent's changes, or an agent that had connected before the guide opened. It now ticks that step off when the agent connects, follows the change through to Undo, and gives you the prompt to paste from the start. Its last step says how many rows your change really touched. It used to say 13 customers whatever had run.
+- **An approval could open with the wrong time left.** The countdown started from the last time a card was on screen, so a new request could show a wrong time for its first second.
+- **The Undo button sat against the text of its message.** There is now a gap between them.
 - **The audit log said an answered request "Did not run".** A request you approved or declined now reads "Asked for approval". One that nobody answered still says it did not run.
 - **The macOS app had no icon.** Its icon file was damaged, so the app and the .dmg had none that macOS could read.
 - **Screen readers could miss what Star says.** Star's lines are now read out, with a dialog open too, and Star no longer covers the hint on editing cells.

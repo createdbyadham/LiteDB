@@ -48,6 +48,7 @@ import { takePendingCommand, useAppCommand } from '@/lib/commands';
 import { openSampleDatabase, sampleFirstTable } from '@/lib/sampleDatabase';
 import { restartTour } from '@/lib/sampleTour';
 import { ConnectionDialog, type ServerEngine } from './ConnectionDialog';
+import { SampleCard } from './SampleCard';
 
 function relativeTime(iso: string | null): string {
   if (!iso) return 'never opened';
@@ -310,31 +311,13 @@ const ConnectionsView = () => {
             <h1 className="text-lg font-semibold">{empty ? 'Welcome to LiteDB' : 'Connections'}</h1>
             <p className="text-sm text-muted-foreground">
               {empty
-                ? 'Let AI agents work on your databases. By default, no change from an agent runs until you have seen it and approved it.'
+                ? 'Let AI agents work on your databases. No change runs until you approve it.'
                 : 'Open a file or drop one here, or connect to PostgreSQL or MySQL.'}
             </p>
           </div>
         </div>
 
-        {empty && inTauri() && (
-          <button
-            type="button"
-            onClick={() => void trySample()}
-            disabled={openingSample}
-            className="group mb-3 flex w-full items-center gap-3 rounded-xl border border-key/40 bg-key/5 p-4 text-left transition-colors hover:bg-key/10"
-          >
-            <span className="rounded-lg bg-key/15 p-2 text-key">
-              {openingSample ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShoppingBag className="h-4 w-4" />}
-            </span>
-            <span className="flex-1">
-              <span className="block text-sm font-medium">Try it on a sample shop database</span>
-              <span className="block text-xs text-muted-foreground">
-                Point Claude Code, Cursor or any MCP agent at it, approve the exact rows it changes, then undo them. About
-                a minute.
-              </span>
-            </span>
-          </button>
-        )}
+        {empty && inTauri() && <SampleCard opening={openingSample} onOpen={() => void trySample()} />}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-8">
           <button
