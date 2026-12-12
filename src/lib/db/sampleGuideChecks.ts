@@ -7,7 +7,7 @@
 
 import { parseLog, setAuditSink } from '../auditLog';
 import { record as recordAgentAudit } from '../../../mcp/src/audit';
-import { changedRows, fromAgent, isSampleEntry } from '../sampleTour';
+import { changedRows, fromAgent, isSampleEntry, restartTour, sampleTour, trackEntry, updateTour } from '../sampleTour';
 import { agentsConnected, announceWhenInitialized } from '../agentActivity';
 import { classifyStatement } from '../sqlClassifier';
 import { sqliteConnectionId } from '../connectionId';
@@ -67,6 +67,22 @@ async function auditChecks(check: Check, equal: Equal): Promise<void> {
         !isSampleEntry({ ...agent, connection: sqliteConnectionId('C:\\Users\\me\\data\\shop.db') }, sample),
     );
     check('no entry does not', !isSampleEntry(undefined, sample));
+
+    // What step 3 says was changed, and by whom.
+    const says = () => [sampleTour().changedBy, sampleTour().rows, sampleTour().undone];
+    restartTour();
+    trackEntry(agent);
+    equal('the guide names the rows the agent changed', says(), ['agent', SAMPLE_FRENCH_CUSTOMERS, false]);
+    trackEntry({ ...agent, actualRows: 8 });
+    equal('...and the latest change, the one the Undo message is about', says(), ['agent', 8, false]);
+    trackEntry({ ...agent, decision: 'declined', outcome: 'not-run', actualRows: null });
+    equal('...not one that was declined', says(), ['agent', 8, false]);
+    trackEntry({ ...own, sql: `${own.sql} /* undo of ${agent.id} */` });
+    equal('putting it back is not a change of its own', says(), ['agent', 8, false]);
+    updateTour({ undone: true });
+    trackEntry({ ...own, actualRows: 2 });
+    equal('a change after the undo does not reopen the step', says(), ['agent', 8, true]);
+    restartTour();
 }
 
 /**

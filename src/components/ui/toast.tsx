@@ -23,7 +23,7 @@ const ToastViewport = React.forwardRef<
 ToastViewport.displayName = ToastPrimitives.Viewport.displayName
 
 const toastVariants = cva(
-  "group pointer-events-auto relative flex w-auto max-w-[min(36rem,calc(100vw-6rem))] items-start overflow-hidden rounded-xl border px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)] transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] data-[swipe=cancel]:translate-y-0 data-[swipe=end]:translate-y-[var(--radix-toast-swipe-end-y)] data-[swipe=move]:translate-y-[var(--radix-toast-swipe-move-y)] data-[swipe=move]:transition-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=open]:slide-in-from-top-2 data-[state=closed]:fade-out-0",
+  "group pointer-events-auto relative flex w-auto max-w-[min(36rem,calc(100vw-6rem))] items-start gap-4 overflow-hidden rounded-xl border px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)] transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] data-[swipe=cancel]:translate-y-0 data-[swipe=end]:translate-y-[var(--radix-toast-swipe-end-y)] data-[swipe=move]:translate-y-[var(--radix-toast-swipe-move-y)] data-[swipe=move]:transition-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=open]:slide-in-from-top-2 data-[state=closed]:fade-out-0",
   {
     variants: {
       variant: {

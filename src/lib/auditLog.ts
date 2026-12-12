@@ -115,6 +115,11 @@ export function newAuditId(): string {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** The entry Undo writes for putting a change back, marked in its SQL by runUndo. */
+export function isUndoEntry(entry: AuditEntry): boolean {
+    return entry.sql.includes('/* undo of ');
+}
+
 /**
  * One entry, one line. Newlines inside the SQL are escaped by JSON.stringify,
  * so a line is always a whole record and a truncated write can only ever cost

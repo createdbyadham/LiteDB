@@ -337,7 +337,10 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
               <Step n={3} state={states[2]} last>
                 <p>
                   {tour.changedBy === 'agent' ? 'The agent' : 'You'} changed{' '}
-                  <span className="font-mono tabular-nums text-foreground">{SAMPLE_FRENCH_CUSTOMERS}</span> customers. Click{' '}
+                  <span className="font-mono tabular-nums text-foreground">
+                    {tour.rows ? `${tour.rows.toLocaleString('en-US')} ${tour.rows === 1 ? 'row' : 'rows'}` : 'some rows'}
+                  </span>
+                  . Click{' '}
                   <span className="font-medium text-foreground">Undo</span> on the message that appeared, or in the audit log,
                   which also names who did it.
                 </p>

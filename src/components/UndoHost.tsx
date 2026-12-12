@@ -16,7 +16,7 @@ import {
 import { agentName } from '@/components/Mascot/narrate';
 import { ToastAction } from '@/components/ui/toast';
 import { useToast } from '@/hooks/use-toast';
-import { AUDIT_RECORDED, type AuditEntry } from '@/lib/auditLog';
+import { AUDIT_RECORDED, isUndoEntry, type AuditEntry } from '@/lib/auditLog';
 import { useActiveConnection } from '@/lib/db/connections';
 import { loadUndo, planUndoFor, runUndo } from '@/lib/db/undo';
 import { mascot } from '@/lib/mascot';
@@ -113,7 +113,7 @@ export function UndoHost() {
     useEffect(() => {
         const recorded = (event: Event) => {
             const entry = (event as CustomEvent<AuditEntry | undefined>).detail;
-            if (!entry?.undo || entry.outcome !== 'ok' || entry.sql.includes('/* undo of ')) return;
+            if (!entry?.undo || entry.outcome !== 'ok' || isUndoEntry(entry)) return;
             const who = entry.client ? agentName(entry.client) : null;
             const what = entry.actualRows ? `${rows(entry.actualRows)} changed.` : `${entry.verb} ran.`;
             toast({

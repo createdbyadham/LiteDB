@@ -3,13 +3,15 @@
 // small enough to reset from the card.
 
 import { useSyncExternalStore } from 'react';
-import type { AuditEntry } from './auditLog';
+import { isUndoEntry, type AuditEntry } from './auditLog';
 
 export interface TourState {
     /** An agent was connected while the guide was showing, or sent anything at all to the sample. */
     connected: boolean;
-    /** A write changed rows in the sample: who sent it. */
+    /** A write changed rows in the sample: who sent it. The latest one, until one is undone. */
     changedBy: 'agent' | 'you' | null;
+    /** How many rows it changed. 0 in progress saved before this was kept. */
+    rows: number;
     /** That change was undone. */
     undone: boolean;
     dismissed: boolean;
@@ -17,7 +19,7 @@ export interface TourState {
 }
 
 const KEY = 'litedb.sampleTour';
-const EMPTY: TourState = { connected: false, changedBy: null, undone: false, dismissed: false, collapsed: false };
+const EMPTY: TourState = { connected: false, changedBy: null, rows: 0, undone: false, dismissed: false, collapsed: false };
 
 const listeners = new Set<() => void>();
 let state: TourState = load();
@@ -51,14 +53,18 @@ export function restartTour(): void {
     save(EMPTY);
 }
 
+export function sampleTour(): TourState {
+    return state;
+}
+
 export function useSampleTour(): TourState {
     return useSyncExternalStore(
         (fn) => {
             listeners.add(fn);
             return () => listeners.delete(fn);
         },
-        () => state,
-        () => state,
+        sampleTour,
+        sampleTour,
     );
 }
 
@@ -92,8 +98,10 @@ export function trackEntry(entry: AuditEntry): void {
     const patch: Partial<TourState> = {};
     const agent = fromAgent(entry);
     if (agent) patch.connected = true;
-    if (changedRows(entry) && !state.changedBy) {
+    // The latest change is the one the Undo message on screen is about.
+    if (changedRows(entry) && !isUndoEntry(entry) && !(state.changedBy && state.undone)) {
         patch.changedBy = agent ? 'agent' : 'you';
+        patch.rows = entry.actualRows ?? 0;
         patch.undone = false;
     }
     if (Object.keys(patch).length) updateTour(patch);
