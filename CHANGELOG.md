@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.1] - 2026-12-13
+
 ### Fixed
 
-- The SQL editor remembers the divider position between the query and results panes.
+- **The SQL editor forgot where you left its divider.** The split between the query and its results went back to half and half each time the app started. It now stays where you put it. Thanks to awais-ur-rehman ([#17](https://github.com/createdbyadham/LiteDB/pull/17)).
 
 ## [2.11.0] - 2026-12-12
 
@@ -305,6 +307,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.11.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.1
 [2.11.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0
 [2.10.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0
 [2.9.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.9.0
