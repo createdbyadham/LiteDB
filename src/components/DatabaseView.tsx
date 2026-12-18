@@ -15,10 +15,12 @@ import { tauriService } from '@/lib/tauri';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Box, Download, Eye, Layers, Plus, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
+import { Box, ChevronDown, Download, Eye, FileCode2, FileSpreadsheet, Layers, Plus, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { toast } from '@/hooks/use-toast';
 import { ExportDialog } from '@/components/ExportDialog';
 import { ImportDialog } from '@/components/ImportDialog';
+import { RunSqlFileDialog } from '@/components/RunSqlFileDialog';
 import { Star } from '@/components/Mascot/Star';
 import { mascot, useMascot } from '@/lib/mascot';
 import { SemanticSearch, VectorInspector, SimilarRowsModal, MockDataGenerator } from '@/components/VectorAdmin';
@@ -111,6 +113,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const [dataVersion, setDataVersion] = useState(0);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [importTarget, setImportTarget] = useState<{ table?: string } | null>(null);
+  const [sqlFileOpen, setSqlFileOpen] = useState(false);
   const [insertRequest, setInsertRequest] = useState(0);
   /**
    * Star was clicked, or a table dropped on it: show the SQL editor and open
@@ -235,6 +238,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
         break;
       case 'importCsv':
         setImportTarget({ table: command.table ?? (activeTab === 'browse' ? selectedTable || undefined : undefined) });
+        break;
+      case 'runSqlFile':
+        if (!conn.dataFile) setSqlFileOpen(true);
         break;
       case 'insertRow':
         if (selectedTable) {
@@ -509,15 +515,25 @@ function Workspace({ conn }: { conn: OpenConnection }) {
             </Button>
             {/* A CSV or Excel file's copy takes no rows. */}
             {!conn.dataFile && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setImportTarget({ table: activeTab === 'browse' ? selectedTable || undefined : undefined })}
-                className="h-8"
-              >
-                <Upload className="w-4 h-4 mr-1.5" />
-                Import
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm" className="h-8">
+                    <Upload className="w-4 h-4 mr-1.5" />
+                    Import
+                    <ChevronDown className="w-3.5 h-3.5 ml-1 opacity-60" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52">
+                  <DropdownMenuItem onClick={() => setImportTarget({ table: activeTab === 'browse' ? selectedTable || undefined : undefined })}>
+                    <FileSpreadsheet className="w-4 h-4 mr-2" />
+                    CSV file…
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setSqlFileOpen(true)}>
+                    <FileCode2 className="w-4 h-4 mr-2" />
+                    Run SQL file…
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             )}
             <Button variant="outline" size="sm" onClick={() => setExportDialogOpen(true)} className="h-8">
               <Download className="w-4 h-4 mr-1.5" />
@@ -706,6 +722,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
           selectTable(table);
         }}
       />
+
+      {!conn.dataFile && <RunSqlFileDialog open={sqlFileOpen} onOpenChange={setSqlFileOpen} conn={conn} onRan={() => void refreshAfterWrite()} />}
 
       {pg && hasPgVector && (
         <VectorInspector

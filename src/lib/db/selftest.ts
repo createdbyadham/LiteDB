@@ -107,6 +107,8 @@ import type { AuditEntry } from '../auditLog';
 import { narrate } from '../../components/Mascot/narrate';
 import { perchAt } from '../../components/Mascot/motion';
 import { textToSqlReadiness, type ProviderSetup } from '../aiReadiness';
+import { describeSqlFile, formatBytes, lineAt, planSqlFile } from '../sqlFile';
+import type { SqlDialect } from '../schemaTypes';
 
 let failures = 0;
 
@@ -1927,8 +1929,85 @@ function sharePasswordChecks(): void {
     }
 }
 
+/** Run SQL file: how a file splits, what runs in LiteDB's transaction, and what the dialog says it does. */
+function sqlFileChecks(): void {
+    process.stdout.write('\nrun SQL file\n');
+    const planOf = (text: string, dialect: SqlDialect) => planSqlFile(text, evaluateScript(text, 'guarded', 'user', false, dialect).statements, dialect);
+    const labels = (text: string, dialect: SqlDialect) => describeSqlFile(planOf(text, dialect).statements).map((g) => g.label);
+
+    // Shaped like a seed script for psql: one transaction, tables, multi-row
+    // INSERTs with semicolons and quotes in their values, then foreign keys.
+    const seed = [
+        '-- Test data',
+        'BEGIN;',
+        '',
+        'CREATE TABLE dept (',
+        '  dept_id INTEGER PRIMARY KEY,',
+        "  name VARCHAR(100) NOT NULL DEFAULT 'none;yet'",
+        ');',
+        'CREATE TABLE person (person_id INTEGER PRIMARY KEY, dept_id INTEGER, note TEXT);',
+        'INSERT INTO dept (dept_id, name) VALUES',
+        "  (1, 'Sales; East'),",
+        "  (2, 'O''Brien''s team');",
+        "INSERT INTO person VALUES (1, 1, 'semi; colon'), (2, 2, NULL);",
+        'INSERT INTO person VALUES (3, 1, $$dollar; quoted$$);',
+        '',
+        'ALTER TABLE person ADD CONSTRAINT fk_person_dept_id FOREIGN KEY (dept_id) REFERENCES dept (dept_id);',
+        'COMMIT;',
+    ].join('\n');
+    const gate = evaluateScript(seed, 'guarded', 'user', false, 'postgres');
+    equal('a seed script splits into its statements, not at the semicolons in its values', gate.statements.length, 8);
+    equal('it asks before it runs', gate.action, 'confirm');
+    equal('a read-only connection refuses it', evaluateScript(seed, 'read-only', 'user', false, 'postgres').action, 'block');
+    const plan = planSqlFile(seed, gate.statements, 'postgres');
+    equal('its BEGIN and COMMIT give way to LiteDB transaction', [plan.transaction, plan.unwrapped, plan.statements.length], [true, true, 6]);
+    check('a multi-row INSERT stays whole', plan.statements[2].sql.startsWith('INSERT INTO dept') && plan.statements[2].sql.endsWith("team')"), plan.statements[2].sql);
+    equal('the ALTER is found at its line', lineAt(seed, plan.offsets[5]), 15);
+    equal('what it does, a line a kind', labels(seed, 'postgres'), ['Creates 2 tables', 'Adds rows to 2 tables in 3 statements', 'Changes 1 table']);
+    equal('with the tables in the order the file names them', describeSqlFile(plan.statements)[0].tables, ['dept', 'person']);
+
+    // pg_dump's plain format: settings first, no transaction of its own.
+    const pgDump = "SET statement_timeout = 0;\nSET client_encoding = 'UTF8';\nCREATE TABLE public.t (id integer NOT NULL);\nINSERT INTO public.t VALUES (1);\n";
+    const dumped = planOf(pgDump, 'postgres');
+    equal('a pg_dump file runs whole in one transaction', [dumped.transaction, dumped.unwrapped, dumped.statements.length], [true, false, 4]);
+
+    // sqlite3 .dump: a PRAGMA, then BEGIN TRANSACTION ... COMMIT.
+    const sqliteDump = 'PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(x);\nINSERT INTO t VALUES(1);\nCOMMIT;\n';
+    const sqlite = planOf(sqliteDump, 'sqlite');
+    equal('a sqlite3 .dump file loses its BEGIN and COMMIT, not its PRAGMA', [sqlite.transaction, sqlite.unwrapped, sqlite.statements.map((s) => s.verb)], [true, true, ['PRAGMA', 'CREATE', 'INSERT']]);
+
+    // Transactions of its own partway through: run as written.
+    const batches = 'BEGIN;\nINSERT INTO t VALUES (1);\nCOMMIT;\nBEGIN;\nINSERT INTO t VALUES (2);\nCOMMIT;\n';
+    const own = planOf(batches, 'postgres');
+    equal('a file with transactions of its own runs as written', [own.transaction, own.asWritten, own.statements.length], [false, 'transactions', 6]);
+
+    // mysqldump: executable comments, DROP, CREATE, LOCK TABLES.
+    const mysqlDump = [
+        '/*!40101 SET NAMES utf8mb4 */;',
+        'DROP TABLE IF EXISTS `t`;',
+        'CREATE TABLE `t` (`id` int NOT NULL);',
+        'LOCK TABLES `t` WRITE;',
+        'INSERT INTO `t` VALUES (1),(2);',
+        'UNLOCK TABLES;',
+    ].join('\n');
+    const mysql = planOf(mysqlDump, 'mysql');
+    equal('a mysqldump file runs as written, since MySQL commits at its statements', [mysql.transaction, mysql.asWritten], [false, 'mysql-commits']);
+    const drops = describeSqlFile(mysql.statements).find((g) => g.label.startsWith('Drops'));
+    equal('its DROP reads as destructive, the table without its quotes', [drops?.label, drops?.kind, drops?.tables], ['Drops 1 table', 'destructive', ['t']]);
+    equal('MySQL rows alone still run in one transaction', planOf('INSERT INTO t VALUES (1);\nUPDATE t SET a = 2 WHERE id = 1;', 'mysql').transaction, true);
+
+    equal(
+        'indexes, updates and deletes read as such',
+        labels('CREATE UNIQUE INDEX idx_a ON t (a);\nCREATE INDEX idx_b ON t (b);\nUPDATE t SET a = 1 WHERE id = 2;\nDELETE FROM t WHERE id = 3;', 'postgres'),
+        ['Creates 2 indexes', 'Updates rows in 1 table', 'Deletes rows from 1 table'],
+    );
+    equal('lines count from 1', [lineAt('abc', 0), lineAt('a\nb\nc', 4)], [1, 3]);
+    equal('sizes read as people say them', [formatBytes(2_310_000), formatBytes(840 * 1024), formatBytes(12)], ['2.2 MB', '840 KB', '12 bytes']);
+}
+
 definitionChecks();
 sharePasswordChecks();
+sqlFileChecks();
 void sampleChecks()
     .then(saveCopyChecks)
     .then(triggerChecks)

@@ -12,6 +12,8 @@ export type AppCommand =
     | { type: 'runQuery' }
     | { type: 'aiGenerate' }
     | { type: 'importCsv'; table?: string }
+    /** A .sql file, a dump or a seed script, run on the open database. */
+    | { type: 'runSqlFile' }
     | { type: 'export' }
     | { type: 'insertRow' }
     | { type: 'newTable' }

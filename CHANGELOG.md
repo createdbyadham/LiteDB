@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Run a .sql file on the open database.** Import → Run SQL file… in the table editor, or Run SQL file… in the command palette, takes a dump or a seed script, such as one written for `psql -f`, and says what it does before any of it runs: "Creates 40 tables", "Adds rows to 40 tables in 98 statements". The connection's safety mode decides as it does for the editor. Read-only refuses the file, a write asks first, and a statement that destroys data asks you to type the table's name. The file then runs in one transaction, so if a statement fails nothing from it is kept, and the dialog names the statement, its line and the database's error. Stop ends a long run the same way. A file that opens and closes transactions of its own runs as written, and so does a MySQL file with a CREATE, ALTER or DROP, since MySQL commits at those; the dialog says so before you run it. Every statement goes in the audit log. Undo does not cover a file, and a file of up to 200 KB can open in an editor tab instead, to run there with Undo. Files up to 50 MB are read; larger ones are for psql, mysql or sqlite3.
+
 ### Changed
 
 - **LiteDB says what went wrong when it cannot start, and still offers updates.** A failure while the app loaded used to leave a blank window, as 2.10.0 to 2.11.1 did with a hosted AI provider. The window now shows the error, with Reload, Check for updates and a title bar to move or close it. The same screen covers an error after the app has started. Star climbs onto it and reacts to the crack, unless Star is turned off in Settings. The check for a new version runs before the rest of the app loads, so a release that fails to start can still be replaced by the next one.

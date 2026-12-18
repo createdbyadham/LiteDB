@@ -8,6 +8,7 @@ import {
   Box,
   Download,
   Eye,
+  FileCode2,
   FilePlus2,
   FolderOpen,
   GitBranch,
@@ -205,6 +206,11 @@ export function CommandPalette() {
                 <CommandItem value="import csv" onSelect={() => inDatabase({ type: 'importCsv' })}>
                   <Upload /> Import CSV…
                 </CommandItem>
+                {!active.dataFile && (
+                  <CommandItem value="run sql file import dump script seed" onSelect={() => inDatabase({ type: 'runSqlFile' })}>
+                    <FileCode2 /> Run SQL file…
+                  </CommandItem>
+                )}
                 <CommandItem value="export data" onSelect={() => inDatabase({ type: 'export' })}>
                   <Download /> Export…
                 </CommandItem>
