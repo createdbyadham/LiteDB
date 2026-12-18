@@ -10,9 +10,6 @@ import { AgentApprovalDialog } from '@/components/AgentApprovalDialog';
 import { UndoHost } from '@/components/UndoHost';
 import { CommandPalette } from '@/components/CommandPalette';
 import { useEffect } from 'react';
-import { check } from '@tauri-apps/plugin-updater';
-import { ask } from '@tauri-apps/plugin-dialog';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { sealHandoff } from '@/lib/mcpHandoff';
 import { inTauri } from '@/lib/db/native';
@@ -24,30 +21,7 @@ const App = () => {
     // Agents reach the database through this window: `LiteDB --mcp`. Loaded
     // after startup; the MCP SDK is not needed to draw the first screen.
     void import('@/lib/mcp/host').then(({ startMcpHost }) => startMcpHost());
-    const checkForAppUpdates = async () => {
-      try {
-        const update = await check();
-        if (update) {
-          // The release notes are left out: they are the release page's
-          // markdown, installer notes included, and a native dialog shows
-          // them as raw text.
-          const wantsToUpdate = await ask(`LiteDB ${update.version} is ready to install.`, {
-            title: 'Update available',
-            kind: 'info',
-            okLabel: 'Install and restart',
-            cancelLabel: 'Later',
-          });
-
-          if (wantsToUpdate) {
-            await update.downloadAndInstall();
-            await relaunch();
-          }
-        }
-      } catch (error) {
-        console.error("Failed to check for updates:", error);
-      }
-    };
-    checkForAppUpdates();
+    // The update check is main.tsx's, so it runs even when this cannot.
 
     let cancelled = false;
     let unlistenClose: (() => void) | undefined;

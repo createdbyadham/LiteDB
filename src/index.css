@@ -380,8 +380,95 @@
 .star-z-at { transition: opacity 160ms ease-out; }
 .star-z-at.is-hushed { opacity: 0; }
 
+/* The crash screen (CrashScreen.tsx, CrashStar.tsx). The card cracks and
+   jolts; Star rises over its edge and grips it, finds the crack (its eyes
+   snap to it and widen, it flinches), worries and sweats, then looks at you.
+   After that it blinks, breathes and now and then glances back at the crack.
+   CSS rather than Star's spring rig, which is part of the app that failed.
+   Every resting style is the end of that story, so reduced motion shows it
+   still. Lengths inside the SVG are Star's own 64-unit coordinates. */
+.crash-card { animation: crash-jolt 0.34s ease-out 0.2s; }
+@keyframes crash-jolt {
+  0%, 100% { transform: none; }
+  20% { transform: translate(-2px, 1px); }
+  45% { transform: translate(1.5px, -1px); }
+  70% { transform: translate(-0.6px, 0.4px); }
+}
+.crash-crack-spread { animation: crash-crack 0.45s cubic-bezier(0.2, 0.7, 0.3, 1) 0.18s backwards; }
+@keyframes crash-crack { from { r: 0; } }
+
+.crash-star-rise { animation: crash-rise 0.6s cubic-bezier(0.34, 1.36, 0.64, 1) 0.6s backwards; }
+@keyframes crash-rise { from { transform: translateY(100%); } }
+.crash-hand { animation: crash-grip 0.22s ease-out 1s backwards; }
+@keyframes crash-grip { from { opacity: 0; transform: scale(0.6, 0); } }
+
+.crash-star-body {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation:
+    crash-flinch 0.7s ease-out 1.2s,
+    crash-breathe 4.8s cubic-bezier(0.45, 0, 0.55, 1) 2.6s infinite;
+}
+@keyframes crash-flinch {
+  0%, 100% { transform: none; }
+  18% { transform: translateY(-3px) rotate(-7deg) scale(1.04); }
+  42% { transform: translateY(-1px) rotate(4deg); }
+  66% { transform: rotate(-1.5deg); }
+}
+@keyframes crash-breathe {
+  0%, 100% { transform: none; }
+  50% { transform: scale(1.008, 1.024); }
+}
+
+/* The eyes, nested so each move adds to the others: the pointer (set from
+   CrashStar), the look at the crack and back, later glances, the widening,
+   and blinks. */
+.crash-gaze { transition: transform 180ms ease-out; }
+.is-checking .crash-gaze { transform: translate(0, -1.8px) !important; }
+.crash-look { animation: crash-look 1.7s ease-in-out 1.15s backwards; }
+@keyframes crash-look {
+  0%, 100% { transform: none; }
+  10%, 68% { transform: translate(-1.9px, 1.7px); }
+}
+.crash-glance { animation: crash-glance 9s ease-in-out 5s infinite; }
+@keyframes crash-glance {
+  0%, 62%, 82%, 100% { transform: none; }
+  66%, 78% { transform: translate(-1.9px, 1.7px); }
+}
+.crash-widen {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: crash-widen 0.9s ease-out 1.15s;
+}
+@keyframes crash-widen {
+  0%, 100% { transform: none; }
+  14% { transform: scale(1.15, 1.35); }
+}
+.crash-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: crash-blink 4.6s 3.2s infinite;
+}
+@keyframes crash-blink {
+  0%, 93%, 100% { transform: none; }
+  96% { transform: scaleY(0.1); }
+}
+
+/* Worry comes after the startle, and eases while the pointer is on a button
+   or an update is being looked for. */
+.crash-brows {
+  transition: opacity 200ms ease-out;
+  animation: crash-fade-in 0.35s ease-out 1.55s backwards;
+}
+.is-hopeful .crash-brows, .is-checking .crash-brows { opacity: 0.3; }
+.crash-sweat-in { animation: crash-fade-in 0.3s ease-out 1.65s backwards; }
+@keyframes crash-fade-in { from { opacity: 0; } }
+
 @media (prefers-reduced-motion: reduce) {
   .star-breathe.is-breathing { animation: none; }
   .star-z-at { display: none; }
   .star-sweat { animation: none; }
+  .crash-card, .crash-crack-spread, .crash-star-rise, .crash-hand, .crash-star-body,
+  .crash-look, .crash-glance, .crash-widen, .crash-blink, .crash-brows, .crash-sweat-in { animation: none; }
+  .crash-gaze { transition: none; }
 }

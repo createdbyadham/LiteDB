@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **LiteDB says what went wrong when it cannot start, and still offers updates.** A failure while the app loaded used to leave a blank window, as 2.10.0 to 2.11.1 did with a hosted AI provider. The window now shows the error, with Reload, Check for updates and a title bar to move or close it. The same screen covers an error after the app has started. Star climbs onto it and reacts to the crack, unless Star is turned off in Settings. The check for a new version runs before the rest of the app loads, so a release that fails to start can still be replaced by the next one.
+
 ## [2.11.2] - 2026-12-18
 
 ### Fixed
