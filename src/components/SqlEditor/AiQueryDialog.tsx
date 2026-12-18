@@ -10,6 +10,8 @@ import { Loader2, Zap } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import { ContextMeter } from './ContextMeter';
+import { NameFinderProgress } from './MaskedNote';
+import { maskedLine } from '@/lib/privacy';
 
 interface AiQueryDialogProps {
   open: boolean;
@@ -224,6 +226,16 @@ export function AiQueryDialog({
       onQueryGenerated(query, prompt);
       onOpenChange(false);
       setPrompt('');
+      // The dialog has closed, so what went as stand-ins is said here.
+      const report = aiService.lastMasking();
+      const masked = maskedLine(report);
+      if (report && masked) {
+        toast(
+          report.masked > 0
+            ? { title: 'Personal data stayed on this computer', description: `${masked} The SQL has the real values.` }
+            : { title: 'Sent without the name check', description: masked },
+        );
+      }
     } catch (error) {
       if (abandoned()) return;
       console.error('Failed to generate query:', error);
@@ -298,6 +310,7 @@ export function AiQueryDialog({
             ) : null}
             {runsImmediately ? 'Generate and run' : 'Generate SQL'}
           </Button>
+          {isLoading && <NameFinderProgress className="-mt-2 justify-center" />}
         </div>
       </DialogContent>
     </Dialog>

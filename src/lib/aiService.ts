@@ -2,17 +2,26 @@ import OpenAI from "openai";
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { loadAllApiKeys, adoptLegacyApiKeys, markLegacyApiKeysMigrated } from './secretStorage';
 import {
-  buildExplainErrorMessages,
-  buildExplainQueryMessages,
-  buildFixQueryMessages,
-  buildRepairMessages,
-  buildTextToSqlMessages,
   forProvider,
   looksLikeSql,
   stripSqlFences,
   withoutThinking,
   type ChatMessage,
 } from './promptBuilder';
+import { activeConnection } from './queryGate';
+import { MaskSession, maskContext, maskingApplies, reportFor, type MaskReport, type MaskingMode } from './privacy';
+import {
+  explainErrorMessages,
+  explainQueryMessages,
+  fixQueryMessages,
+  inlinePrompt,
+  repairMessages,
+  textToSqlMessages,
+  unmaskProseReply,
+  unmaskSqlReply,
+  unmaskSuggestion,
+  type Masker,
+} from './privacy/requests';
 import { textToSqlReadiness, type ServerAnswer, type TextToSqlReadiness } from './aiReadiness';
 import { attachSampleValues, type QueryRunner } from './schemaSamples';
 import type { DatabaseSchema } from './schemaTypes';
@@ -76,6 +85,18 @@ export type AISettings = {
    * for the user to choose, not to discover.
    */
   inlineSuggestions: boolean;
+  /**
+   * Replace personal data with stand-ins before a request leaves the
+   * machine: with hosted providers (the default), with every provider, or
+   * never. A provider on localhost counts as this machine.
+   */
+  masking: MaskingMode;
+  /**
+   * Also look for names and addresses in free text with a 15 MB model that
+   * runs on this machine, downloaded from Hugging Face the first time it is
+   * needed. Off, only patterns and column names decide.
+   */
+  maskNames: boolean;
 };
 
 export const defaultSettings: AISettings = {
@@ -110,7 +131,9 @@ export const defaultSettings: AISettings = {
     }
   },
   includeSampleValues: true,
-  inlineSuggestions: false
+  inlineSuggestions: false,
+  masking: 'hosted',
+  maskNames: true
 };
 
 type StoredProviderConfig = {
@@ -124,6 +147,8 @@ type StoredAISettings = {
   configs: Record<AIProvider, StoredProviderConfig>;
   includeSampleValues?: boolean;
   inlineSuggestions?: boolean;
+  masking?: MaskingMode;
+  maskNames?: boolean;
 };
 
 /** GitHub Models / Azure used to be first-class; they are just OpenAI-compatible endpoints now. */
@@ -147,6 +172,8 @@ function mergeWithDefaults(stored: Partial<StoredAISettings>): AISettings {
     includeSampleValues:
       stored.includeSampleValues ?? defaultSettings.includeSampleValues,
     inlineSuggestions: stored.inlineSuggestions ?? defaultSettings.inlineSuggestions,
+    masking: stored.masking ?? defaultSettings.masking,
+    maskNames: stored.maskNames ?? defaultSettings.maskNames,
   };
 
   for (const provider of AI_PROVIDERS) {
@@ -211,6 +238,8 @@ function readStoredSettings(): StoredAISettings | null {
     configs,
     includeSampleValues: parsed.includeSampleValues,
     inlineSuggestions: parsed.inlineSuggestions === true,
+    masking: parsed.masking === 'always' || parsed.masking === 'off' || parsed.masking === 'hosted' ? parsed.masking : undefined,
+    maskNames: typeof parsed.maskNames === 'boolean' ? parsed.maskNames : undefined,
   };
 }
 
@@ -229,6 +258,8 @@ export function saveNonSecretSettings(settings: AISettings): void {
     ) as Record<AIProvider, StoredProviderConfig>,
     includeSampleValues: settings.includeSampleValues,
     inlineSuggestions: settings.inlineSuggestions,
+    masking: settings.masking,
+    maskNames: settings.maskNames,
   };
 
   localStorage.setItem('aiSettings', JSON.stringify(toStore));
@@ -526,6 +557,27 @@ async function activeClient(): Promise<OpenAI> {
 
 // Hold current schema context in-memory. It's ephemeral and recomputed on connection/load.
 let currentSchema: DatabaseSchema | null = null;
+
+/** What the last Text to SQL, Explain or Fix request masked, for the line under its answer. */
+let lastMasking: MaskReport | null = null;
+
+/**
+ * A fresh set of stand-ins for one request, or null when masking does not
+ * apply to the provider in use. `names` is off for inline suggestions, which
+ * run on every pause in typing and cannot wait for the name model.
+ */
+function newMasker(options: { names: boolean }): { masker: Masker | null; names: boolean } {
+  const settings = getSettings();
+  const provider = settings.activeProvider;
+  if (!maskingApplies(settings.masking, provider, settings.configs[provider].endpoint)) return { masker: null, names: false };
+  const dialect = currentSchema?.dialect ?? activeConnection()?.dialect ?? 'sqlite';
+  const names = options.names && settings.maskNames;
+  return { masker: { session: new MaskSession(), ctx: maskContext(dialect, { names }) }, names };
+}
+
+function noteMasking(masker: Masker | null, names: boolean): void {
+  lastMasking = masker ? reportFor(masker.session, names) : null;
+}
 
 /** Size of the active model's context window, and where that number came from. */
 export interface ContextWindow {
@@ -842,22 +894,26 @@ export const aiService = {
    * is asked through chat instead, as the other providers are. A model that
    * reasons first is given room to (see chatSuggestion).
    */
-  async suggestInline(prompt: InlinePrompt): Promise<string | null> {
+  async suggestInline(original: InlinePrompt): Promise<string | null> {
     const settings = getSettings();
     const provider = settings.activeProvider;
     const model = inlineModelFor(settings);
     const key = `${provider}|${settings.configs[provider].endpoint ?? ''}|${model}`;
-    if (provider !== 'ollama' || noFillInMiddle.has(key)) return chatSuggestion(prompt, model, key);
+    // Patterns and column names only: the name model is too slow for a pause in typing.
+    const { masker } = newMasker({ names: false });
+    const prompt = await inlinePrompt(masker, original);
+    const back = (text: string | null) => (text === null ? null : unmaskSuggestion(masker, original, prompt, text));
+    if (provider !== 'ollama' || noFillInMiddle.has(key)) return back(await chatSuggestion(prompt, model, key));
     try {
       const fim = fimPrompt(prompt);
       const response = await (await activeClient()).completions.create(
         { model, prompt: fim.prompt, suffix: fim.suffix, max_tokens: INLINE_MAX_TOKENS, temperature: 0, stop: INLINE_STOP },
         { maxRetries: 0 },
       );
-      return cleanSuggestion(response.choices[0]?.text ?? '', prompt.prefix, prompt.suffix, { fim: true });
+      return back(cleanSuggestion(response.choices[0]?.text ?? '', prompt.prefix, prompt.suffix, { fim: true }));
     } catch (error) {
       if (!refusedRequest(error)) throw error;
-      const text = await chatSuggestion(prompt, model, key);
+      const text = back(await chatSuggestion(prompt, model, key));
       noFillInMiddle.add(key);
       return text;
     }
@@ -975,7 +1031,11 @@ export const aiService = {
       // Compact (chosen in the dialog's context meter) drops the sample values
       // and the examples so the request fits a small window.
       const schema = options.compact && currentSchema ? withoutSampleValues(currentSchema) : currentSchema;
-      let messages = buildTextToSqlMessages(prompt, schema, { fewShot: options.compact ? 0 : FEW_SHOT });
+      // Personal data in the question and the samples goes as stand-ins; the
+      // SQL that comes back has the real values put in again before anyone,
+      // the validator included, sees it.
+      const { masker, names } = newMasker({ names: true });
+      let messages = await textToSqlMessages(masker, prompt, schema, { fewShot: options.compact ? 0 : FEW_SHOT });
 
       // One extra round at most: a second failure means the model is not
       // converging, and a third request is latency the user pays for nothing.
@@ -988,20 +1048,22 @@ export const aiService = {
         // Prose on the first attempt goes back through validation, whose
         // syntax error tells the model to answer in SQL. On the last it is
         // refused rather than placed in the editor.
-        sql = last ? sqlFrom(reply) : stripSqlFences(reply.text);
-        if (!sql) sql = sqlFrom(reply);
-        if (last) return sql;
+        let written = last ? sqlFrom(reply) : stripSqlFences(reply.text);
+        if (!written) written = sqlFrom(reply);
+        sql = unmaskSqlReply(masker, written);
+        if (last) break;
 
         // No read-only gate here, deliberately. `validate` compiles the
         // statement instead of running it, so a write is as safe to check as
         // a read, and gating on read-only is precisely what stopped the old
         // loop from catching the errors that mattered.
         const error = await validate(sql);
-        if (!error) return sql;
+        if (!error) break;
 
-        messages = buildRepairMessages(messages, sql, error);
+        messages = await repairMessages(masker, messages, written, error);
       }
 
+      noteMasking(masker, names);
       return sql;
     } catch (error) {
       console.error('Error generating SQL query:', error);
@@ -1013,7 +1075,10 @@ export const aiService = {
    * real error and the schema, so it can point at the column that does exist.
    */
   async explainError(sql: string, error: string): Promise<string> {
-    return proseFrom(await chat(buildExplainErrorMessages(sql, error, currentSchema), EXPLAIN_TOKENS, 0.2));
+    const { masker, names } = newMasker({ names: true });
+    const text = proseFrom(await chat(await explainErrorMessages(masker, sql, error, currentSchema), EXPLAIN_TOKENS, 0.2));
+    noteMasking(masker, names);
+    return unmaskProseReply(masker, text);
   },
   /**
    * A corrected version of a query that failed, keeping its intent. When
@@ -1021,19 +1086,22 @@ export const aiService = {
    * if it still fails, sent back once with the new error, as Text to SQL does.
    */
   async fixQuery(sql: string, error: string, validate?: (sql: string) => Promise<string | null>): Promise<string> {
-    let messages = buildFixQueryMessages(sql, error, currentSchema);
+    const { masker, names } = newMasker({ names: true });
+    let messages = await fixQueryMessages(masker, sql, error, currentSchema);
     const attempts = validate ? 2 : 1;
     let fixed = '';
     for (let attempt = 0; attempt < attempts; attempt++) {
       const reply = await chat(messages, REPLY_TOKENS, 0);
       const last = !validate || attempt === attempts - 1;
-      fixed = last ? sqlFrom(reply) : stripSqlFences(reply.text);
-      if (!fixed) fixed = sqlFrom(reply);
+      let written = last ? sqlFrom(reply) : stripSqlFences(reply.text);
+      if (!written) written = sqlFrom(reply);
+      fixed = unmaskSqlReply(masker, written);
       if (last) break;
       const failure = await validate(fixed);
       if (!failure) break;
-      messages = buildRepairMessages(messages, fixed, failure);
+      messages = await repairMessages(masker, messages, written, failure);
     }
+    noteMasking(masker, names);
     return fixed;
   },
   /**
@@ -1043,6 +1111,13 @@ export const aiService = {
    */
   async explainQuery(sql: string, plan: string | null): Promise<string> {
     const schema = currentSchema ? withoutSampleValues(currentSchema) : null;
-    return proseFrom(await chat(buildExplainQueryMessages(sql, plan, schema), 700, 0.2));
-  }
+    const { masker, names } = newMasker({ names: true });
+    const text = proseFrom(await chat(await explainQueryMessages(masker, sql, plan, schema), 700, 0.2));
+    noteMasking(masker, names);
+    return unmaskProseReply(masker, text);
+  },
+  /** What the last Text to SQL, Explain or Fix request masked, or null when masking did not apply. */
+  lastMasking(): MaskReport | null {
+    return lastMasking;
+  },
 };

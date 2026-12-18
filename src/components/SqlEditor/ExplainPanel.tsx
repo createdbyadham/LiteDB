@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, Sparkles, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import type { MaskReport } from '@/lib/privacy';
+import { MaskedNote, NameFinderProgress } from './MaskedNote';
 
 export interface ExplainState {
   sql: string;
@@ -8,6 +10,8 @@ export interface ExplainState {
   text: string | null;
   error: string | null;
   loading: boolean;
+  /** What went to the model as stand-ins. */
+  masking?: MaskReport | null;
 }
 
 /** Inline `code` and **bold** in a line of model output. */
@@ -81,6 +85,8 @@ export function ExplainPanel({ state, onClose }: { state: ExplainState; onClose:
         )}
         {state.error && <p className="text-destructive">{state.error}</p>}
         {state.text && <div className="space-y-2 text-foreground/90">{renderText(state.text)}</div>}
+        {state.text && <MaskedNote report={state.masking} />}
+        {state.loading && <NameFinderProgress />}
         {state.plan && (
           <div>
             <button type="button" onClick={() => setPlanOpen(!planOpen)} className="flex items-center gap-1 text-muted-foreground hover:text-foreground">

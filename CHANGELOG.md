@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Personal data is masked before an AI request leaves your computer.** Names, emails, phone numbers, card numbers, IBANs, IP addresses, keys, passwords and ID numbers in your question, your SQL, its error and its query plan go to the provider as stand-ins such as `<email_1>`, and the answer gets the real values back: Text to SQL writes `WHERE email = 'sara@example.com'` without the model ever seeing the address. It covers Text to SQL, Explain, Fix with AI, Explain query and inline suggestions. Emails, cards, IBANs and keys are found by checks that validate them, and phone numbers by your region's numbering plan. A value compared with a column called `email`, `phone` or `first_name` is masked by what the column holds. A 15 MB model that runs on your computer finds names and addresses in free text. It downloads from Hugging Face the first time a request needs it and can be turned off. A sample value that looks personal is no longer sent. Settings → AI provider → Mask personal data chooses when masking applies: with hosted providers (the default), with every provider, or never. A provider on localhost, such as Ollama, counts as your computer. A column's menu in the table view sets it to always or never be masked. A line under each answer says what was masked. Masking finds most personal data, not all of it: names in scripts other than Latin and postcodes are often missed.
+
 ## [2.12.0] - 2026-12-18
 
 ### Added

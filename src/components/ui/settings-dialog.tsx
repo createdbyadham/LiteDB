@@ -17,6 +17,7 @@ import { useToast } from "@/hooks/use-toast"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./dropdown-menu"
 import { aiService, AIProvider, AISettings, defaultSettings, loadAISettingsAsync, needsEndpoint, saveNonSecretSettings } from "@/lib/aiService"
 import { storeAllApiKeys } from "@/lib/secretStorage"
+import { maskingApplies, NAME_MODEL, type MaskingMode } from "@/lib/privacy"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs"
 import { AgentsPanel } from "./agents-panel"
 import { StarSettings } from "@/components/Mascot/StarSettings"
@@ -554,8 +555,61 @@ export function SettingsDialog() {
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   Sends a few values from short columns (status, country) so
                   &quot;Germany&quot; can match stored &quot;DE&quot;. Emails, keys,
-                  and PII-looking columns are skipped. Reconnect to apply.
+                  and PII-looking columns are skipped, and while masking is on
+                  so is any column with a value that looks personal. Reconnect
+                  to apply.
                 </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-lg border px-4 py-3">
+              <div className="space-y-1">
+                <Label htmlFor="masking">Mask personal data</Label>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Names, emails, phone numbers, card numbers, keys and IDs in
+                  your question, your SQL and its errors are swapped for
+                  stand-ins such as &lt;email_1&gt; on this computer before a
+                  request is sent. The answer gets the real values back.
+                </p>
+              </div>
+              <Select
+                value={settings.masking}
+                onValueChange={(value: MaskingMode) => setSettings((prev) => ({ ...prev, masking: value }))}
+              >
+                <SelectTrigger id="masking">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="hosted">With hosted providers</SelectItem>
+                  <SelectItem value="always">With every provider</SelectItem>
+                  <SelectItem value="off">Never</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground leading-snug">
+                {maskingApplies(settings.masking, settings.activeProvider, settings.configs[settings.activeProvider].endpoint)
+                  ? 'On for the provider above.'
+                  : settings.masking === 'off'
+                    ? 'Requests go as you wrote them.'
+                    : 'Off for the provider above: it runs on this computer.'}
+              </p>
+              <div className="flex items-start gap-3">
+                <Switch
+                  id="maskNames"
+                  className="mt-0.5"
+                  checked={settings.maskNames}
+                  disabled={settings.masking === 'off'}
+                  onCheckedChange={(checked) => setSettings((prev) => ({ ...prev, maskNames: checked }))}
+                />
+                <div className="min-w-0 space-y-1">
+                  <Label htmlFor="maskNames">Find names in free text</Label>
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    A {NAME_MODEL.megabytes} MB model that runs on this computer
+                    finds names and addresses that patterns miss. It downloads
+                    from Hugging Face the first time it is needed. Off, only
+                    patterns and column names decide. Choose per column from a
+                    column&apos;s menu in the table view.
+                  </p>
+                </div>
               </div>
             </div>
 

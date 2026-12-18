@@ -53,6 +53,7 @@ import { defaultCell } from '@/components/DataGrid/defaultCell';
 import { EditDialog } from '@/components/EditDialog';
 import { JsonViewer } from '@/components/JsonViewer';
 import { VectorBadge } from '@/components/VectorAdmin/VectorBadge';
+import { MaskChoiceMenu } from './MaskChoiceMenu';
 import { toast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
@@ -526,6 +527,8 @@ const TableEditor = ({
             <DropdownMenuItem onClick={() => void copyText(column)}>
               <Copy className="mr-2 h-3.5 w-3.5" /> Copy name
             </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <MaskChoiceMenu connectionId={conn.id} table={tableName} column={column} />
           </DropdownMenuContent>
         </DropdownMenu>
       </>

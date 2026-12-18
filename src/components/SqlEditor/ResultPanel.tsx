@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, Copy, Download, Lightbulb, Loader2, Sparkles, Square, TriangleAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import type { MaskReport } from '@/lib/privacy';
+import { MaskedNote } from './MaskedNote';
 import { ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { DataGrid, type CellPosition } from '@/components/DataGrid';
@@ -31,6 +33,8 @@ interface ResultPanelProps {
   /** Ask the model why it failed; the answer shows under the error. */
   onExplainError: (error: RunError) => void;
   explanation: string | null;
+  /** What the explanation's request sent as stand-ins. */
+  explanationMasking?: MaskReport | null;
   explaining: boolean;
   onExport: (result: StatementResult, format: 'csv' | 'json' | 'xlsx') => void;
   dialect: SqlDialect;
@@ -56,7 +60,7 @@ function plural(n: number, word: string): string {
   return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 }
 
-export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError, explanation, explaining, onExport, dialect, offerHelp }: ResultPanelProps) {
+export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError, explanation, explanationMasking, explaining, onExport, dialect, offerHelp }: ResultPanelProps) {
   const resultSets = useMemo(() => outcome?.results.filter((r) => r.returnsRows) ?? [], [outcome]);
   const [selected, setSelected] = useState(0);
   useEffect(() => setSelected(Math.max(0, resultSets.length - 1)), [resultSets]);
@@ -232,6 +236,7 @@ export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError,
               {explanation}
             </p>
           )}
+          {explanation && <MaskedNote report={explanationMasking} className="mt-1 ml-[26px]" />}
         </div>
       )}
 

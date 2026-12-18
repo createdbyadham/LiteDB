@@ -108,7 +108,23 @@ import { narrate } from '../../components/Mascot/narrate';
 import { perchAt } from '../../components/Mascot/motion';
 import { textToSqlReadiness, type ProviderSetup } from '../aiReadiness';
 import { describeSqlFile, formatBytes, lineAt, planSqlFile } from '../sqlFile';
-import type { SqlDialect } from '../schemaTypes';
+import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
+import { findPatterns, mayHoldNames, mergeDetections, regionOf, widenToWords, type Detection } from '../privacy/detect';
+import { columnKind, columnLevel } from '../privacy/columns';
+import { MaskSession, maskProse, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
+import { describeMasked, isLocalEndpoint, maskedLine, maskingApplies } from '../privacy/policy';
+import {
+    explainErrorMessages,
+    explainQueryMessages,
+    fixQueryMessages,
+    inlinePrompt,
+    repairMessages,
+    textToSqlMessages,
+    unmaskProseReply,
+    unmaskSqlReply,
+    unmaskSuggestion,
+    type Masker,
+} from '../privacy/requests';
 
 let failures = 0;
 
@@ -2005,10 +2021,249 @@ function sqlFileChecks(): void {
     equal('sizes read as people say them', [formatBytes(2_310_000), formatBytes(840 * 1024), formatBytes(12)], ['2.2 MB', '840 KB', '12 bytes']);
 }
 
+/** Stands in for the name model: finds the names it is given, as the model would. */
+function stubNames(names: string[]): (texts: string[]) => Promise<Detection[][]> {
+    return async (texts) =>
+        texts.map((text) => {
+            const spans: Detection[] = [];
+            for (const name of names) {
+                let at = text.indexOf(name);
+                while (at !== -1) {
+                    spans.push({ start: at, end: at + name.length, kind: 'name' });
+                    at = text.indexOf(name, at + name.length);
+                }
+            }
+            return spans;
+        });
+}
+
+async function privacyChecks(): Promise<void> {
+    process.stdout.write('\nmasking personal data\n');
+    const kinds = (text: string) => findPatterns(text, { defaultCountry: 'GB' }).map((d) => [text.slice(d.start, d.end), d.kind]);
+    equal('an email, a card and an IBAN in a sentence', kinds('Mail sara.ali@outlook.com, card 4111 1111 1111 1111, IBAN GB82 WEST 1234 5698 7654 32.'), [
+        ['sara.ali@outlook.com', 'email'],
+        ['4111 1111 1111 1111', 'card'],
+        ['GB82 WEST 1234 5698 7654 32', 'iban'],
+    ]);
+    equal('a card number that fails its checksum is not one', kinds('ref 4111 1111 1111 1112'), []);
+    // Put together here: written out, GitHub takes a made-up key for a real one.
+    const stripeKey = `sk_live_${'Example0'.repeat(3)}`;
+    equal('keys, a JWT and a password written as such', kinds(`AKIAIOSFODNN7EXAMPLE and ${stripeKey}, password is Tq9!xLm2v`), [
+        ['AKIAIOSFODNN7EXAMPLE', 'token'],
+        [stripeKey, 'token'],
+        ['Tq9!xLm2v', 'password'],
+    ]);
+    equal('phone numbers, national ones read by the region', kinds('call 07911 123456 or +971 50 123 4567'), [
+        ['07911 123456', 'phone'],
+        ['+971 50 123 4567', 'phone'],
+    ]);
+    equal('an IP address and an Emirates ID', kinds('from 203.0.113.42, ID 784-1990-1234567-1'), [
+        ['203.0.113.42', 'ip'],
+        ['784-1990-1234567-1', 'id'],
+    ]);
+    equal(
+        'order numbers, prices, timestamps and products are left alone',
+        ['Order #10233', 'INV-2024-0042', '1499.00', '2026-11-03 14:20:00', 'MacBook Pro 14', 'Galaxy S24'].flatMap(kinds),
+        [],
+    );
+    equal('a span widens to the word it touches', (() => {
+        const t = "Kate O'Brien and sara_ali92";
+        const a = widenToWords(t, { start: 5, end: 6, kind: 'name' });
+        const b = widenToWords(t, { start: 17, end: 21, kind: 'username' });
+        return [t.slice(a.start, a.end), t.slice(b.start, b.end)];
+    })(), ["O'Brien", 'sara_ali92']);
+    equal('but not over the quotes around a value', (() => {
+        const t = "SCAN customers -- email = 'sara@zahra.ae'";
+        const a = widenToWords(t, { start: t.indexOf('sara'), end: t.indexOf('sara') + 4, kind: 'username' });
+        return t.slice(a.start, a.end);
+    })(), 'sara@zahra.ae');
+    equal(
+        'where a pattern and the model overlap, the pattern names it',
+        mergeDetections([{ start: 0, end: 13, kind: 'username' }, { start: 0, end: 13, kind: 'email' }, { start: 20, end: 25, kind: 'name' }]),
+        [{ start: 0, end: 13, kind: 'email' }, { start: 20, end: 25, kind: 'name' }],
+    );
+    equal('names are asked about where they can be', ['Sara Ali', 'shipped', '2026-11-03', 'DE', '42', 'ab12cd34ef56ab78'].map(mayHoldNames), [true, false, false, true, false, false]);
+    equal('the region comes from the locale', [regionOf('en-GB'), regionOf('ar-AE'), regionOf('en')], ['GB', 'AE', undefined]);
+
+    equal(
+        'column names say what they hold',
+        [columnKind('email'), columnKind('phone_number'), columnKind('first_name'), columnKind('password_hash'), columnKind('dob'), columnKind('zip'), columnKind('ip_address'), columnKind('status')],
+        ['email', 'phone', 'name', 'password', 'birthdate', 'address', 'ip', null],
+    );
+    equal('name is a person in customers and a product name in products', [columnKind('name', 'customers'), columnKind('name', 'products')], ['name', null]);
+    equal('the user choice wins over the rules', [columnLevel('email', 'users', 'show'), columnLevel('sku', 'items', 'mask'), columnLevel('sku', 'items', undefined)], ['show', 'mask', 'auto']);
+
+    const ctx = (dialect: SqlDialect, choices: Record<string, 'mask' | 'show'> = {}): MaskContext => ({
+        dialect,
+        levelOf: (column, tables) => {
+            for (const t of tables) if (choices[`${t}.${column}`]) return choices[`${t}.${column}`];
+            return tables.some((t) => columnLevel(column, t, undefined) === 'mask') || (!tables.length && columnLevel(column, undefined, undefined) === 'mask') ? 'mask' : 'auto';
+        },
+        findNames: stubNames(['Sara Ali', 'Omar Khalil', 'Priya Natarajan']),
+        patterns: { defaultCountry: 'GB' },
+    });
+    const masked = async (sql: string, dialect: SqlDialect = 'sqlite', choices: Record<string, 'mask' | 'show'> = {}) => {
+        const session = new MaskSession();
+        return { sql: await maskSql(sql, session, ctx(dialect, choices)), session };
+    };
+
+    equal('a value compared with an email column', (await masked("SELECT * FROM customers WHERE email = 'sara@zahra.ae'")).sql, "SELECT * FROM customers WHERE email = '<email_1>'");
+    equal('every value in an IN list', (await masked("SELECT 1 FROM users WHERE email IN ('a@x.io', 'b@y.io')")).sql, "SELECT 1 FROM users WHERE email IN ('<email_1>', '<email_2>')");
+    equal(
+        'INSERT values by their column, the city kept',
+        (await masked("INSERT INTO customers (first_name, email, city) VALUES ('Sara', 'sara@x.io', 'Leeds')")).sql,
+        "INSERT INTO customers (first_name, email, city) VALUES ('<name_1>', '<email_1>', 'Leeds')",
+    );
+    equal(
+        'UPDATE ... SET a phone, the id kept',
+        (await masked("UPDATE customers SET phone = '+44 7911 123456' WHERE customer_id = 7")).sql,
+        "UPDATE customers SET phone = '<phone_1>' WHERE customer_id = 7",
+    );
+    equal('lower(email) and email::text count as the column', [
+        (await masked("SELECT 1 FROM t WHERE lower(email) = 'a@b.io'")).sql,
+        (await masked("SELECT 1 FROM t WHERE email::text = 'a@b.io'", 'postgres')).sql,
+    ], ["SELECT 1 FROM t WHERE lower(email) = '<email_1>'", "SELECT 1 FROM t WHERE email::text = '<email_1>'"]);
+    equal('name in a table of people; a product name kept', [
+        (await masked("SELECT * FROM customers WHERE name = 'Li Wei'")).sql,
+        (await masked("SELECT * FROM products WHERE name = 'Galaxy S24'")).sql,
+    ], ["SELECT * FROM customers WHERE name = '<name_1>'", "SELECT * FROM products WHERE name = 'Galaxy S24'"]);
+    equal(
+        'in other columns, by what the value holds; a comment too',
+        (await masked("-- for Omar Khalil\nSELECT * FROM notes WHERE body LIKE '%Sara Ali%' AND ref = 'INV-2024-0042'")).sql,
+        "-- for <name_1>\nSELECT * FROM notes WHERE body LIKE '%<name_2>%' AND ref = 'INV-2024-0042'",
+    );
+    equal(
+        'a LIKE pattern keeps its wildcards around the stand-in',
+        (await masked("SELECT * FROM notes WHERE body LIKE '%Sara Ali%'")).sql,
+        "SELECT * FROM notes WHERE body LIKE '%<name_1>%'",
+    );
+    equal('the user can show a column the rules mask', (await masked("SELECT * FROM users WHERE email = 'a@b.io'", 'sqlite', { 'users.email': 'show' })).sql, "SELECT * FROM users WHERE email = 'a@b.io'");
+    equal('and mask one they do not', (await masked("SELECT * FROM items WHERE sku = 'X-1'", 'sqlite', { 'items.sku': 'mask' })).sql, "SELECT * FROM items WHERE sku = '<value_1>'");
+
+    const escaped = await masked("SELECT * FROM people WHERE last_name = 'O''Brien'");
+    equal('an escaped literal is masked whole', escaped.sql, "SELECT * FROM people WHERE last_name = '<name_1>'");
+    equal('and comes back as written', escaped.session.unmaskSql("SELECT * FROM people WHERE last_name = '<name_1>' ORDER BY 1", 'sqlite'), "SELECT * FROM people WHERE last_name = 'O''Brien' ORDER BY 1");
+    const numeric = await masked('SELECT * FROM users WHERE phone = 447911123456');
+    equal('a number in a private column, and back as a number', [numeric.sql, numeric.session.unmaskSql('SELECT * FROM users WHERE phone = <phone_1>', 'sqlite')], [
+        'SELECT * FROM users WHERE phone = <phone_1>',
+        'SELECT * FROM users WHERE phone = 447911123456',
+    ]);
+
+    const s = new MaskSession();
+    equal('one value, one stand-in', [s.standIn('a@b.io', 'email'), s.standIn('c@d.io', 'email'), s.standIn('a@b.io', 'email'), s.standIn('Li Wei', 'name')], ['<email_1>', '<email_2>', '<email_1>', '<name_1>']);
+    s.standIn("it's \\ here", 'value');
+    equal(
+        'unquoted stand-ins become literals, escaped per dialect; a comment gets the text',
+        [
+            s.unmaskSql('SELECT * FROM t WHERE e = <EMAIL_1> -- <name_1>', 'sqlite'),
+            s.unmaskSql("SELECT * FROM t WHERE v = '<value_1>'", 'mysql'),
+            s.unmaskSql("SELECT * FROM t WHERE v = '<value_1>'", 'postgres'),
+            s.unmaskSql("SELECT '<email_9>'", 'sqlite'),
+        ],
+        [
+            "SELECT * FROM t WHERE e = 'a@b.io' -- Li Wei",
+            "SELECT * FROM t WHERE v = 'it''s \\\\ here'",
+            "SELECT * FROM t WHERE v = 'it''s \\ here'",
+            "SELECT '<email_9>'",
+        ],
+    );
+    equal('prose gets the real values back', s.unmaskText('<name_1> wrote from < email_2 >.'), 'Li Wei wrote from c@d.io.');
+
+    const proseSession = new MaskSession();
+    const proseCtx = ctx('postgres');
+    const question = await maskProse('orders by Sara Ali, mail sara@zahra.ae', proseSession, proseCtx);
+    const error = await maskProse('duplicate key: Key (email)=(sara@zahra.ae) already exists, for Sara Ali', proseSession, proseCtx);
+    equal('a question and an error share the stand-ins', [question, error], [
+        'orders by <name_1>, mail <email_1>',
+        'duplicate key: Key (email)=(<email_1>) already exists, for <name_1>',
+    ]);
+    equal('what was masked reads as a sentence', [describeMasked(proseSession.counts()), describeMasked({ name: 2, ip: 1, value: 1 })], [
+        'a name and an email address',
+        '2 names, an IP address and a value from a private column',
+    ]);
+
+    const schema: DatabaseSchema = {
+        dialect: 'postgres',
+        tables: [
+            { name: 'tasks', columns: [
+                { name: 'status', type: 'text', sampleValues: ['done', 'open'] },
+                { name: 'assigned_to', type: 'text', sampleValues: ['Omar Khalil', 'Sara Ali'] },
+                { name: 'contact', type: 'text', sampleValues: ['ops@zahra.ae'] },
+            ] },
+        ],
+    };
+    const samples = await maskSchemaSamples(schema, ctx('postgres'));
+    equal('sample values go only where none looks personal', samples.tables[0].columns.map((c) => c.sampleValues ?? null), [['done', 'open'], null, null]);
+
+    equal('the line under an answer', [
+        maskedLine({ masked: 2, counts: { name: 1, email: 1 }, namesChecked: true }),
+        maskedLine({ masked: 0, counts: {}, namesChecked: false }),
+        maskedLine({ masked: 0, counts: {}, namesChecked: true }),
+        maskedLine(null),
+    ], ['Masked before sending: a name and an email address.', 'Names were not checked: the name finder did not load.', null, null]);
+    equal('masking applies to hosted providers by default', [
+        maskingApplies('hosted', 'openai', undefined),
+        maskingApplies('hosted', 'ollama', 'http://localhost:11434/v1'),
+        maskingApplies('hosted', 'openai-compatible', 'http://127.0.0.1:1234/v1'),
+        maskingApplies('hosted', 'openai-compatible', 'https://openrouter.ai/api/v1'),
+        maskingApplies('always', 'ollama', 'http://localhost:11434/v1'),
+        maskingApplies('off', 'anthropic', undefined),
+    ], [true, false, false, true, true, false]);
+    equal('a local endpoint is one on this machine', [isLocalEndpoint('http://[::1]:8080'), isLocalEndpoint('http://lmstudio.localhost/v1'), isLocalEndpoint('https://example.com')], [true, true, false]);
+
+    // The leak check: every request that can carry a value, built the way the
+    // app builds it, must hold none of these.
+    const PRIVATE = ['Sara Ali', 'sara@zahra.ae', 'Omar Khalil', '+44 7911 123456', '4111 1111 1111 1111', "O'Brien", "O''Brien", 'Priya Natarajan', 'AKIAIOSFODNN7EXAMPLE'];
+    const people: DatabaseSchema = {
+        dialect: 'postgres',
+        tables: [{ name: 'customers', columns: [
+            { name: 'customer_id', type: 'integer', isPrimaryKey: true },
+            { name: 'name', type: 'text' },
+            { name: 'email', type: 'text' },
+            { name: 'notes', type: 'text', sampleValues: ['Called Priya Natarajan'] },
+            { name: 'tier', type: 'text', sampleValues: ['gold', 'silver'] },
+        ] }],
+    };
+    const leaks = (label: string, messages: unknown) => {
+        const text = JSON.stringify(messages);
+        const found = PRIVATE.filter((v) => text.includes(v) || text.includes(JSON.stringify(v).slice(1, -1)));
+        check(`${label} carries none of the private values`, found.length === 0, `found ${found.join(', ')}`);
+    };
+    const masker = (): Masker => ({ session: new MaskSession(), ctx: ctx('postgres') });
+    const statement = "SELECT * FROM customers WHERE email = 'sara@zahra.ae' OR name = 'O''Brien' -- asked by Omar Khalil, card 4111 1111 1111 1111";
+    const dbError = 'ERROR: invalid input for Sara Ali, key AKIAIOSFODNN7EXAMPLE, phone +44 7911 123456';
+
+    const t2s = masker();
+    const asked = await textToSqlMessages(t2s, 'customers like Sara Ali or with email sara@zahra.ae or phone +44 7911 123456', people, { fewShot: 0 });
+    leaks('Text to SQL', asked);
+    check('Text to SQL tells the model what the stand-ins are', asked[0].content.includes('placeholders such as <email_1>'));
+    check('a sample value with a name is dropped, the others kept', JSON.stringify(asked).includes('silver') && !JSON.stringify(asked).includes('Priya'));
+    leaks('Text to SQL, sent back with an error', await repairMessages(t2s, asked, "SELECT * FROM customers WHERE email = '<email_1>'", dbError));
+    equal(
+        'the SQL it writes gets the real values back',
+        unmaskSqlReply(t2s, "SELECT * FROM customers WHERE name = '<name_1>' OR email = '<email_1>'"),
+        "SELECT * FROM customers WHERE name = 'Sara Ali' OR email = 'sara@zahra.ae'",
+    );
+    const explainMasker = masker();
+    leaks('Explain error', await explainErrorMessages(explainMasker, statement, dbError, people));
+    equal('its explanation gets them back', unmaskProseReply(explainMasker, 'The value <name_1> is not an email.'), "The value O'Brien is not an email.");
+    const fixMasker = masker();
+    leaks('Fix query', await fixQueryMessages(fixMasker, statement, dbError, people));
+    equal('the fixed query gets them back, escaped', unmaskSqlReply(fixMasker, "SELECT * FROM customers WHERE email = '<email_1>' OR name = '<name_1>'"), "SELECT * FROM customers WHERE email = 'sara@zahra.ae' OR name = 'O''Brien'");
+    leaks('Explain query', await explainQueryMessages(masker(), statement, "Seq Scan on customers  Filter: (email = 'sara@zahra.ae'::text)", people));
+    const inlineMasker: Masker = { session: new MaskSession(), ctx: { ...ctx('postgres'), findNames: undefined } };
+    const original = { context: '-- PostgreSQL\n', prefix: "SELECT * FROM customers WHERE email = 'sara@zahra.ae' AND name = ", suffix: '', key: 'k' };
+    const sent = await inlinePrompt(inlineMasker, original);
+    leaks('An inline suggestion', sent);
+    equal('a suggestion gets the real values back', unmaskSuggestion(inlineMasker, original, sent, "'<email_1>'"), "'sara@zahra.ae'");
+    equal('without masking, a request is built as before', await textToSqlMessages(null, 'q', null, { fewShot: 0, now: new Date(0) }), (await import('../promptBuilder')).buildTextToSqlMessages('q', null, { fewShot: 0, now: new Date(0) }));
+}
+
 definitionChecks();
 sharePasswordChecks();
 sqlFileChecks();
-void sampleChecks()
+void privacyChecks()
+    .then(sampleChecks)
     .then(saveCopyChecks)
     .then(triggerChecks)
     .then(sqliteStatementChecks)

@@ -21,6 +21,7 @@ import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { mascot } from '@/lib/mascot';
 import { aiService, describeAIError } from '@/lib/aiService';
+import type { MaskReport } from '@/lib/privacy';
 import { tauriService } from '@/lib/tauri';
 import { csvRow, rowsToJson } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
@@ -281,6 +282,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
   const [aiSeed, setAiSeed] = useState<string | undefined>(undefined);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [explanation, setExplanation] = useState<string | null>(null);
+  const [explanationMasking, setExplanationMasking] = useState<MaskReport | null>(null);
   const [explaining, setExplaining] = useState(false);
   const [fixState, setFixState] = useState<FixState | null>(null);
   const [explainState, setExplainState] = useState<ExplainState | null>(null);
@@ -838,6 +840,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     try {
       const text = await aiService.explainError(f.sql, f.error);
       setExplanation(text);
+      setExplanationMasking(aiService.lastMasking());
       mascot.setMood('idle');
       mascot.say(null);
       requestAnimationFrame(() => mascot.glance(resultsRef.current, 1200));
@@ -896,7 +899,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         applyFix(f, fixed);
         return;
       }
-      setFixState({ original: f.sql, error: f.error, fixed, loading: false, failure: null });
+      setFixState({ original: f.sql, error: f.error, fixed, loading: false, failure: null, masking: aiService.lastMasking() });
       mascot.setMood('happy', 1200);
     } catch (error) {
       mascot.setMood('error', 1600);
@@ -1008,7 +1011,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     setExplainState({ sql, plan, text: null, error: null, loading: true });
     try {
       const text = await aiService.explainQuery(sql, plan);
-      setExplainState({ sql, plan, text, error: null, loading: false });
+      setExplainState({ sql, plan, text, error: null, loading: false, masking: aiService.lastMasking() });
     } catch (error) {
       setExplainState({
         sql,
@@ -1334,6 +1337,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               onFix={() => helpFor && void fixFailure(helpFor)}
               onExplainError={() => helpFor && void explainFailure(helpFor)}
               explanation={explanation}
+              explanationMasking={explanationMasking}
               explaining={explaining}
               onExport={(result, format) => void exportResult(result, format)}
               dialect={dialect}
