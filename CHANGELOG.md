@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2] - 2026-12-18
+
+### Fixed
+
+- **LiteDB opened to a blank window when OpenAI, Claude or Gemini was the AI provider.** Since 2.10.0, choosing one of them in Settings → AI provider stopped the app while it started, before it drew anything and before it could offer an update. An OpenAI compatible provider with no endpoint did the same. If your LiteDB opens blank, download 2.11.2 from the [release page](https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.2) and install it over the old version: your connections, settings and API keys are kept. A provider with no API key now says so when an AI feature needs one.
+
 ## [2.11.1] - 2026-12-13
 
 ### Fixed
@@ -307,6 +313,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.11.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.2
 [2.11.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.1
 [2.11.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0
 [2.10.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.10.0

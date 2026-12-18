@@ -1,6 +1,6 @@
 {
   "productName": "LiteDB",
-  "version": "2.11.1",
+  "version": "2.11.2",
   "identifier": "com.adhamehab.litedb",
   "build": {
     "beforeDevCommand": "npm run dev",
