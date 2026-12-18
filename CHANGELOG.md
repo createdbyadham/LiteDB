@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-18
+
 ### Added
 
 - **Run a .sql file on the open database.** Import → Run SQL file… in the table editor, or Run SQL file… in the command palette, takes a dump or a seed script, such as one written for `psql -f`, and says what it does before any of it runs: "Creates 40 tables", "Adds rows to 40 tables in 98 statements". The connection's safety mode decides as it does for the editor. Read-only refuses the file, a write asks first, and a statement that destroys data asks you to type the table's name. The file then runs in one transaction, so if a statement fails nothing from it is kept, and the dialog names the statement, its line and the database's error. Stop ends a long run the same way. A file that opens and closes transactions of its own runs as written, and so does a MySQL file with a CREATE, ALTER or DROP, since MySQL commits at those; the dialog says so before you run it. Every statement goes in the audit log. Undo does not cover a file, and a file of up to 200 KB can open in an editor tab instead, to run there with Undo. Files up to 50 MB are read; larger ones are for psql, mysql or sqlite3.
@@ -321,6 +323,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.12.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.12.0
 [2.11.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.2
 [2.11.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.1
 [2.11.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.0
