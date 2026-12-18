@@ -12,7 +12,7 @@
 
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
-import { columnKind, type ColumnLevel } from './columns';
+import { columnKind, concealed, type ColumnLevel } from './columns';
 import {
     findPatterns,
     mayHoldNames,
@@ -137,6 +137,12 @@ export class MaskSession {
         return out;
     }
 
+    /** Stand-ins in `text` this session never gave out: the model made them up. */
+    unknownIn(text: string): string[] {
+        const made = [...text.matchAll(STAND_IN)].filter((m) => !this.lookup(m[1], m[2])).map((m) => m[0]);
+        return [...new Set(made)];
+    }
+
     /** What to tell the model when anything was masked. */
     note(): string | null {
         if (!this.size) return null;
@@ -252,7 +258,8 @@ export async function maskSql(sql: string, session: MaskSession, ctx: MaskContex
     for (const lit of literals) {
         const level = lit.column ? ctx.levelOf(lit.column, tables) : 'auto';
         if (level === 'show') continue;
-        if (level === 'mask') {
+        // A literal compared with a hidden column still has to work in the query: it leaves as a stand-in.
+        if (concealed(level)) {
             if (!lit.plain) continue;
             const kind = (lit.column && (columnKind(lit.column, tables.find((t) => columnKind(lit.column!, t)) ?? tables[0]))) || 'value';
             const standIn = session.standIn(lit.plain, kind, lit.quote ? { raw: { quote: lit.quote, text: lit.raw } } : { numeric: true });
@@ -402,6 +409,84 @@ function insertTargets(tokens: SqlToken[]): Map<number, string> {
     return out;
 }
 
+// ---- Query results ----
+
+/** A cell as it goes to the model. */
+export type SentCell = string | number | boolean | null;
+
+/** What a hidden column's value becomes. Never a stand-in: one for a password hash tells the model nothing. */
+export const HIDDEN = '[hidden]';
+
+/** Longest text sent per cell. Past it the model gets the start and an ellipsis. */
+const CELL_CHARS = 240;
+
+function clip(text: string): string {
+    if (text.length <= CELL_CHARS) return text;
+    let cut = text.slice(0, CELL_CHARS);
+    // Never half a stand-in.
+    const open = cut.lastIndexOf('<');
+    if (open > cut.lastIndexOf('>')) cut = cut.slice(0, open);
+    return `${cut}…`;
+}
+
+function asText(value: unknown): string {
+    try {
+        return JSON.stringify(value) ?? String(value);
+    } catch {
+        return String(value);
+    }
+}
+
+/**
+ * Rows from a query, as the model may see them, each column by its level
+ * (resultColumns.ts): a hidden column's values never leave, a masked one's
+ * leave as stand-ins, and every other text value is checked for what it
+ * looks like. A number in a checked column leaves as it is: a count, a price
+ * or an id is the point of asking. `text` turns a value that is not text, a
+ * number or a boolean (a blob, a JSON object) into text.
+ */
+export async function maskRows(
+    rows: unknown[][],
+    columns: { level: ColumnLevel; kind: SensitiveKind | null }[],
+    session: MaskSession,
+    ctx: MaskContext,
+    text: (value: unknown) => string = asText,
+): Promise<SentCell[][]> {
+    // Values are looked at first, then given stand-ins in reading order, so <name_1> is the first name in the rows.
+    const cells: (() => SentCell)[][] = [];
+    const checked: string[] = [];
+    let found: Detection[][] = [];
+    // This result's masked values, so one that turns up in a checked text (a username in a note) is masked there too.
+    const masked = new MaskSession();
+    rows.forEach((row, r) => {
+        cells[r] = columns.map((col, c): (() => SentCell) => {
+            const v = row[c];
+            if (v === null || v === undefined) return () => null;
+            if (col.level === 'hide') return () => HIDDEN;
+            if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') {
+                if (col.level === 'mask') {
+                    masked.standIn(String(v), col.kind ?? 'value');
+                    return () => session.standIn(String(v), col.kind ?? 'value', { numeric: true });
+                }
+                return () => (typeof v === 'bigint' ? String(v) : v);
+            }
+            const s = typeof v === 'string' ? v : text(v);
+            if (col.level === 'mask') {
+                if (s !== '') masked.standIn(s, col.kind ?? 'value');
+                return () => (s === '' ? '' : session.standIn(s, col.kind ?? 'value'));
+            }
+            if (col.level === 'show') return () => clip(s);
+            const i = checked.push(s.length > 2 * CELL_CHARS ? s.slice(0, 2 * CELL_CHARS) : s) - 1;
+            return () => clip(session.replace(checked[i], found[i]));
+        });
+    });
+    if (checked.length) {
+        found = await detectIn(checked, session, ctx, checked.map(mayHoldNames));
+        if (masked.size) found = found.map((spans, i) => mergeDetections([...spans, ...masked.knownIn(checked[i])]));
+    }
+    return cells.map((row) => row.map((cell) => cell()));
+}
+
 // ---- Requests ----
 
 /** Add the stand-in note to a request's system message, when anything was masked. */
@@ -431,7 +516,7 @@ export async function maskSchemaSamples(schema: DatabaseSchema, ctx: MaskContext
     }
     const drop = new Set(
         columns
-            .filter(({ t, c }) => ctx.levelOf(c.name, [t.name]) === 'mask' || (c.sampleValues ?? []).some((v) => flagged.has(v)))
+            .filter(({ t, c }) => concealed(ctx.levelOf(c.name, [t.name])) || (c.sampleValues ?? []).some((v) => flagged.has(v)))
             .map(({ c }) => c),
     );
     if (!drop.size) return schema;

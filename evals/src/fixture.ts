@@ -114,7 +114,7 @@ export async function createSqliteFixture(options: FixtureOptions = {}): Promise
     // ...then hand the runner a connection that cannot write at all.
     const reader = new DatabaseSync(path, { readOnly: true });
 
-    const run = async (sql: string): Promise<unknown[][]> => {
+    const query = async (sql: string): Promise<{ columns: string[]; rows: unknown[][] }> => {
         const statement = reader.prepare(sql);
         // Positional rows, not objects: a query selecting two columns that
         // happen to share a name (SELECT o.id, c.id ...) would silently
@@ -122,8 +122,10 @@ export async function createSqliteFixture(options: FixtureOptions = {}): Promise
         // and failing a correct answer. @types/node still declares all()
         // as returning objects regardless of this flag, hence the cast.
         statement.setReturnArrays(true);
-        return statement.all() as unknown as unknown[][];
+        const rows = statement.all() as unknown as unknown[][];
+        return { columns: statement.columns().map((c) => c.name), rows };
     };
+    const run = async (sql: string): Promise<unknown[][]> => (await query(sql)).rows;
 
     // Sampled through the same read-only connection the runner uses, so the
     // harness cannot see anything a scored query could not.
@@ -137,6 +139,7 @@ export async function createSqliteFixture(options: FixtureOptions = {}): Promise
         name,
         schema,
         run,
+        query,
         async close(): Promise<void> {
             reader.close();
             rmSync(dir, { recursive: true, force: true });
@@ -232,7 +235,7 @@ export async function createPostgresFixture(
     // so a write would commit, and a failing query would abort the
     // transaction under the queries queued behind it.
     let queue: Promise<unknown> = Promise.resolve();
-    const run = (sql: string): Promise<unknown[][]> => {
+    const query = (sql: string): Promise<{ columns: string[]; rows: unknown[][] }> => {
         const turn = queue.then(async () => {
             await client.query('BEGIN READ ONLY');
             try {
@@ -242,7 +245,7 @@ export async function createPostgresFixture(
                 // statement cannot escape: a COMMIT ends a transaction that
                 // changed nothing, and the ROLLBACK undoes a SET.
                 const res = await client.query({ text: sql, rowMode: 'array', queryMode: 'extended' });
-                return res.rows as unknown[][];
+                return { columns: (res.fields as { name: string }[]).map((f) => f.name), rows: res.rows as unknown[][] };
             } finally {
                 await client.query('ROLLBACK');
             }
@@ -250,6 +253,7 @@ export async function createPostgresFixture(
         queue = turn.catch(() => undefined);
         return turn;
     };
+    const run = async (sql: string): Promise<unknown[][]> => (await query(sql)).rows;
 
     const schema =
         options.includeSamples === false
@@ -261,6 +265,7 @@ export async function createPostgresFixture(
         name,
         schema,
         run,
+        query,
         async close(): Promise<void> {
             await client.end();
         },

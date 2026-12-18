@@ -116,5 +116,7 @@ export interface FixtureDb {
     schema: DatabaseSchema;
     /** Execute read-only. Returns rows as positional arrays. */
     run(sql: string): Promise<unknown[][]>;
+    /** The same, with the column names, for a caller that shows the result. */
+    query(sql: string): Promise<{ columns: string[]; rows: unknown[][] }>;
     close(): Promise<void>;
 }

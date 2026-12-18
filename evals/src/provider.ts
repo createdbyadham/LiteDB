@@ -122,40 +122,41 @@ function adaptShape(shape: RequestShape, message: string): RequestShape | null {
     return null;
 }
 
-export async function generate(
+/**
+ * One chat completion, in whatever request shape the model accepts: the token
+ * parameter and sampling are negotiated on the first 400 and remembered.
+ */
+export async function complete(
     client: OpenAI,
     config: ProviderConfig,
-    messages: ChatMessage[],
-): Promise<GenerationResult> {
-    const started = Date.now();
+    body: Record<string, unknown>,
+    options: { maxTokens: number; temperature: number; signal?: AbortSignal },
+): Promise<OpenAI.Chat.Completions.ChatCompletion> {
     let shape = shapeCache.get(config.model) ?? defaultShape(config);
 
     // At most two adaptations: one for the token parameter, one for sampling.
     for (let attempt = 0; ; attempt++) {
-        // temperature 0 / top_p 1 matches the app and keeps runs comparable.
-        // Models that reject them run at their own defaults, which the console
-        // notes, because it makes that run less reproducible.
+        // A fixed temperature and top_p 1 match the app and keep runs
+        // comparable. Models that reject them run at their own defaults,
+        // which the console notes, because it makes that run less
+        // reproducible.
         const params: Record<string, unknown> = {
             model: config.model,
-            messages: forProvider(messages),
-            [shape.tokenParam]: 1000,
+            ...body,
+            [shape.tokenParam]: options.maxTokens,
         };
         if (shape.sampling) {
-            params.temperature = 0;
+            params.temperature = options.temperature;
             params.top_p = 1.0;
         }
 
         try {
             const response = await client.chat.completions.create(
                 params as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+                options.signal ? { signal: options.signal } : undefined,
             );
             shapeCache.set(config.model, shape);
-            return {
-                content: response.choices[0]?.message?.content ?? '',
-                latencyMs: Date.now() - started,
-                promptTokens: response.usage?.prompt_tokens ?? null,
-                completionTokens: response.usage?.completion_tokens ?? null,
-            };
+            return response;
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             const next = attempt < 2 ? adaptShape(shape, message) : null;
@@ -170,4 +171,20 @@ export async function generate(
             shape = next;
         }
     }
+}
+
+export async function generate(
+    client: OpenAI,
+    config: ProviderConfig,
+    messages: ChatMessage[],
+): Promise<GenerationResult> {
+    const started = Date.now();
+    // temperature 0 matches the app's Text to SQL.
+    const response = await complete(client, config, { messages: forProvider(messages) }, { maxTokens: 1000, temperature: 0 });
+    return {
+        content: response.choices[0]?.message?.content ?? '',
+        latencyMs: Date.now() - started,
+        promptTokens: response.usage?.prompt_tokens ?? null,
+        completionTokens: response.usage?.completion_tokens ?? null,
+    };
 }

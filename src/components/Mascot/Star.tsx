@@ -49,6 +49,7 @@ const PERCH_SELECTOR: Record<MascotPerch, string> = {
   home: '[data-mascot-home]',
   dialog: '[data-mascot-perch="ai"]',
   approval: '[data-mascot-perch="approval"]',
+  chat: '[data-mascot-perch="chat"]',
 };
 
 /** Quiet time before an idle moment, and the gap between them, ms. */
@@ -398,8 +399,8 @@ export function Star({ onActivate, onAsk }: StarProps) {
   };
 
   const activate = () => {
-    if (perch === 'dialog') {
-      document.querySelector<HTMLTextAreaElement>('[data-mascot-perch="ai"] textarea')?.focus();
+    if (perch === 'dialog' || perch === 'chat') {
+      document.querySelector<HTMLTextAreaElement>(`${PERCH_SELECTOR[perch]} textarea`)?.focus();
     } else if (perch === 'approval') {
       motion.perk();
       mascot.say('Check the row counts before you approve', 2400);

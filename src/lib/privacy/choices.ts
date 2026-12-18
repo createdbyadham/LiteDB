@@ -1,8 +1,8 @@
-// The user's choice per column, Mask or Show, saved per connection under the
-// same id the safety mode uses. No entry means the column rules decide.
+// The user's choice per column, Mask, Hide or Show, saved per connection under
+// the same id the safety mode uses. No entry means the column rules decide.
 
 import { useSyncExternalStore } from 'react';
-import type { ColumnChoice } from './columns';
+import { COLUMN_CHOICES, type ColumnChoice } from './columns';
 
 const STORAGE_KEY = 'columnPrivacy';
 const EVENT = 'columnPrivacyChanged';
@@ -26,7 +26,8 @@ function read(): Store {
 const key = (table: string, column: string) => `${table}.${column}`.toLowerCase();
 
 export function columnChoice(connectionId: string, table: string, column: string): ColumnChoice | undefined {
-    return read()[connectionId]?.[key(table, column)];
+    const choice = read()[connectionId]?.[key(table, column)];
+    return choice && COLUMN_CHOICES.includes(choice) ? choice : undefined;
 }
 
 export function setColumnChoice(connectionId: string, table: string, column: string, choice: ColumnChoice | null): void {

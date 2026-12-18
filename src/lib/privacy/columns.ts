@@ -9,11 +9,28 @@
 
 import type { SensitiveKind } from './detect';
 
-/** What the user chose for a column: masked always, or never. No entry means the rules decide. */
-export type ColumnChoice = 'mask' | 'show';
+/**
+ * What the user chose for a column: masked always, hidden (never sent, not
+ * even as a stand-in), or never masked. No entry means the rules decide.
+ */
+export type ColumnChoice = 'mask' | 'hide' | 'show';
 
 /** What masking does with a column's values once rules and choices are applied. */
-export type ColumnLevel = 'mask' | 'show' | 'auto';
+export type ColumnLevel = 'hide' | 'mask' | 'show' | 'auto';
+
+export const COLUMN_CHOICES: readonly ColumnChoice[] = ['mask', 'hide', 'show'];
+
+const RANK: Record<ColumnLevel, number> = { show: 0, auto: 1, mask: 2, hide: 3 };
+
+/** The stricter of two levels: a value built from a hidden and a shown column is hidden. */
+export function stricter(a: ColumnLevel, b: ColumnLevel): ColumnLevel {
+    return RANK[b] > RANK[a] ? b : a;
+}
+
+/** Whether values at this level leave as stand-ins at least: masked or hidden. */
+export function concealed(level: ColumnLevel): boolean {
+    return level === 'mask' || level === 'hide';
+}
 
 const RULES: [RegExp, SensitiveKind][] = [
     [/pass(word)?|passwd|pwd|secret|token|api_?key|access_?key|private_?key|hash|salt|otp|cvv|cvc|pin_?code/, 'password'],
@@ -42,8 +59,13 @@ export function columnKind(column: string, table?: string): SensitiveKind | null
     return null;
 }
 
-/** The user's choice wins; otherwise a column the rules recognise is masked. */
+/**
+ * The user's choice wins; otherwise a column the rules recognise is masked,
+ * and one that holds secrets (passwords, hashes, tokens, keys) is hidden: a
+ * stand-in for a password hash tells the model nothing it needs.
+ */
 export function columnLevel(column: string, table: string | undefined, choice: ColumnChoice | undefined): ColumnLevel {
     if (choice) return choice;
-    return columnKind(column, table) ? 'mask' : 'auto';
+    const kind = columnKind(column, table);
+    return kind === 'password' ? 'hide' : kind ? 'mask' : 'auto';
 }

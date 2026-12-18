@@ -15,6 +15,7 @@ import {
   FileSpreadsheet,
   HardDrive,
   ListPlus,
+  MessagesSquare,
   Monitor,
   Moon,
   Play,
@@ -189,6 +190,9 @@ export function CommandPalette() {
                 <CommandItem value="ask ai text to sql" onSelect={() => inDatabase({ type: 'aiGenerate' })}>
                   <Sparkles /> Ask AI to write SQL
                   <CommandShortcut>{shortcutLabel('Mod+K')}</CommandShortcut>
+                </CommandItem>
+                <CommandItem value="ask star chat question about data" onSelect={() => inDatabase({ type: 'askStar' })}>
+                  <MessagesSquare /> Ask Star about the data
                 </CommandItem>
                 <CommandItem value="insert row" onSelect={() => inDatabase({ type: 'insertRow' })}>
                   <Plus /> Insert a row

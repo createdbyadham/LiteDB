@@ -5,8 +5,8 @@
 import { useSyncExternalStore } from 'react';
 
 export type MascotMood = 'idle' | 'listening' | 'thinking' | 'happy' | 'error';
-/** Where it peeks from: the status bar, the Text-to-SQL dialog, or the approval dialog. */
-export type MascotPerch = 'home' | 'dialog' | 'approval';
+/** Where it peeks from: the status bar, the Text-to-SQL dialog, the approval dialog, or the Ask Star panel. */
+export type MascotPerch = 'home' | 'dialog' | 'approval' | 'chat';
 /**
  * One-off moves, as opposed to the moods it holds. `refuse` is for something
  * the connection's mode refused: Star picks the reaction (in Read-only it

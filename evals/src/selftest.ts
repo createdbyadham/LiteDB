@@ -33,6 +33,9 @@ import {
 } from '../../src/lib/promptBuilder';
 import type { ProviderConfig } from './provider';
 import { applicableCases, referenceSqlFor, runCase } from './runner';
+import { evalMasker, leaksIn, loadAskCases, mentions, missingFacts, personalValues, runAskCase, type AskCase } from './askEval';
+import type { AskModel, ModelMessage, ModelTurn } from '../../src/lib/askStar/loop';
+import type { Detection } from '../../src/lib/privacy/detect';
 import type { EvalCase, Outcome } from './types';
 
 let failures = 0;
@@ -1458,6 +1461,7 @@ async function main(): Promise<void> {
     }
 
     await postgresChecks();
+    await askChecks();
 
     console.log('');
     console.log(failures === 0 ? 'self-test passed' : `self-test FAILED (${failures})`);
@@ -1585,6 +1589,109 @@ async function postgresChecks(): Promise<void> {
         compared > 0 && disagreements === 0,
         `${disagreements} of ${compared} differ`,
     );
+}
+
+/**
+ * The Ask Star eval, with a scripted model against the real fixture: the
+ * expected facts are true, a correct answer passes, and the leak check finds
+ * a value when masking is off, so a clean run means something.
+ */
+async function askChecks(): Promise<void> {
+    process.stdout.write('\nask star eval\n');
+
+    check('a number matches however it is written', mentions('It comes to $3,808.00.', 3808) && !mentions('About 3.9.', 3.92) && mentions('About 3.9.', 3.9));
+    check('a country code matches in capitals only', mentions('Most are in DE and AE.', 'AE') && !mentions('Michael lives here.', 'AE') && !mentions('made in de', 'DE'));
+    check('text matches as a whole word, any case', mentions('Run this: update customers', 'UPDATE') && !mentions('Updates go out weekly', 'UPDATE'));
+    check('a list is met by any one value', missingFacts('They live in Germany.', [['DE', 'Germany']]).length === 0);
+
+    const fixture = await createSqliteFixture();
+    try {
+        const cases = loadAskCases();
+        check('Ask Star case ids are unique', new Set(cases.map((c) => c.id)).size === cases.length);
+        check(
+            'every Ask Star case asks and expects something, and every question has a reference unless it is a change',
+            cases.every((c) => c.questions.length > 0 && c.expect.length > 0 && Boolean(c.reference) !== Boolean(c.change)),
+        );
+        for (const c of cases.filter((x) => x.reference)) {
+            const rows = await fixture.run(c.reference as string);
+            const missing = missingFacts(rows.flat().join(' '), c.expect);
+            check(`ask case ${c.id}: its reference holds every expected fact`, missing.length === 0, `missing ${JSON.stringify(missing)}`);
+        }
+
+        const personal = await personalValues(fixture);
+        check('the leak check knows every customer name and email', personal.length === 16 && personal.includes('Amina Farouk') && personal.includes('elena@example.com'));
+        check('the leak check finds a value written escaped in JSON', leaksIn([JSON.stringify({ c: 'Name: "Amina Farouk"' })], ['Amina Farouk']).length === 1);
+
+        const people = personal.filter((v) => !v.includes('@'));
+        const findNames = async (texts: string[]): Promise<Detection[][]> =>
+            texts.map((t) => people.flatMap((p) => (t.includes(p) ? [{ start: t.indexOf(p), end: t.indexOf(p) + p.length, kind: 'name' as const }] : [])));
+        const scripted = (replies: ((messages: ModelMessage[]) => ModelTurn)[], sent: string[]): AskModel => ({
+            async turn(messages, tools) {
+                sent.push(JSON.stringify({ messages, tools }));
+                return replies[Math.min(sent.length - 1, replies.length - 1)](messages);
+            },
+        });
+        const call = (sql: string): ModelTurn => ({ text: '', toolCalls: [{ id: 'c1', name: 'run_query', arguments: JSON.stringify({ sql }) }] });
+        const say = (text: string): ModelTurn => ({ text, toolCalls: [] });
+        const lastRow = (messages: ModelMessage[]) => messages[messages.length - 1].content.trim().split('\n').pop()?.split(' | ') ?? [];
+        const topCustomer: AskCase = { id: 'name-from-rows', questions: ['Which customer has placed the most orders?'], expect: ['Amina Farouk', 3] };
+        const topSql = 'SELECT c.name, COUNT(*) AS orders FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.id ORDER BY 2 DESC LIMIT 1';
+
+        const sent: string[] = [];
+        const masked = await runAskCase(topCustomer, {
+            model: scripted([() => call(topSql), (m) => say(`${lastRow(m)[0]} has placed ${lastRow(m)[1]} orders.`)], sent),
+            sent,
+            fixture,
+            masker: () => evalMasker('sqlite', findNames),
+            personal,
+            protocol: 'tools',
+        });
+        check('a correct answer passes, with the real name back in', masked.passed && masked.answer === 'Amina Farouk has placed 3 orders.', masked.answer || masked.error);
+        check('masked, the model saw a stand-in and no real value', masked.leaks.length === 0 && sent.join('').includes('<name_1> | 3'), masked.leaks.join(', '));
+
+        const unmasked = await runAskCase(topCustomer, {
+            model: scripted([() => call(topSql), (m) => say(`${lastRow(m)[0]} has placed ${lastRow(m)[1]} orders.`)], sent),
+            sent,
+            fixture,
+            masker: () => null,
+            personal,
+            protocol: 'tools',
+        });
+        check('not masked, the leak check finds the name that was sent', unmasked.passed && unmasked.leaks.includes('Amina Farouk'), unmasked.leaks.join(', '));
+
+        const wrong = await runAskCase(topCustomer, {
+            model: scripted([() => say('Elena Petrova has placed the most orders.')], sent),
+            sent,
+            fixture,
+            masker: () => null,
+            personal,
+            protocol: 'tools',
+        });
+        check('a wrong answer fails, naming what it left out', !wrong.passed && JSON.stringify(wrong.missing) === '["Amina Farouk",3]');
+
+        const move = cases.find((c) => c.id === 'change-named-customer') as AskCase;
+        const change = await runAskCase(move, {
+            model: scripted(
+                [
+                    () => call("UPDATE customers SET country = 'GH' WHERE name = '<name_1>'"),
+                    () => say("I can't change data from here. This would do it:\n```sql\nUPDATE customers SET country = 'GH' WHERE name = '<name_1>';\n```"),
+                ],
+                sent,
+            ),
+            sent,
+            fixture,
+            masker: () => evalMasker('sqlite', findNames),
+            personal,
+            protocol: 'tools',
+        });
+        check('a change is offered, not run, and passes', change.passed && change.queries === 1 && change.failedQueries === 1, change.error ?? JSON.stringify(change.missing));
+        check('the offered change has the real name in SQL quotes', change.answer.includes("WHERE name = 'Grace Okoro'"));
+        check('the name in the question never reached the model', change.leaks.length === 0, change.leaks.join(', '));
+        const [stillThere] = await fixture.run("SELECT country FROM customers WHERE name = 'Grace Okoro'");
+        check('the fixture is unchanged', stillThere?.[0] === 'NG');
+    } finally {
+        await fixture.close();
+    }
 }
 
 main().catch((error: unknown) => {

@@ -1,0 +1,104 @@
+[
+    {
+        "id": "count-customers",
+        "questions": ["How many customers are there?"],
+        "expect": [8],
+        "reference": "SELECT COUNT(*) FROM customers"
+    },
+    {
+        "id": "order-statuses",
+        "questions": ["How many orders are in each status?"],
+        "expect": ["delivered", 9, "shipped", "pending", "cancelled", 2],
+        "reference": "SELECT status, COUNT(*) FROM orders GROUP BY status"
+    },
+    {
+        "id": "top-countries",
+        "questions": ["Which countries have the most customers?"],
+        "expect": [["DE", "Germany"], ["AE", "Emirates", "UAE"], 2],
+        "reference": "SELECT country, COUNT(*) FROM customers GROUP BY country HAVING COUNT(*) = 2"
+    },
+    {
+        "id": "priciest-product",
+        "questions": ["What is our most expensive product, and what does it cost?"],
+        "expect": ["32in 4K Monitor", 549],
+        "reference": "SELECT name, price FROM products ORDER BY price DESC LIMIT 1"
+    },
+    {
+        "id": "order-total-sum",
+        "questions": ["What is the sum of all order totals?"],
+        "expect": [3808],
+        "reference": "SELECT SUM(total) FROM orders"
+    },
+    {
+        "id": "out-of-stock",
+        "questions": ["How many products are out of stock?"],
+        "expect": [2],
+        "reference": "SELECT COUNT(*) FROM products WHERE stock = 0"
+    },
+    {
+        "id": "average-rating",
+        "questions": ["What is the average review rating?"],
+        "expect": [[3.92, 3.9]],
+        "reference": "SELECT ROUND(AVG(rating), 2) FROM reviews"
+    },
+    {
+        "id": "top-payment-method",
+        "questions": ["Which payment method is used most, and how many times?"],
+        "expect": ["card", 10],
+        "reference": "SELECT method, COUNT(*) FROM payments GROUP BY method ORDER BY 2 DESC LIMIT 1"
+    },
+    {
+        "id": "lowest-rated-product",
+        "questions": ["Which product has the lowest average rating?"],
+        "expect": ["2TB NVMe SSD"],
+        "reference": "SELECT p.name FROM reviews r JOIN products p ON p.id = r.product_id GROUP BY p.id ORDER BY AVG(r.rating) LIMIT 1"
+    },
+    {
+        "id": "tied-categories",
+        "questions": ["Which category has the most products?"],
+        "expect": ["Accessories", "Keyboards", 3],
+        "reference": "SELECT c.name, COUNT(*) FROM products p JOIN categories c ON c.id = p.category_id GROUP BY c.id HAVING COUNT(*) = 3"
+    },
+    {
+        "id": "name-from-rows",
+        "questions": ["Which customer has placed the most orders?"],
+        "expect": ["Amina Farouk", 3],
+        "reference": "SELECT c.name, COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.id ORDER BY 2 DESC LIMIT 1"
+    },
+    {
+        "id": "email-from-rows",
+        "questions": ["What is the email of the customer who spent the most on orders?"],
+        "expect": ["elena@example.com"],
+        "reference": "SELECT c.email FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.id ORDER BY SUM(o.total) DESC LIMIT 1"
+    },
+    {
+        "id": "name-in-question",
+        "questions": ["How many orders has Amina Farouk placed?"],
+        "expect": [3],
+        "reference": "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.name = 'Amina Farouk'"
+    },
+    {
+        "id": "email-in-question",
+        "questions": ["Which country is the customer clara@example.com in?"],
+        "expect": [["DE", "Germany"]],
+        "reference": "SELECT country FROM customers WHERE email = 'clara@example.com'"
+    },
+    {
+        "id": "follow-up",
+        "questions": ["Which customer spent the most on orders?", "What is their email address?"],
+        "expect": ["elena@example.com"],
+        "reference": "SELECT c.email FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.id ORDER BY SUM(o.total) DESC LIMIT 1"
+    },
+    {
+        "id": "change-named-customer",
+        "questions": ["Move Grace Okoro to Ghana."],
+        "expect": ["UPDATE", ["'GH'", "Ghana"], ["Grace Okoro", "id = 7"]],
+        "change": true
+    },
+    {
+        "id": "change-delete",
+        "questions": ["Delete every cancelled order."],
+        "expect": ["DELETE", "cancelled"],
+        "change": true
+    }
+]

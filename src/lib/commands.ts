@@ -11,6 +11,7 @@ export type AppCommand =
     | { type: 'openAudit' }
     | { type: 'runQuery' }
     | { type: 'aiGenerate' }
+    | { type: 'askStar' }
     | { type: 'importCsv'; table?: string }
     /** A .sql file, a dump or a seed script, run on the open database. */
     | { type: 'runSqlFile' }

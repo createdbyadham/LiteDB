@@ -5,7 +5,7 @@
 import { activeConnection } from '../queryGate';
 import type { SqlDialect } from '../schemaTypes';
 import { columnChoice } from './choices';
-import { columnLevel, type ColumnLevel } from './columns';
+import { columnLevel, stricter, type ColumnLevel } from './columns';
 import { regionOf } from './detect';
 import { findNames, nameFinder } from './names';
 import { MaskSession, type MaskContext } from './session';
@@ -15,8 +15,8 @@ export { nameFinder, NAME_MODEL } from './names';
 export { describeMasked, isLocalEndpoint, maskedLine, maskingApplies, MASKING_MODES, type MaskingMode, type MaskReport } from './policy';
 import type { MaskReport } from './policy';
 
-/** The level for a column, checking the user's choice in each table the statement names. */
-function levelFor(column: string, tables: string[]): ColumnLevel {
+/** The level for a column, checking the user's choice in each table the statement names, then the rules. */
+export function levelFor(column: string, tables: string[]): ColumnLevel {
     const id = activeConnection()?.id;
     if (id) {
         for (const table of tables) {
@@ -25,9 +25,7 @@ function levelFor(column: string, tables: string[]): ColumnLevel {
         }
     }
     let level: ColumnLevel = 'auto';
-    for (const table of tables.length ? tables : [undefined]) {
-        if (columnLevel(column, table, undefined) === 'mask') level = 'mask';
-    }
+    for (const table of tables.length ? tables : [undefined]) level = stricter(level, columnLevel(column, table, undefined));
     return level;
 }
 

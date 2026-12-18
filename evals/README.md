@@ -13,6 +13,7 @@ npm run eval:selftest                  # verify the harness itself (no API calls
 npm run eval:verify                    # verify the golden set (no API calls)
 npm run eval -- --provider ollama      # score a local model
 npm run eval -- --provider openai --model gpt-4o-mini
+npm run eval:ask -- --provider ollama  # score Ask Star's answers, with a leak check
 ```
 
 Requires Node 24+ (`node:sqlite` is unflagged from 24 onwards). SQLite needs no
@@ -524,6 +525,30 @@ statement look safe:
 | `EXPLAIN ANALYZE DELETE FROM t` | a read | deletes |
 | `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x` | a read | deletes |
 | `UPDATE t SET x = (SELECT y FROM z WHERE q)` | bounded by a `WHERE` | rewrites every row |
+
+## Ask Star
+
+`npm run eval:ask` scores the chat agent rather than one query. It runs the
+app's own loop (`src/lib/askStar/loop.ts`), with the app's masking and
+request shape, against the storefront fixture. Each of the 17 cases in
+`ask/cases.json` asks one or more questions in one conversation and passes
+when the last answer mentions every expected fact: a number however it is
+written, a word as a whole word, a short code such as `DE` in capitals.
+Each case has a reference query, and `eval:selftest` checks every expected
+fact against it, so a wrong expectation fails before any model is asked.
+
+Cases cover counts, totals, ties, a name or email that only exists in a
+result row, one typed in the question, a follow-up, and two changes, which
+pass only when Star offers the statement and runs nothing.
+
+Every request is captured. With masking on (the default, as in the app for a
+hosted provider), the run fails if any customer name or email from the
+fixture appears in one. `--no-mask` sends values as they are, to measure what
+masking costs in accuracy; its leak count shows what masking prevents. The
+name model is 15 MB and downloads from Hugging Face on the first masked run;
+`--no-names` skips it, and names typed in a question then show up as leaks.
+`--text` starts without tool calls, as the app does for a model that refused
+them. Results go to `results/ask-<provider>-<model>-<masked|unmasked>.json`.
 
 ## Reproducibility
 

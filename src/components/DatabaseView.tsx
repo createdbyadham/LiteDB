@@ -15,12 +15,13 @@ import { tauriService } from '@/lib/tauri';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Box, ChevronDown, Download, Eye, FileCode2, FileSpreadsheet, Layers, Plus, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
+import { Box, ChevronDown, Download, Eye, FileCode2, FileSpreadsheet, Layers, MessagesSquare, Plus, RefreshCw, Server, Table2, TableOfContents, Upload } from 'lucide-react';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { toast } from '@/hooks/use-toast';
 import { ExportDialog } from '@/components/ExportDialog';
 import { ImportDialog } from '@/components/ImportDialog';
 import { RunSqlFileDialog } from '@/components/RunSqlFileDialog';
+import { AskStarPanel } from '@/components/AskStar/AskStarPanel';
 import { Star } from '@/components/Mascot/Star';
 import { mascot, useMascot } from '@/lib/mascot';
 import { SemanticSearch, VectorInspector, SimilarRowsModal, MockDataGenerator } from '@/components/VectorAdmin';
@@ -51,7 +52,7 @@ type Tab = 'browse' | 'schema' | 'query' | 'vectors' | 'mock';
 type Mode = 'data' | 'structure';
 
 /** What each open connection was showing, so switching back restores it. */
-const remembered = new Map<string, { table: string; tab: Tab; query: TableQuery; mode: Mode }>();
+const remembered = new Map<string, { table: string; tab: Tab; query: TableQuery; mode: Mode; ask: boolean }>();
 
 function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (mode: Mode) => void }) {
   return (
@@ -96,6 +97,13 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const [activeTab, setActiveTab] = useState<Tab>(memory?.tab ?? 'browse');
   const [tableQuery, setTableQuery] = useState<TableQuery>(memory?.query ?? DEFAULT_QUERY);
   const [mode, setMode] = useState<Mode>(memory?.mode ?? 'data');
+  /** The Ask Star panel is open beside the editors, and how often it was asked to take focus. */
+  const [askOpen, setAskOpen] = useState(memory?.ask ?? false);
+  const [askFocus, setAskFocus] = useState(0);
+  const openAsk = useCallback(() => {
+    setAskOpen(true);
+    setAskFocus((n) => n + 1);
+  }, []);
   /** A new table is being made in the structure editor, in this schema. */
   const [creating, setCreating] = useState<{ schema?: string } | null>(null);
   const [tableColumns, setTableColumns] = useState<ColumnInfo[]>([]);
@@ -138,8 +146,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   const hasPgVector = conn.hasPgVector;
 
   useEffect(() => {
-    remembered.set(conn.id, { table: selectedTable, tab: activeTab, query: tableQuery, mode });
-  }, [conn.id, selectedTable, activeTab, tableQuery, mode]);
+    remembered.set(conn.id, { table: selectedTable, tab: activeTab, query: tableQuery, mode, ask: askOpen });
+  }, [conn.id, selectedTable, activeTab, tableQuery, mode, askOpen]);
 
   // The remembered table may have been dropped since.
   useEffect(() => {
@@ -256,6 +264,9 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       case 'saveAsSqlite':
         void saveAsSqlite();
         break;
+      case 'askStar':
+        openAsk();
+        break;
       case 'aiGenerate':
         askStar();
         break;
@@ -332,7 +343,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       }
       const id = sqliteConnectionId(target);
       const fresh = !getOpenConnection(id);
-      if (fresh) remembered.set(id, { table: selectedTable, tab: activeTab, query: tableQuery, mode });
+      if (fresh) remembered.set(id, { table: selectedTable, tab: activeTab, query: tableQuery, mode, ask: askOpen });
       try {
         const saved = await openSqliteFile(target);
         toast({ title: 'Saved as a SQLite database', description: `${saved.name} is open and can be edited. ${conn.name} was not changed.` });
@@ -510,6 +521,17 @@ function Workspace({ conn }: { conn: OpenConnection }) {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              variant={askOpen ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={() => (askOpen ? setAskOpen(false) : openAsk())}
+              className="h-8"
+              aria-pressed={askOpen}
+              title="Ask questions about the data, answered in words"
+            >
+              <MessagesSquare className="w-4 h-4 mr-1.5" />
+              Ask Star
+            </Button>
             <Button variant="ghost" size="sm" onClick={() => void handleRefresh()} className="h-8" title="Refresh" aria-label="Refresh">
               <RefreshCw className="w-4 h-4" />
             </Button>
@@ -695,6 +717,8 @@ function Workspace({ conn }: { conn: OpenConnection }) {
               />
             )}
           </div>
+
+          {askOpen && <AskStarPanel conn={conn} onClose={() => setAskOpen(false)} focusRequest={askFocus} />}
         </div>
 
         <StatusBar conn={conn} tableCount={tables.length} onSaveCopy={onSaveCopy} />

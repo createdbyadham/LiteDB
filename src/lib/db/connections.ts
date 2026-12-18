@@ -79,6 +79,9 @@ function subscribe(listener: () => void): () => void {
     return () => listeners.delete(listener);
 }
 
+/** Called after any connection opens, closes or changes. */
+export const onConnectionsChange = subscribe;
+
 export function getConnectionsState(): State {
     return state;
 }

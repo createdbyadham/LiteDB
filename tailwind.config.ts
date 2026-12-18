@@ -92,6 +92,20 @@ export default {
 					'0%': { transform: 'translateY(0%)' },
 					'50%': { transform: 'translateY(-5%)' },
 					'100%': { transform: 'translateY(0%)' }
+				},
+				// Ask Star at work: a light passing over the words, and a light
+				// running round the asterisk, each arm reaching out as it lights.
+				'shimmer': {
+					'0%': { backgroundPosition: '100% 0' },
+					'100%': { backgroundPosition: '-100% 0' }
+				},
+				'star-arm': {
+					'0%': { transform: 'scaleY(1)', opacity: '1' },
+					'60%, 100%': { transform: 'scaleY(0.84)', opacity: '0.38' }
+				},
+				'scan': {
+					'0%': { transform: 'translateX(-100%)' },
+					'100%': { transform: 'translateX(250%)' }
 				}
 			},
 			animation: {
@@ -101,7 +115,10 @@ export default {
 				'slide-out': 'slide-out 0.15s ease-out',
 				'scale-in': 'scale-in 0.15s ease-out',
 				'scale-out': 'scale-out 0.15s ease-out',
-				'wave': 'wave 2s ease-in-out infinite'
+				'wave': 'wave 2s ease-in-out infinite',
+				'shimmer': 'shimmer 2.2s linear infinite',
+				'star-arm': 'star-arm 1.2s linear infinite',
+				'scan': 'scan 1.4s ease-in-out infinite'
 			}
 		}
 	},

@@ -10,6 +10,10 @@ import {
 } from './promptBuilder';
 import { activeConnection } from './queryGate';
 import { MaskSession, maskContext, maskingApplies, reportFor, type MaskReport, type MaskingMode } from './privacy';
+import { isLocalEndpoint } from './privacy/policy';
+import { ToolsUnsupportedError, type ModelMessage, type ModelTurn } from './askStar/loop';
+import type { Protocol, ToolSpec } from './askStar/prompt';
+import { chatMessages, chatTools, refusedTools, turnOf } from './askStar/wire';
 import {
   explainErrorMessages,
   explainQueryMessages,
@@ -536,6 +540,7 @@ function reloadSettings(): void {
 window.addEventListener('aiSettingsChanged', () => {
   noFillInMiddle.clear();
   reasoningModels.clear();
+  noToolCalling.clear();
   reloadSettings();
 });
 
@@ -577,6 +582,21 @@ function newMasker(options: { names: boolean }): { masker: Masker | null; names:
 
 function noteMasking(masker: Masker | null, names: boolean): void {
   lastMasking = masker ? reportFor(masker.session, names) : null;
+}
+
+// ---- Ask Star ----
+
+/** Room for an answer, or a query and a sentence before it, with some for reasoning. */
+const ASK_TOKENS = 1500;
+
+/** Provider, endpoint and model that refused tool calls: Ask Star asks them with ```sql blocks from then on. */
+const noToolCalling = new Set<string>();
+
+function modelKey(): string {
+  const settings = getSettings();
+  const provider = settings.activeProvider;
+  const config = settings.configs[provider];
+  return `${provider}|${config.endpoint ?? ''}|${config.modelName || defaultModelFor(provider)}`;
 }
 
 /** Size of the active model's context window, and where that number came from. */
@@ -1119,5 +1139,76 @@ export const aiService = {
   /** What the last Text to SQL, Explain or Fix request masked, or null when masking did not apply. */
   lastMasking(): MaskReport | null {
     return lastMasking;
+  },
+  /** Whether masking applies to the provider in use. */
+  maskingOn(): boolean {
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    return maskingApplies(settings.masking, provider, settings.configs[provider].endpoint);
+  },
+  /** Ask Star: whether the provider in use runs on this computer (Ollama, or an endpoint on localhost). */
+  providerIsLocal(): boolean {
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    return provider === 'ollama' || isLocalEndpoint(settings.configs[provider].endpoint);
+  },
+  /** Ask Star: the provider and where it is, which a consent to send data is given for. */
+  providerKey(): string {
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    const endpoint = settings.configs[provider].endpoint?.trim();
+    let host = '';
+    try {
+      host = endpoint && needsEndpoint(provider) ? new URL(endpoint).host : '';
+    } catch {
+      host = endpoint ?? '';
+    }
+    return host ? `${provider}@${host}` : provider;
+  },
+  /** Ask Star: the provider's name as the panel shows it. */
+  providerName(): string {
+    return PROVIDER_NAMES[getSettings().activeProvider];
+  },
+  /**
+   * Ask Star: the masker for a conversation's stand-ins, or null when masking
+   * does not apply to the provider in use. The session is the conversation's,
+   * so a value keeps its stand-in from one question to the next.
+   */
+  chatMasker(session: MaskSession): { masker: Masker | null; names: boolean } {
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    if (!maskingApplies(settings.masking, provider, settings.configs[provider].endpoint)) return { masker: null, names: false };
+    const dialect = currentSchema?.dialect ?? activeConnection()?.dialect ?? 'sqlite';
+    return { masker: { session, ctx: maskContext(dialect, { names: settings.maskNames }) }, names: settings.maskNames };
+  },
+  /** Ask Star: tool calls first, unless this model already refused them. */
+  chatProtocol(): Protocol {
+    return noToolCalling.has(modelKey()) ? 'text' : 'tools';
+  },
+  /** Ask Star: one turn of the model, offered the tools when given them. */
+  async chatTurn(messages: ModelMessage[], tools: ToolSpec[] | null, signal?: AbortSignal): Promise<ModelTurn> {
+    const settings = getSettings();
+    const provider = settings.activeProvider;
+    const model = settings.configs[provider].modelName || defaultModelFor(provider);
+    const key = modelKey();
+    if (tools && noToolCalling.has(key)) throw new ToolsUnsupportedError(`${model} has no tool calling.`);
+    const body = {
+      model,
+      messages: chatMessages(messages),
+      max_tokens: ASK_TOKENS,
+      ...samplingFor(provider, 0.1),
+      ...(tools ? { tools: chatTools(tools) } : {}),
+    } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
+    let response: OpenAI.Chat.Completions.ChatCompletion;
+    try {
+      response = await (await activeClient()).chat.completions.create(body, { signal });
+    } catch (error) {
+      if (tools && refusedTools(error)) {
+        noToolCalling.add(key);
+        throw new ToolsUnsupportedError(error instanceof Error ? error.message : String(error));
+      }
+      throw error;
+    }
+    return turnOf(response);
   },
 };

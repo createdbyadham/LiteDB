@@ -110,7 +110,7 @@ import { textToSqlReadiness, type ProviderSetup } from '../aiReadiness';
 import { describeSqlFile, formatBytes, lineAt, planSqlFile } from '../sqlFile';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { findPatterns, mayHoldNames, mergeDetections, regionOf, widenToWords, type Detection } from '../privacy/detect';
-import { columnKind, columnLevel } from '../privacy/columns';
+import { columnKind, columnLevel, stricter, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
 import { MaskSession, maskProse, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
 import { describeMasked, isLocalEndpoint, maskedLine, maskingApplies } from '../privacy/policy';
 import {
@@ -125,6 +125,7 @@ import {
     unmaskSuggestion,
     type Masker,
 } from '../privacy/requests';
+import { askStarChecks } from '../askStar/selftest';
 
 let failures = 0;
 
@@ -2093,16 +2094,20 @@ async function privacyChecks(): Promise<void> {
     equal('name is a person in customers and a product name in products', [columnKind('name', 'customers'), columnKind('name', 'products')], ['name', null]);
     equal('the user choice wins over the rules', [columnLevel('email', 'users', 'show'), columnLevel('sku', 'items', 'mask'), columnLevel('sku', 'items', undefined)], ['show', 'mask', 'auto']);
 
-    const ctx = (dialect: SqlDialect, choices: Record<string, 'mask' | 'show'> = {}): MaskContext => ({
+    // As levelFor in privacy/index.ts: the user's choice in any table named, then the strictest rule.
+    const levelIn = (choices: Record<string, ColumnChoice>) => (column: string, tables: string[]): ColumnLevel => {
+        for (const t of tables) if (choices[`${t}.${column}`]) return choices[`${t}.${column}`];
+        let level: ColumnLevel = 'auto';
+        for (const t of tables.length ? tables : [undefined]) level = stricter(level, columnLevel(column, t, undefined));
+        return level;
+    };
+    const ctx = (dialect: SqlDialect, choices: Record<string, ColumnChoice> = {}): MaskContext => ({
         dialect,
-        levelOf: (column, tables) => {
-            for (const t of tables) if (choices[`${t}.${column}`]) return choices[`${t}.${column}`];
-            return tables.some((t) => columnLevel(column, t, undefined) === 'mask') || (!tables.length && columnLevel(column, undefined, undefined) === 'mask') ? 'mask' : 'auto';
-        },
+        levelOf: levelIn(choices),
         findNames: stubNames(['Sara Ali', 'Omar Khalil', 'Priya Natarajan']),
         patterns: { defaultCountry: 'GB' },
     });
-    const masked = async (sql: string, dialect: SqlDialect = 'sqlite', choices: Record<string, 'mask' | 'show'> = {}) => {
+    const masked = async (sql: string, dialect: SqlDialect = 'sqlite', choices: Record<string, ColumnChoice> = {}) => {
         const session = new MaskSession();
         return { sql: await maskSql(sql, session, ctx(dialect, choices)), session };
     };
@@ -2263,6 +2268,7 @@ definitionChecks();
 sharePasswordChecks();
 sqlFileChecks();
 void privacyChecks()
+    .then(() => askStarChecks(check, equal))
     .then(sampleChecks)
     .then(saveCopyChecks)
     .then(triggerChecks)

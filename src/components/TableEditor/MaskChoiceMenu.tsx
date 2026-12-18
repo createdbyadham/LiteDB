@@ -9,12 +9,21 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { describeMasked } from '@/lib/privacy';
 import { setColumnChoice, useColumnChoice } from '@/lib/privacy/choices';
-import { columnKind } from '@/lib/privacy/columns';
+import { COLUMN_CHOICES, columnKind, type ColumnChoice } from '@/lib/privacy/columns';
+
+const CHOSEN: Record<ColumnChoice, string> = { mask: 'Always', hide: 'Hidden', show: 'Never' };
+
+/** What Automatic does with a column, from its name. */
+function automatic(kind: ReturnType<typeof columnKind>): string {
+  if (kind === 'password') return 'Automatic hides every value here: the name says it holds secrets. Star never sees them, not even as stand-ins.';
+  if (kind) return `Automatic masks every value here: the name says it holds ${describeMasked({ [kind]: 1 })}.`;
+  return 'Automatic masks a value from here only when it looks personal.';
+}
 
 /**
  * Whether a column's values are masked before an AI request: by what the
- * column is called and what a value looks like (the default), always, or
- * never. Saved per connection.
+ * column is called and what a value looks like (the default), always,
+ * hidden altogether, or never. Saved per connection.
  */
 export function MaskChoiceMenu({ connectionId, table, column }: { connectionId: string; table: string; column: string }) {
   const choice = useColumnChoice(connectionId, table, column);
@@ -23,22 +32,21 @@ export function MaskChoiceMenu({ connectionId, table, column }: { connectionId: 
     <DropdownMenuSub>
       <DropdownMenuSubTrigger>
         <EyeOff className="mr-2 h-3.5 w-3.5" /> Mask from AI
-        {choice && <span className="ml-auto pl-3 text-xs text-muted-foreground">{choice === 'mask' ? 'Always' : 'Never'}</span>}
+        {choice && <span className="ml-auto pl-3 text-xs text-muted-foreground">{CHOSEN[choice]}</span>}
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent className="w-64">
         <DropdownMenuRadioGroup
           value={choice ?? 'auto'}
-          onValueChange={(value) => setColumnChoice(connectionId, table, column, value === 'mask' || value === 'show' ? value : null)}
+          onValueChange={(value) => setColumnChoice(connectionId, table, column, COLUMN_CHOICES.find((c) => c === value) ?? null)}
         >
           <DropdownMenuRadioItem value="auto">Automatic</DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="mask">Always mask</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="hide">Hide</DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="show">Never mask</DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
         <DropdownMenuSeparator />
         <p className="px-2 py-1.5 text-[11px] leading-snug text-muted-foreground">
-          {kind
-            ? `Automatic masks every value here: the name says it holds ${describeMasked({ [kind]: 1 })}.`
-            : 'Automatic masks a value from here only when it looks personal.'}
+          {choice === 'hide' ? 'Hidden: Star sees that the column exists, never its values.' : automatic(kind)}
         </p>
       </DropdownMenuSubContent>
     </DropdownMenuSub>
