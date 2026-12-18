@@ -290,6 +290,11 @@ function clientFor(provider: AIProvider, config: AIProviderConfig) {
   if (needsEndpoint(provider) && !baseURL) {
     throw new Error('Set an endpoint for this provider.');
   }
+  // The SDK refuses an empty key too, with a message about environment
+  // variables this app never reads.
+  if (!apiKey) {
+    throw new Error(`No ${PROVIDER_NAMES[provider]} API key. Paste one in Settings → AI provider.`);
+  }
 
   return new OpenAI({
     baseURL,
@@ -492,7 +497,7 @@ let settingsLoaded: Promise<void>;
 
 function reloadSettings(): void {
   settingsLoaded = loadAISettingsAsync().then(() => {
-    client = createClient();
+    client = null;
   });
 }
 
@@ -505,7 +510,19 @@ window.addEventListener('aiSettingsChanged', () => {
 
 reloadSettings();
 
-let client = createClient();
+/**
+ * The client for the saved settings, built when an AI feature first asks for
+ * it and again after each save. Never built while this module loads: the
+ * keys are not back from the keychain yet, so a hosted provider has none and
+ * clientFor throws, and a throw here stops the whole app from starting.
+ */
+let client: OpenAI | null = null;
+
+async function activeClient(): Promise<OpenAI> {
+  await settingsLoaded.catch(() => undefined);
+  client ??= createClient();
+  return client;
+}
 
 // Hold current schema context in-memory. It's ephemeral and recomputed on connection/load.
 let currentSchema: DatabaseSchema | null = null;
@@ -626,7 +643,7 @@ async function chat(
     // Fields the OpenAI types do not know, for a provider that does.
     ...options.extra,
   } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
-  const response = await client.chat.completions.create(
+  const response = await (await activeClient()).chat.completions.create(
     body,
     options.maxRetries === undefined ? undefined : { maxRetries: options.maxRetries },
   );
@@ -833,7 +850,7 @@ export const aiService = {
     if (provider !== 'ollama' || noFillInMiddle.has(key)) return chatSuggestion(prompt, model, key);
     try {
       const fim = fimPrompt(prompt);
-      const response = await client.completions.create(
+      const response = await (await activeClient()).completions.create(
         { model, prompt: fim.prompt, suffix: fim.suffix, max_tokens: INLINE_MAX_TOKENS, temperature: 0, stop: INLINE_STOP },
         { maxRetries: 0 },
       );
