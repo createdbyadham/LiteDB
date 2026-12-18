@@ -169,6 +169,38 @@ export const pressAt = (t: number, at: number) => {
   return d < 0 ? (d + 0.06) / 0.06 : 1 - d / 0.2;
 };
 
+type Dot = { on: React.ReactElement; dim: React.ReactElement; at: number };
+const fields = new Map<string, Dot[]>();
+/**
+ * Every square a field can show, bright and dimmed, made once. There are
+ * thousands, and React skips an element it has already drawn, so a frame only
+ * pays for the few that flicker.
+ */
+const dotsOf = (color: string, cell: number, density: number, seed: number): Dot[] => {
+  const key = `${color}|${cell}|${density}|${seed}`;
+  const had = fields.get(key);
+  if (had) return had;
+  const dots: Dot[] = [];
+  const cols = Math.ceil(W / cell);
+  const rows = Math.ceil(H / cell);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const n = noise2(c / 9 + seed * 10, r / 9 + seed * 3);
+      if (n < density) continue;
+      const h = hash(r * 977 + c * 131 + seed);
+      if (h < 0.35) continue;
+      const rect = (tw: number) => <rect key={r * cols + c} x={c * cell} y={r * cell} width={cell * 0.5} height={cell * 0.5} fill={color} opacity={tw * (0.4 + h * 0.6)} />;
+      dots.push({ on: rect(1), dim: rect(0.35), at: r * 31 + c * 17 });
+    }
+  }
+  fields.set(key, dots);
+  return dots;
+};
+/** The field as it stands for one eighth of a second. */
+const Dots: React.FC<{ color: string; cell: number; density: number; seed: number; flick: number }> = React.memo(({ color, cell, density, seed, flick }) => (
+  <>{dotsOf(color, cell, density, seed).map((d) => (hash(d.at + flick * 7.3) < 0.08 ? d.dim : d.on))}</>
+));
+
 /** Pixel noise in the background, slowly flickering, like the reference's dark cards. */
 export const DotField: React.FC<{ t: number; color: string; opacity?: number; cell?: number; density?: number; seed?: number; fadeIn?: [number, number] }> = ({
   t,
@@ -178,27 +210,11 @@ export const DotField: React.FC<{ t: number; color: string; opacity?: number; ce
   density = 0.62,
   seed = 1,
   fadeIn = [0, 0.01],
-}) => {
-  const cols = Math.ceil(W / cell);
-  const rows = Math.ceil(H / cell);
-  const flick = Math.floor(t * 8);
-  const rects: React.ReactNode[] = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const n = noise2(c / 9 + seed * 10, r / 9 + seed * 3);
-      if (n < density) continue;
-      const h = hash(r * 977 + c * 131 + seed);
-      if (h < 0.35) continue;
-      const tw = hash(r * 31 + c * 17 + flick * 7.3) < 0.08 ? 0.35 : 1;
-      rects.push(<rect key={r * cols + c} x={c * cell} y={r * cell} width={cell * 0.5} height={cell * 0.5} fill={color} opacity={tw * (0.4 + h * 0.6)} />);
-    }
-  }
-  return (
-    <svg width={W} height={H} style={{ position: "absolute", inset: 0, opacity: opacity * p(t, fadeIn[0], fadeIn[1], E.inOut) }} shapeRendering="crispEdges">
-      {rects}
-    </svg>
-  );
-};
+}) => (
+  <svg width={W} height={H} style={{ position: "absolute", inset: 0, opacity: opacity * p(t, fadeIn[0], fadeIn[1], E.inOut) }} shapeRendering="crispEdges">
+    <Dots color={color} cell={cell} density={density} seed={seed} flick={Math.floor(t * 8)} />
+  </svg>
+);
 
 /** A pill with stair-stepped corners and a tail, as in the reference's agent tags. */
 export const PixelPill: React.FC<{ label?: string; bg: string; fg?: string; w: number; h: number; tail?: boolean; fontSize?: number; font?: string }> = ({

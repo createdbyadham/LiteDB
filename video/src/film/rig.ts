@@ -80,11 +80,27 @@ function flightTime(from: Pt, to: Pt) {
 
 export type StarEvent =
   | { at: number; place: Pt }
-  | { at: number; jump: Pt }
+  /** `free` lands on nothing: no edge to peek over, nothing to hold. */
+  | { at: number; jump: Pt; free?: boolean }
+  /** Pulls itself up from behind an edge: hands first, then `show` of its 64 units (44 is the usual peek). */
+  | { at: number; climb: Pt; show?: number }
+  /** Falls from `from` (y) and lands standing on nothing. */
+  | { at: number; drop: Pt; from: number }
   | { at: number; gesture: "nod" | "shake" }
   | { at: number; mood: "idle" | "happy" | "thinking"; forS?: number }
   /** Where it looks (app px), until the next look; null goes back to the pointer. */
-  | { at: number; look: Pt | null };
+  | { at: number; look: Pt | null }
+  /** Paws up over its eyes, bracing for a statement that destroys data. */
+  | { at: number; brace: boolean }
+  /** How far apart the paws are: 0 shut, 1 parted to peek between. */
+  | { at: number; part: number }
+  /** Reading glasses: how far from where they sit, px. 0 on, positive slid down its nose, OFF gone. */
+  | { at: number; specs: number }
+  /** Eyes wider than usual (1 is usual). */
+  | { at: number; widen: number };
+
+/** Reading glasses this far above where they sit are off (WEAR.specsOff in the app). */
+export const SPECS_OFF = -34;
 
 export type StarFrame = {
   /** Body top-left, app px, with lift and nod. */
@@ -102,11 +118,19 @@ export type StarFrame = {
   ex: number;
   ey: number;
   joy: number;
+  /** The art's own state, as art.ts takes it; film 1's drawing of Star has no use for these. */
+  cover: number;
+  part: number;
+  specs: number;
+  widen: number;
+  spin: number;
+  lag: number;
+  splay: number;
   /** On its home perch and not travelling: drawn under dialogs' overlays (z-45), else above them (z-60). */
   home: boolean;
 };
 
-type Hop = { phase: "crouch" | "air"; from: Pt; target: Pt; t: number; duration: number; leaveEdge: number; arriveEdge: number; cleared: boolean; aboveArrival: boolean; airAt: number; started: number };
+type Hop = { phase: "crouch" | "air"; from: Pt; target: Pt; t: number; duration: number; leaveEdge: number; arriveEdge: number; free: boolean; cleared: boolean; aboveArrival: boolean; airAt: number; started: number };
 
 function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) => Pt | null): StarFrame[] {
   const x = new Spring(0, { response: 0.6, damping: 0.8, precision: 0.05 });
@@ -120,12 +144,20 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
   const eyeY = new Spring(0, { ...EYE_TRACKING, precision: 0.005 });
   const joy = new Spring(0, { response: 0.26, damping: 0.82, precision: 0.002 });
   const grip = new Spring(1, { response: 0.32, damping: 0.6, precision: 0.002 });
-  const springs = [x, y, lift, tilt, squash, nod, wag, eyeX, eyeY, joy, grip];
+  const cover = new Spring(0, { response: 0.32, damping: 0.72, precision: 0.002 });
+  const part = new Spring(1, { response: 0.16, damping: 0.75, precision: 0.002 });
+  const specs = new Spring(SPECS_OFF, { response: 0.42, damping: 0.62, precision: 0.02 });
+  const widen = new Spring(1, { response: 0.22, damping: 0.6, precision: 0.002 });
+  const spin = new Spring(0, { response: 0.55, damping: 0.5, precision: 0.05 });
+  const lag = new Spring(0, { response: 0.32, damping: 0.42, precision: 0.05 });
+  const splay = new Spring(0, { response: 0.24, damping: 0.3, precision: 0.02 });
+  const springs = [x, y, lift, tilt, squash, nod, wag, eyeX, eyeY, joy, grip, cover, part, specs, widen, spin, lag, splay];
 
   const queue = [...events].sort((a, b) => a.at - b.at);
   const timers: { at: number; fn: () => void }[] = [];
   let edge = Infinity;
   let hop: Hop | null = null;
+  let fall: { y: number; v: number; to: number } | null = null;
   let gaze: Pt | null = null;
   let reading = false;
   let readStep = 0;
@@ -142,6 +174,7 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
       lift.velocity -= 300;
       tilt.velocity += happyFlip * 70;
       happyFlip = -happyFlip;
+      spin.target += 60;
     }
     const wasReading = reading;
     reading = mood === "thinking";
@@ -169,8 +202,38 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
         homeEdge = edge;
         homePerch = true;
         hop = null;
+      } else if ("climb" in e) {
+        const at = e.climb.y + PEEK;
+        if (edge !== at) {
+          x.snap(e.climb.x);
+          y.snap(at + 6);
+          edge = at;
+          homeEdge = at;
+          homePerch = true;
+          hop = null;
+          grip.snap(0);
+          grip.target = 1;
+        }
+        y.target = at - (e.show ?? PEEK);
+      } else if ("drop" in e) {
+        x.snap(e.drop.x);
+        y.snap(e.from);
+        edge = Infinity;
+        grip.snap(0);
+        hop = null;
+        fall = { y: e.from, v: 0, to: e.drop.y };
+      } else if ("brace" in e) {
+        if (e.brace) part.snap(0);
+        cover.target = e.brace ? 1 : 0;
+        if (!hop) grip.target = e.brace ? 0 : 1;
+      } else if ("part" in e) {
+        part.target = e.part;
+      } else if ("specs" in e) {
+        specs.target = e.specs;
+      } else if ("widen" in e) {
+        widen.target = e.widen;
       } else if ("jump" in e) {
-        hop = { phase: "crouch", from: { x: x.value, y: y.value }, target: e.jump, t: 0, duration: 0.5, leaveEdge: edge, arriveEdge: e.jump.y + PEEK, cleared: false, aboveArrival: false, airAt: now + 0.12, started: now };
+        hop = { phase: "crouch", from: { x: x.value, y: y.value }, target: e.jump, t: 0, duration: 0.5, leaveEdge: edge, arriveEdge: e.free ? Infinity : e.jump.y + PEEK, free: !!e.free, cleared: false, aboveArrival: false, airAt: now + 0.12, started: now };
         homePerch = e.jump.y + PEEK === homeEdge;
         grip.target = 0;
         squash.velocity -= 0.9;
@@ -237,8 +300,26 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
     while (leanLine.length > 2 && leanLine[1].t <= now - TURN_DELAY) leanLine.shift();
     tilt.target = leanLine[0].v + clamp(x.velocity / 1500, -1, 1) * 9;
 
+    lag.target = clamp(-x.velocity * 0.025, -16, 16);
+
     const liftBefore = lift.value;
     for (const s of springs) s.step(dt);
+
+    // fall straight down, and give a little where it lands
+    if (fall) {
+      fall.v += GRAVITY * dt;
+      fall.y += fall.v * dt;
+      y.value = y.target = Math.min(fall.y, fall.to);
+      y.velocity = fall.v;
+      if (fall.y >= fall.to) {
+        const impact = clamp(fall.v / 2400, 0, 1);
+        y.velocity = 40 + 70 * impact;
+        squash.velocity -= 0.5 + 1.1 * impact;
+        lag.velocity += 40 + 140 * (0.2 + 0.5 * impact);
+        splay.velocity -= 40 * (0.2 + 0.5 * impact);
+        fall = null;
+      }
+    }
 
     // fly along the arc
     if (hop && hop.phase === "air") {
@@ -276,9 +357,11 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
         x.velocity = vx * 0.05;
         y.velocity = 40 + 70 * impact;
         squash.velocity -= 0.25 + 0.45 * impact;
+        lag.velocity -= 40 + 140 * (0.2 + 0.5 * impact);
+        splay.velocity -= 40 * (0.2 + 0.5 * impact);
         edge = hop.arriveEdge;
+        grip.target = hop.free ? 0 : 1;
         hop = null;
-        grip.target = 1;
       }
     }
 
@@ -299,6 +382,13 @@ function simulate(events: StarEvent[], seconds: number, pointer?: (t: number) =>
       ex: eyeX.value,
       ey: eyeY.value,
       joy: clamp(joy.value, 0, 1),
+      cover: clamp(cover.value, 0, 1),
+      part: part.value,
+      specs: specs.value,
+      widen: widen.value,
+      spin: spin.value,
+      lag: lag.value,
+      splay: splay.value,
       home: homePerch && !hop,
     });
   }

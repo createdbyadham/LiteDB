@@ -56,10 +56,10 @@ const I = { strokeWidth: 1.6 };
 const HAIR = 1 / 1.5; // one device pixel at 150%
 
 export type Line =
-  | { kind: "user"; text: string }
-  | { kind: "say"; text: React.ReactNode }
+  | { kind: "user"; text: string; o?: number }
+  | { kind: "say"; text: React.ReactNode; o?: number }
   /** A tool call as the transcript shows it: one grey summary line. */
-  | { kind: "tool"; text: string; state: "run" | "ok" | "fail" };
+  | { kind: "tool"; text: string; state: "run" | "ok" | "fail"; o?: number };
 
 const At: React.FC<{ x: number; y: number; children: React.ReactNode }> = ({ x, y, children }) => (
   <div style={{ position: "absolute", left: x, top: y, transform: "translate(-50%, -50%)", display: "grid", placeItems: "center" }}>{children}</div>
@@ -114,15 +114,16 @@ const TitleBar: React.FC<{ title: string }> = ({ title }) => (
   </>
 );
 
-const GROUPS: [string, string[]][] = [
+export type Groups = [string, string[]][];
+const GROUPS: Groups = [
   ["shop", ["Clean up test accounts", "Orders dashboard", "Checkout bug"]],
   ["docs", ["Release notes", "API reference"]],
 ];
 
-const Side: React.FC = () => {
+const Side: React.FC<{ groups: Groups }> = ({ groups }) => {
   const rows: React.ReactNode[] = [];
   let y = 62;
-  GROUPS.forEach(([g, items], gi) => {
+  groups.forEach(([g, items], gi) => {
     rows.push(
       <div key={g} style={{ position: "absolute", left: 18, top: y - 10, height: 20, display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: D.head }}>
         {g} <ChevronDown size={12} strokeWidth={2} />
@@ -175,19 +176,22 @@ const Shimmer: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   );
 };
 
-const Transcript: React.FC<{ lines: Line[]; bottom: number }> = ({ lines, bottom }) => (
-  <div style={{ position: "absolute", left: 380, width: 716, top: 60, height: bottom - 60, display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: 20, overflow: "hidden" }}>
+/** A line arriving: it fades in as it rises the last few pixels. No `o` is simply there. */
+const enter = (o?: number): React.CSSProperties => (o === undefined || o >= 1 ? {} : { opacity: o, transform: `translateY(${(1 - o) * 8}px)` });
+
+const Transcript: React.FC<{ lines: Line[]; bottom: number; end: boolean }> = ({ lines, bottom, end }) => (
+  <div style={{ position: "absolute", left: 380, width: 716, top: 60, height: bottom - 60, display: "flex", flexDirection: "column", justifyContent: end ? "flex-end" : "flex-start", gap: 20, overflow: "hidden" }}>
     {lines.map((l, i) =>
       l.kind === "user" ? (
-        <div key={i} style={{ alignSelf: "flex-end", maxWidth: 560, background: D.bubble, borderRadius: 12, padding: "12px 16px", fontSize: 15, lineHeight: "21px", color: D.text }}>
+        <div key={i} style={{ alignSelf: "flex-end", maxWidth: 560, background: D.bubble, borderRadius: 12, padding: "12px 16px", fontSize: 15, lineHeight: "21px", color: D.text, ...enter(l.o) }}>
           {l.text}
         </div>
       ) : l.kind === "say" ? (
-        <div key={i} style={{ padding: "0 56px 0 4px", fontSize: 15, lineHeight: "21px", color: D.text }}>
+        <div key={i} style={{ padding: "0 56px 0 4px", fontSize: 15, lineHeight: "21px", color: D.text, ...enter(l.o) }}>
           {l.text}
         </div>
       ) : (
-        <div key={i} style={{ display: "flex", alignItems: "center", gap: 4, padding: "3.5px 0 3.5px 4px", fontSize: 15, lineHeight: "21px", color: D.muted, margin: "-4px 0" }}>
+        <div key={i} style={{ display: "flex", alignItems: "center", gap: 4, padding: "3.5px 0 3.5px 4px", fontSize: 15, lineHeight: "21px", color: D.muted, margin: "-4px 0", ...enter(l.o) }}>
           {l.state === "run" ? <Shimmer>{l.text}</Shimmer> : <span>{l.state === "fail" ? `${l.text}, 1 failed` : l.text}</span>}
           <ChevronRight size={12} strokeWidth={2} color={D.muted} />
         </div>
@@ -261,11 +265,15 @@ export const ClaudeDesktop: React.FC<{
   running?: boolean;
   press?: number;
   title?: string;
+  /** The sidebar's sessions, by folder. */
+  groups?: Groups;
+  /** The transcript is scrolled to its end: the last line sits just above the input. */
+  end?: boolean;
   /** The system cursor, in the window's CSS pixels. */
   cursor?: CursorState | null;
   /** Camera on the window: the point (CSS px) at the centre of the frame, and zoom over the full-window view. */
   cam?: DeskCam;
-}> = ({ lines, input, caret, running = false, press = 0, title = "Clean up test accounts", cursor, cam = DESKTOP_FULL }) => {
+}> = ({ lines, input, caret, running = false, press = 0, title = "Clean up test accounts", groups = GROUPS, end = false, cursor, cam = DESKTOP_FULL }) => {
   const k = 1.5 * cam.s;
   return (
     <div style={{ position: "absolute", left: 0, top: 0, width: 1920, height: 1080, overflow: "hidden", background: D.main }}>
@@ -284,9 +292,9 @@ export const ClaudeDesktop: React.FC<{
           WebkitFontSmoothing: "antialiased",
         }}
       >
-        <Side />
+        <Side groups={groups} />
         <TitleBar title={title} />
-        <Transcript lines={lines} bottom={720 - 40 - 44 - 16} />
+        <Transcript lines={lines} bottom={720 - 40 - 44 - 16} end={end} />
         <InputBox input={input} caret={caret} running={running} press={press} />
         {cursor ? <MacCursor c={cursor} h={CURSOR_H.desktop} /> : null}
       </div>

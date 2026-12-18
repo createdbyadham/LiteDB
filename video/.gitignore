@@ -6,3 +6,7 @@ dist
 
 # Third-party music for the launch film: kept locally, never published
 public/launch/audio/music.mp3
+
+# Film 2: the songs and the recorded effects. Other people's files, so never published
+audio-src
+public/film2

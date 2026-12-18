@@ -7,6 +7,7 @@
     "dev": "remotion studio",
     "render": "remotion render EvalPost out/eval-post.mp4",
     "still": "remotion still EvalThumbnail out/eval-thumbnail.png",
+    "film2-sound": "node scripts/film2-sound.mts",
     "upgrade": "remotion upgrade"
   },
   "dependencies": {

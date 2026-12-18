@@ -4,6 +4,8 @@ import { EvalThumbnail } from "./EvalThumbnail";
 import { EvalVideo } from "./EvalVideo";
 import { DURATION_IN_FRAMES, FPS, HEIGHT, WIDTH } from "./theme";
 import { FILM_FRAMES, LaunchFilm } from "./film/LaunchFilm";
+import { REVIEW_FRAMES, REVIEW_SYSTEM_FRAMES, ReviewFilm, ReviewFilmSystem } from "./film2/ReviewFilm";
+import { ReviewThumbnail } from "./film2/Thumbnail";
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -24,6 +26,23 @@ export const RemotionRoot: React.FC = () => {
         width={1920}
         height={1080}
       />
+      <Composition
+        id="ReviewFilm"
+        component={ReviewFilm}
+        durationInFrames={REVIEW_FRAMES}
+        fps={60}
+        width={1920}
+        height={1080}
+      />
+      <Composition
+        id="ReviewFilmSystem"
+        component={ReviewFilmSystem}
+        durationInFrames={REVIEW_SYSTEM_FRAMES}
+        fps={60}
+        width={1920}
+        height={1080}
+      />
+      <Still id="ReviewThumbnail" component={ReviewThumbnail} width={1920} height={1080} />
       <Still
         id="EvalThumbnail"
         component={EvalThumbnail}
