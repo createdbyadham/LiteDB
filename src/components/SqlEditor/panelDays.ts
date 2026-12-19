@@ -7,6 +7,30 @@ export function timeLabel(iso: string): string {
     return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** "just now", "5 minutes ago", "3 hours ago", "yesterday", "4 days ago", then a date. */
+export function relativeTime(iso: string, now: Date = new Date()): string {
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return iso;
+    const elapsed = now.getTime() - parsed.getTime();
+    const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+    if (elapsed < MINUTE) return 'just now';
+    if (elapsed < HOUR) return rtf.format(-Math.floor(elapsed / MINUTE), 'minute');
+    if (parsed.toDateString() === now.toDateString()) return rtf.format(-Math.floor(elapsed / HOUR), 'hour');
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+    const days = Math.round((startOfToday.getTime() - startOfDay.getTime()) / DAY);
+    if (days <= 6) return rtf.format(-days, 'day');
+    return parsed.toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        ...(parsed.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+    });
+}
+
 export function fullTimestamp(iso: string): string {
     const parsed = new Date(iso);
     return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
