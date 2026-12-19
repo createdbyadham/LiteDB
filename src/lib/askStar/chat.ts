@@ -157,7 +157,7 @@ function databaseFor(conn: OpenConnection, schema: DatabaseSchema | null): AskDa
 function hiddenColumns(schema: DatabaseSchema | null): string[] {
     const out: string[] = [];
     for (const table of schema?.tables ?? []) {
-        for (const column of table.columns) if (levelFor(column.name, [table.name]) === 'hide') out.push(`${table.name}.${column.name}`);
+        for (const column of table.columns) if (levelFor(column.name, [table.name], schema) === 'hide') out.push(`${table.name}.${column.name}`);
     }
     return out.slice(0, 60);
 }
