@@ -236,7 +236,9 @@ export class MySqlClient extends DbClient {
         const column = quoteIdent(info.name, 'column', 'mysql');
         // A FLOAT read back as 0.1 is not equal to 0.1 in MySQL: leave fractions out.
         if (typeof value === 'number' && !Number.isInteger(value)) return null;
-        const left = typeof value === 'string' ? `CAST(${column} AS CHAR)` : column;
+        // Byte by byte: the connection's own collation calls 'abc' and 'ABC' the same,
+        // and would save over someone else's change of case.
+        const left = typeof value === 'string' ? `CAST(${column} AS CHAR) COLLATE utf8mb4_bin` : column;
         return `${left} <=> ${sqlLiteral(value, 'mysql')}`;
     }
 

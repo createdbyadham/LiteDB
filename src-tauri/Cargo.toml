@@ -48,3 +48,10 @@ encoding_rs = "0.8"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
 tauri-plugin-process = "~2.3"
+
+# sqlx-mysql 0.8.6 as published, with one change in src/type_info.rs: text with a
+# `_bin` collation, which is every MariaDB JSON column, is text and not bytes.
+# sqlx 0.9 tells them apart itself. On the move to 0.9, delete vendor/sqlx-mysql
+# and this section, and have `cell` in src/db/mysql.rs ask `<str as Type<MySql>>::compatible`.
+[patch.crates-io]
+sqlx-mysql = { path = "vendor/sqlx-mysql" }

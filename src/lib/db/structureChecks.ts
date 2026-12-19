@@ -31,10 +31,10 @@ import {
 } from './structure';
 
 type Check = (name: string, condition: boolean, detail?: string) => void;
-type Exec = (sql: string) => Promise<{ columns: string[]; rows: unknown[][]; affected: number }>;
+export type Exec = (sql: string) => Promise<{ columns: string[]; rows: unknown[][]; affected: number }>;
 
 /** A client's `run`, one statement at a time through `exec`, as the Rust side answers. */
-async function runEach(statements: string[], options: RunOptions, exec: Exec): Promise<RunResponse> {
+export async function runEach(statements: string[], options: RunOptions, exec: Exec): Promise<RunResponse> {
     const results: StatementResult[] = [];
     if (options.transaction) await exec('BEGIN');
     try {
@@ -291,11 +291,11 @@ export async function structureChecks(check: Check): Promise<void> {
     if (!mysqlUrl) process.stdout.write('\nstructure editor, MySQL\n  skip set EVAL_MYSQL_URL to run these against a server\n');
     else {
         const mysql = await import('mysql2/promise');
-        const conn = await mysql.createConnection({ uri: mysqlUrl, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
+        const conn = await mysql.createConnection({ uri: mysqlUrl, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, jsonStrings: true });
         const exec: Exec = async (sql) => {
             const [rows, fields] = await conn.query({ sql, rowsAsArray: true });
             const isRows = Array.isArray(rows);
-            return { columns: isRows ? (fields ?? []).map((f) => f.name) : [], rows: isRows ? asTheAppReads(sql, rows as unknown[][], fields ?? []) : [], affected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0) };
+            return { columns: isRows ? (fields ?? []).map((f) => f.name) : [], rows: isRows ? asTheAppReads(rows as unknown[][], fields ?? []) : [], affected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0) };
         };
         const { MySqlClient } = await import('./mysqlClient');
         class LiveMySql extends MySqlClient {

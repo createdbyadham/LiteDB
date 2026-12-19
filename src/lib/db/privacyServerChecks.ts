@@ -10,7 +10,7 @@ import type { DatabaseSchema } from '../schemaTypes';
 import { levelAcross, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
 import { lookUpValues } from '../privacy/lookup';
 import { resultColumns } from '../privacy/resultColumns';
-import { MaskSession, maskQuestion, maskRows, maskSql, type MaskContext } from '../privacy/session';
+import { HIDDEN, MaskSession, maskQuestion, maskRows, maskSql, type MaskContext } from '../privacy/session';
 import { tablesNamed } from '../privacy/tables';
 import { aiSchemaOf } from './aiSchema';
 import type { DbClient } from './client';
@@ -32,8 +32,8 @@ function fixtureSql(dialect: 'postgres' | 'mysql'): string[] {
         `INSERT INTO ${HOME}.customers VALUES (1, 'Grace', 'Okoro', 'Blue Kite'), (2, 'Dara', 'O''Brien', 'Acme'), (3, 'Élodie', 'Martin', 'Acme'), (4, 'JOÃO', 'PEREIRA', 'Acme')`,
         `CREATE TABLE ${HOME}.staff (id INT PRIMARY KEY, full_name ${bytes})`,
         `INSERT INTO ${HOME}.staff VALUES (1, 'Björn Åkesson'), (2, 'Wanjiru Hoffmann')`,
-        `CREATE TABLE ${HOME}.members (id INT PRIMARY KEY, member_name VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''}, surname VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''})`,
-        `INSERT INTO ${HOME}.members VALUES (1, 'x', 'Adeyemi')`,
+        `CREATE TABLE ${HOME}.members (id INT PRIMARY KEY, member_name VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''}, surname VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''}, details ${dialect === 'mysql' ? 'JSON' : 'TEXT'})`,
+        `INSERT INTO ${HOME}.members VALUES (1, 'x', 'Adeyemi', '{"plan": "gold", "email": "funmi@example.com"}')`,
         `CREATE TABLE ${OTHER}.clients (id INT PRIMARY KEY, first_name VARCHAR(50), last_name TEXT, plan VARCHAR(50))`,
         `INSERT INTO ${OTHER}.clients VALUES (1, 'Zofia', 'Lindqvist', 'gold'), (2, 'Kwame', 'Rosenthal', 'gold'), (3, 'Kwame', 'Rosenthal', 'basic')`,
         `CREATE TABLE ${OTHER}.customers (id INT PRIMARY KEY, first_name VARCHAR(50), last_name VARCHAR(50), company VARCHAR(50))`,
@@ -93,6 +93,17 @@ async function exercise(check: Check, label: string, client: DbClient, exec: Exe
     for (const name of shown) await exec(`SELECT 1 FROM ${name}`).catch((e: unknown) => broken.push(`${name}: ${String(e)}`));
     check(`${label}: every table name the model is shown can be queried as written`, shown.length === 6 && !broken.length, broken[0]);
 
+    // Text that compares bytes, MariaDB's JSON included, goes to Star as text: masked, or kept back, like any other.
+    const membersSql = `SELECT surname, details FROM ${HOME}.members`;
+    const members = await client.query(membersSql);
+    const toStar = async () => JSON.stringify(await maskRows(members.rows, resultColumns(membersSql, dialect, members.columns, levelOf, schema), new MaskSession(), ctx, () => '[binary]'));
+    const masked = await toStar();
+    check(`${label}: a name and a JSON document in columns that compare bytes are masked as text`, masked === JSON.stringify([['<name_1>', '{"plan": "gold", "email": "<email_1>"}']]), masked);
+    choices['members.surname'] = 'hide';
+    choices['members.details'] = 'hide';
+    const hidden = await toStar();
+    check(`${label}: ...and hidden, they are not sent`, hidden === JSON.stringify([[HIDDEN, HIDDEN]]), hidden);
+
     // What the user chose for a column holds however the query names its table.
     choices[`${OTHER}.clients.plan`] = 'hide';
     choices[`${OTHER}.customers.company`] = 'mask';
@@ -132,10 +143,10 @@ export async function privacyServerChecks(check: Check): Promise<void> {
     if (!mysqlUrl) process.stdout.write('  skip set EVAL_MYSQL_URL to run these against MySQL or MariaDB\n');
     else {
         const mysql = await import('mysql2/promise');
-        const conn = await mysql.createConnection({ uri: mysqlUrl, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
+        const conn = await mysql.createConnection({ uri: mysqlUrl, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, jsonStrings: true });
         const run = async (sql: string) => {
             const [rows, fields] = await conn.query({ sql, rowsAsArray: true });
-            return { rows: Array.isArray(rows) ? asTheAppReads(sql, rows as unknown[][], fields ?? []) : [], columns: Array.isArray(rows) ? (fields ?? []).map((f) => f.name) : [] };
+            return { rows: Array.isArray(rows) ? asTheAppReads(rows as unknown[][], fields ?? []) : [], columns: Array.isArray(rows) ? (fields ?? []).map((f) => f.name) : [] };
         };
         const drop = async () => { for (const s of [HOME, OTHER]) await run(`DROP DATABASE IF EXISTS ${s}`); };
         const { MySqlClient } = await import('./mysqlClient');

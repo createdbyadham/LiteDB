@@ -397,6 +397,8 @@ fn text(row: &MySqlRow, i: usize) -> Option<String> {
     row.try_get_unchecked::<Option<String>, _>(i).ok().flatten()
 }
 
+/// Whether the column holds bytes. Text with a `_bin` collation does not, though
+/// the server flags it as binary too: vendor/sqlx-mysql names it as the text it is.
 fn is_binary(type_name: &str) -> bool {
     type_name.contains("BLOB")
         || type_name.contains("BINARY")
@@ -994,6 +996,82 @@ mod tests {
         let _ = run_statements(
             &mut conn,
             &run(&["DROP TABLE litedb_types"]),
+            &RunOptions::default(),
+            &ctx,
+        )
+        .await;
+    }
+
+    /// Every MariaDB JSON column is LONGTEXT with a `_bin` collation. The bytes here
+    /// are valid UTF-8, so only the column can say which is which.
+    #[tokio::test]
+    async fn text_with_a_bin_collation_is_text_and_bytes_stay_bytes() {
+        let Some(options) = live() else {
+            eprintln!("skipped: set EVAL_MYSQL_URL");
+            return;
+        };
+        let pool = MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut conn = pool.acquire().await.unwrap();
+        let id = connection_id(&mut conn).await.unwrap();
+        let ctx = RunCtx {
+            pool: &pool,
+            id,
+            cancelled: &cancelled,
+        };
+        let run = |sqls: &[&str]| sqls.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let setup = run(&[
+            "DROP TABLE IF EXISTS litedb_bin_text",
+            "CREATE TABLE litedb_bin_text (code VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin PRIMARY KEY, doc LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, kind ENUM('a', 'é') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, tags SET('x', 'y') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, photo BLOB, thumb VARBINARY(20), hash BINARY(2))",
+            "INSERT INTO litedb_bin_text VALUES ('é1', '{\"a\": 1}', 'é', 'x,y', X'C3A9', X'616263', X'6162')",
+        ]);
+        let r = run_statements(&mut conn, &setup, &RunOptions::default(), &ctx).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+        let r = run_statements(
+            &mut conn,
+            &run(&["SELECT code, doc, kind, tags, CONCAT(doc, kind), photo, thumb, hash, CAST(doc AS BINARY) FROM litedb_bin_text"]),
+            &RunOptions::default(),
+            &ctx,
+        )
+        .await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let row = &r.results[0].rows[0];
+        let text = ["é1", "{\"a\": 1}", "é", "x,y", "{\"a\": 1}é"];
+        for (i, expected) in text.iter().enumerate() {
+            assert_eq!(row[i], Value::String(expected.to_string()), "column {i}");
+        }
+        let bytes = ["w6k=", "YWJj", "YWI=", "eyJhIjogMX0="];
+        for (i, expected) in bytes.iter().enumerate() {
+            assert_eq!(
+                row[text.len() + i]["$blob"],
+                serde_json::json!(expected),
+                "byte column {i}"
+            );
+        }
+
+        // MySQL 8 compares the names in its own catalog byte by byte. Read as
+        // bytes, every table name is lost and the database looks empty.
+        for sql in [
+            "SHOW TABLES LIKE 'litedb_bin_text'",
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'litedb_bin_text'",
+        ] {
+            let r = run_statements(&mut conn, &run(&[sql]), &RunOptions::default(), &ctx).await;
+            assert_eq!(
+                r.results[0].rows[0][0],
+                Value::String("litedb_bin_text".into()),
+                "{sql}"
+            );
+        }
+
+        let _ = run_statements(
+            &mut conn,
+            &run(&["DROP TABLE litedb_bin_text"]),
             &RunOptions::default(),
             &ctx,
         )

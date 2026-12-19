@@ -171,6 +171,24 @@ export function parseUndo(text: string): UndoRecord | null {
 
 // --- planning -------------------------------------------------------------------
 
+/** What `currentStateQueries` selects after the key. */
+const comparedColumns = (record: UndoRecord): string[] =>
+    record.kind === 'update' ? (record.assigned ?? []) : record.kind === 'insert' ? record.columns : [];
+
+/**
+ * Up to 2.13.0 the app read MySQL text with a `_bin` collation as bytes, and
+ * so did the records it saved. Where such a column reads as text now, so does
+ * what the record holds of it.
+ */
+function asReadNow(record: UndoRecord, current: unknown[][]): UndoRecord {
+    if (record.dialect !== 'mysql') return record;
+    const selected = [...record.key, ...comparedColumns(record)];
+    const text = new Set(selected.filter((_, i) => current.some((row) => typeof row[i] === 'string')));
+    const read = (columns: string[]) => (row: Encoded[]) =>
+        row.map((v, i) => (v !== null && typeof v === 'object' && '$blob' in v && text.has(columns[i]) ? new TextDecoder().decode(fromBase64(v.$blob)) : v));
+    return { ...record, rows: record.rows.map(read(record.columns)), after: record.after?.map(read(record.assigned ?? [])) };
+}
+
 /** A column name as SQL for the record's database. SQLite's rowid stays bare. */
 const identFor = (dialect: SqlDialect) => (name: string) => (name === 'rowid' && dialect === 'sqlite' ? 'rowid' : quoteIdent(name, 'column', dialect));
 
@@ -202,8 +220,7 @@ export function currentStateQueries(record: UndoRecord): string[] {
     if (record.rows.length === 0) return [];
     const at = keyIndexes(record);
     if (at.some((i) => i < 0)) return [];
-    const rest = record.kind === 'update' ? (record.assigned ?? []) : record.kind === 'insert' ? record.columns : [];
-    const select = [...record.key, ...rest].map(identFor(record.dialect)).join(', ');
+    const select = [...record.key, ...comparedColumns(record)].map(identFor(record.dialect)).join(', ');
     const queries: string[] = [];
     for (let i = 0; i < record.rows.length; i += CHUNK) {
         const keys = record.rows.slice(i, i + CHUNK).map((row) => at.map((k) => decodeValue(row[k])));
@@ -255,11 +272,12 @@ export interface UndoPlan {
 const keyText = (values: unknown[]) => JSON.stringify(values.map((v) => (v instanceof Uint8Array ? Array.from(v) : typeof v === 'bigint' ? v.toString() : v)));
 
 /**
- * The writes that undo `record`, given what `currentStateQueries` found.
+ * The writes that undo `saved`, given what `currentStateQueries` found.
  * `current` holds their rows, all chunks together: key columns first, then
  * for an UPDATE the columns it set.
  */
-export function planUndo(record: UndoRecord, current: unknown[][]): UndoPlan {
+export function planUndo(saved: UndoRecord, current: unknown[][]): UndoPlan {
+    const record = asReadNow(saved, current);
     const table = record.table;
     if (record.kind === 'create' || record.kind === 'drop') {
         return { statements: [], restore: 0, skipped: 0, reason: 'A CREATE or DROP is planned by planSchemaUndo.' };

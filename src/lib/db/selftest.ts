@@ -32,7 +32,7 @@ import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
 import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, sampleStatements } from '../sampleData';
 import { PG_ROW_LOCATOR_EXPR, parsePgRowAddress, pgLocatorWhere } from './pgClient';
-import { catalogAsText, OmittedBlob } from './blob';
+import { OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
 import { placeAfterStatement, statementAt, statementRanges } from '../sqlCursor';
 import { restoredTab, titleFromSql } from '../editorTabs';
@@ -132,6 +132,7 @@ import {
 } from '../privacy/requests';
 import { askStarChecks } from '../askStar/selftest';
 import { asTheAppReads } from './mysqlAppRows';
+import { mysqlTextChecks } from './mysqlTextChecks';
 import { privacyServerChecks } from './privacyServerChecks';
 
 let failures = 0;
@@ -1722,10 +1723,9 @@ async function mysqlClientChecks(): Promise<void> {
         return;
     }
     const mysql = await import('mysql2/promise');
-    const conn = await mysql.createConnection({ uri: url, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
+    const conn = await mysql.createConnection({ uri: url, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, jsonStrings: true });
     await conn.query("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
     const { MySqlClient } = await import('./mysqlClient');
-    // Read as the app reads them: MySQL 8 sends the names in its catalog as bytes.
     class Live extends MySqlClient {
         async run(statements: string[], options: RunOptions = {}): Promise<RunResponse> {
             const results = [];
@@ -1738,7 +1738,7 @@ async function mysqlClientChecks(): Promise<void> {
                         statement: i,
                         columns: isRows ? (fields ?? []).map((f) => f.name) : [],
                         columnTypes: [],
-                        rows: isRows ? asTheAppReads(statements[i], rows as unknown[][], fields ?? []) : [],
+                        rows: isRows ? asTheAppReads(rows as unknown[][], fields ?? []) : [],
                         returnsRows: isRows,
                         rowsAffected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0),
                         truncated: false,
@@ -2332,22 +2332,6 @@ async function otherSchemaChecks(): Promise<void> {
     );
     equal('a column name with spaces is read like any other', [columnKind('Full Name'), columnKind('E-mail'), columnKind('Order Total')], ['name', 'email', null]);
     equal('a product is not a person for being in user_data.products', [columnKind('name', 'user_data.products'), columnKind('name', 'crm.customers')], [null, 'name']);
-
-    const bytes = (s: string) => new TextEncoder().encode(s);
-    const read = (sql: string, cell: unknown) => {
-        const rows = [[cell]];
-        catalogAsText(sql, rows);
-        return rows[0][0];
-    };
-    equal(
-        "MySQL's own names are text, though its driver calls them binary",
-        [read('SELECT TABLE_NAME FROM information_schema.TABLES', bytes('clients')), read('show tables', bytes('café')), read('SHOW TABLES', null)],
-        ['clients', 'café', null],
-    );
-    check(
-        "...and a user's bytes stay bytes",
-        read('SELECT photo FROM staff', bytes('abc')) instanceof Uint8Array && read('SELECT x.photo FROM information_schema.TABLES, x', new Uint8Array([0xff, 0xd8])) instanceof Uint8Array,
-    );
 }
 
 async function questionLookupChecks(levelIn: (choices: Record<string, ColumnChoice>) => MaskContext['levelOf']): Promise<void> {
@@ -2537,6 +2521,7 @@ void privacyChecks()
     .then(suggesterChecks)
     .then(runnerChecks)
     .then(mysqlClientChecks)
+    .then(() => mysqlTextChecks(check, equal))
     .then(() => structureChecks(check))
     .then(() => sampleGuideChecks(check, equal))
     .catch((error: unknown) => {
