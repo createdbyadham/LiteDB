@@ -9,6 +9,7 @@
 // (mysqlAppRows.ts); that the driver does is checked in src-tauri/src/db/mysql.rs.
 
 import { csvRow, rowsToJson } from '../exportFormat';
+import { parseCellText } from './cellParse';
 import { classifyStatement } from '../sqlClassifier';
 import { quoteIdent, type RowData } from '../types';
 import { currentStateQueries, encodeValue, planChangeFrom, planUndo, undoSteps, type Encoded, type UndoRecord } from '../undoWrite';
@@ -25,6 +26,7 @@ type Equal = (name: string, actual: unknown, expected: unknown) => void;
 const TABLE = 'litedb_bintext';
 const COPY = 'litedb_bintext_copy';
 const MANY = 'litedb_bintext_many';
+const ENUMS = 'litedb_enums';
 const BIN = 'CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
 // The key is in another encoding too: the bytes the app is sent are not the ones stored.
@@ -165,6 +167,26 @@ export async function mysqlTextChecks(check: Check, equal: Equal): Promise<void>
         const found = await client.queryTable(TABLE, { limit: 50, offset: 0, search: 'zoë', filters: [{ column: 'body', op: '=', value: BODY }] });
         check('search and filters find them', found.total === 1 && found.rows[0]?.code === 'é1', JSON.stringify(found.total));
 
+        // --- enum values that spell a type ---
+        await exec(`DROP TABLE IF EXISTS ${ENUMS}`);
+        await exec(`CREATE TABLE ${ENUMS} (id INT PRIMARY KEY, channel ENUM('web', 'print', 'it''s real'), marks SET('boolean', 'money'))`);
+        await exec(`INSERT INTO ${ENUMS} VALUES (1, 'web', 'money')`);
+        await client.refreshTables();
+        const job = (await client.query(`SELECT * FROM ${ENUMS}`)).rows[0];
+        const types = new Map((await client.getColumns(ENUMS)).map((c) => [c.name, c]));
+        const typed: RowData = { id: job[0], channel: job[1], marks: job[2] };
+        const wanted = { channel: "it's real", marks: 'boolean,money' };
+        const changed: RowData = { ...typed };
+        const refused: string[] = [];
+        for (const [column, value] of Object.entries(wanted)) {
+            const parsed = parseCellText(types.get(column)!, value);
+            if (parsed.ok) changed[column] = parsed.value;
+            else refused.push(parsed.error);
+        }
+        await client.updateRow(ENUMS, typed, changed);
+        const saved = (await client.query(`SELECT channel, marks FROM ${ENUMS}`)).rows[0];
+        equal('an ENUM and a SET whose values spell a type are edited as text', [refused, saved], [[], Object.values(wanted)]);
+
         // --- export ---
         const { columns, rows } = await client.exportTable(TABLE);
         const one = rows.find((r) => r.code === 'é1')!;
@@ -218,7 +240,7 @@ export async function mysqlTextChecks(check: Check, equal: Equal): Promise<void>
     } catch (error) {
         check('the _bin text checks ran to the end', false, error instanceof Error ? error.stack : String(error));
     } finally {
-        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}`).catch(() => undefined);
+        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}, ${ENUMS}`).catch(() => undefined);
         await conn.end();
     }
 }

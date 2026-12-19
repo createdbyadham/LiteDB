@@ -6,6 +6,7 @@
 //
 // Pure: no I/O.
 
+import { typeWords } from '../db/cellParse';
 import { columnKind } from '../privacy/columns';
 import type { DatabaseSchema, TableSchema } from '../schemaTypes';
 
@@ -22,12 +23,12 @@ function questionFor(kind: Kind, table: TableSchema): string | null {
         return c ? `How many ${t} are there for each ${words(c.name)}?` : null;
     }
     if (kind === 'month') {
-        const c = plain.find((col) => /date|time/i.test(col.type) || /(_at|_on|date)$/i.test(col.name));
+        const c = plain.find((col) => /date|time/.test(typeWords(col.type)) || /(_at|_on|date)$/i.test(col.name));
         return c ? `How many new ${t} were there each month?` : null;
     }
     const c = plain.find(
         (col) =>
-            /int|real|num|dec|float|double|money/i.test(col.type) &&
+            /int|real|\bnum|dec|float|double|money/.test(typeWords(col.type)) &&
             /price|total|amount|cost|revenue|value|score|rating|stock|quantity|qty|balance|salary|spend/i.test(col.name),
     );
     return c ? `Which ${t} have the highest ${words(c.name)}?` : null;

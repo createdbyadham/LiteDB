@@ -392,6 +392,14 @@ check('empty is refused when required', !parseCellText(col('text', 1), '').ok);
 equal('booleans accept yes', parseCellText(col('boolean'), 'yes'), { ok: true, value: true });
 check('invalid JSON is refused for json columns', !parseCellText(col('jsonb'), '{oops').ok);
 equal('type families', [typeFamily('character varying(20)'), typeFamily('serial'), typeFamily('numeric(10,2)'), typeFamily('interval')], ['text', 'integer', 'number', 'text']);
+for (const type of ["enum('print','web')", "set('boolean','real')", "ENUM('floating','doubles','numeric','decimal','money','serial')", "enum('it''s an int','json')"]) {
+    equal(`${type} holds text, whatever its values say`, [typeFamily(type), parseCellText(col(type), 'web')], ['text', { ok: true, value: 'web' }]);
+}
+equal(
+    'the types around it are read as before',
+    ['tinyint(1) unsigned', 'UNSIGNED BIG INT', 'int8', 'double precision', 'DECIMAL(10,2)', 'bool', 'json', 'point', 'varchar(20)', ''].map(typeFamily),
+    ['integer', 'integer', 'integer', 'number', 'number', 'boolean', 'json', 'text', 'text', 'text'],
+);
 check('JSON text is recognised for the viewer', JSON.stringify(asJsonDocument('{"a":[1,2]}')) === '{"a":[1,2]}');
 check('plain text is not JSON', asJsonDocument('hello') === undefined && asJsonDocument('{not json}') === undefined);
 

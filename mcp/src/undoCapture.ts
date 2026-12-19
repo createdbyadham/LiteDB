@@ -17,6 +17,7 @@
 // that runs it as a unit captures it as a unit.
 
 import { buildDiffQuery } from '../../src/lib/agentApproval';
+import { typeWords } from '../../src/lib/db/cellParse';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import {
@@ -544,7 +545,7 @@ async function mysqlInsertUndo(
     }
     const all = await columnsOf(db, table);
     const key = all.filter((c) => c.isPrimaryKey);
-    if (key.length !== 1 || !/int/i.test(key[0].type)) {
+    if (key.length !== 1 || !/int/.test(typeWords(key[0].type))) {
         return none('MySQL gives back no new rows, so undo needs a single integer primary key to find them by.');
     }
     const column = key[0].name;

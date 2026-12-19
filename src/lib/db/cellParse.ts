@@ -15,9 +15,18 @@ export interface CellColumn {
     notnull: number;
 }
 
+/**
+ * A declared type in lower case, without the values MySQL lists in an ENUM or
+ * a SET. Search this for a word and not the type itself: enum('print','web')
+ * has an "int" in it, and is no number.
+ */
+export function typeWords(type: string): string {
+    return type.toLowerCase().replace(/'[^']*'/g, "''");
+}
+
 /** What a column's declared type expects, roughly. Postgres and SQLite spellings both. */
 export function typeFamily(type: string): 'integer' | 'number' | 'boolean' | 'json' | 'text' {
-    const t = type.toLowerCase();
+    const t = typeWords(type);
     if (/^(json|jsonb)\b/.test(t)) return 'json';
     if (/bool/.test(t)) return 'boolean';
     if (/int|serial/.test(t) && !/interval|point/.test(t)) return 'integer';

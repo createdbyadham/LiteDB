@@ -11,6 +11,7 @@
 // it will write: the rows its WHERE names, what cascades from them, the keys
 // an INSERT lists or the ones above the largest.
 
+import { typeWords } from '../../src/lib/db/cellParse';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import { EXECUTABLE_COMMENT, tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
@@ -498,7 +499,7 @@ async function narrow(db: ImageSource, t: Table, shape: TableShape, s: Statement
     if (newKeys || rowid) {
         const column = shape.key[0];
         const type = rowid ? 'int' : (t.columns.find((c) => c.name === column)?.type ?? '');
-        if (shape.key.length !== 1 || !/int/i.test(type)) return null;
+        if (shape.key.length !== 1 || !/int/.test(typeWords(type))) return null;
         if (given && !rowid && given.rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It adds more than ${MAX} rows, too many to keep a copy of.`);
         const name = rowid ? 'rowid' : quoteName(column, dialect);
         const max = str((await db.read(`SELECT MAX(${name}) FROM ${shape.name}`)).rows[0]?.[0]) || '0';
