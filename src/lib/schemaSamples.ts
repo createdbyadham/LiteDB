@@ -45,8 +45,9 @@ const FREE_TEXT_NAME =
 /** ISO dates and timestamps, which SQLite stores in TEXT columns. */
 const DATE_LIKE = /^\d{4}-\d{2}-\d{2}([T ]|$)/;
 
-export function isSampleCandidate(column: ColumnSchema): boolean {
-    if (column.isPrimaryKey) return false;
+/** `keyColumns`: how many columns the table's primary key has. Alone a key never repeats; one of several, such as the domain of a table of codes, does. */
+export function isSampleCandidate(column: ColumnSchema, keyColumns = 1): boolean {
+    if (column.isPrimaryKey && keyColumns < 2) return false;
     if (SENSITIVE_NAME.test(column.name)) return false;
     if (FREE_TEXT_NAME.test(column.name)) return false;
     return TEXTUAL_TYPE.test(column.type);
@@ -137,7 +138,8 @@ export async function attachSampleValues(
 ): Promise<DatabaseSchema> {
     const tables = await Promise.all(
         schema.tables.map(async (table) => {
-            const candidates = table.columns.filter(isSampleCandidate);
+            const keyColumns = table.columns.filter((c) => c.isPrimaryKey).length;
+            const candidates = table.columns.filter((c) => isSampleCandidate(c, keyColumns));
             if (candidates.length === 0) return table;
 
             // One bounded probe per table, not per column.

@@ -89,7 +89,7 @@ async function main(): Promise<void> {
         const personal = await personalValues(fixture);
         const sent: string[] = [];
         const model = providerModel(client, config, sent);
-        const masker = () => (args.mask ? evalMasker(fixture.dialect, args.names ? findNames : undefined) : null);
+        const masker = () => (args.mask ? evalMasker(fixture, args.names ? findNames : undefined) : null);
         // The prompt says today's date; frozen so runs compare.
         const now = new Date(process.env.EVAL_DATE || '2024-09-01T00:00:00Z');
 

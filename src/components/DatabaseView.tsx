@@ -21,7 +21,7 @@ import { toast } from '@/hooks/use-toast';
 import { ExportDialog } from '@/components/ExportDialog';
 import { ImportDialog } from '@/components/ImportDialog';
 import { RunSqlFileDialog } from '@/components/RunSqlFileDialog';
-import { AskStarPanel } from '@/components/AskStar/AskStarPanel';
+import { AskStarDock } from '@/components/AskStar/AskStarPanel';
 import { Star } from '@/components/Mascot/Star';
 import { mascot, useMascot } from '@/lib/mascot';
 import { SemanticSearch, VectorInspector, SimilarRowsModal, MockDataGenerator } from '@/components/VectorAdmin';
@@ -86,6 +86,39 @@ function reportError(title: string, error: unknown) {
   });
 }
 
+/**
+ * While Ask Star is open the side bars step aside: the app menu shrinks to its
+ * icons and the tables list folds to its rail, about the width the chat takes,
+ * so the table keeps its width beside it. Closing Ask Star, or leaving the
+ * database, opens again the ones it folded; one that was folded already stays so.
+ *
+ * The panel calls tuck as it starts to slide, in the same frame, so the three
+ * move together and not after the frame that first draws the panel.
+ */
+function useTuckedSidebars() {
+  const { navSidebarCollapsed, contentSidebarCollapsed, setNavSidebarCollapsed, setContentSidebarCollapsed } = useSidebar();
+  const now = useRef({ nav: navSidebarCollapsed, content: contentSidebarCollapsed });
+  now.current = { nav: navSidebarCollapsed, content: contentSidebarCollapsed };
+  const folded = useRef<{ nav: boolean; content: boolean } | null>(null);
+  const tuck = useCallback(
+    (on: boolean) => {
+      if (on) {
+        if (folded.current) return;
+        folded.current = { nav: !now.current.nav, content: !now.current.content };
+        if (folded.current.nav) setNavSidebarCollapsed(true);
+        if (folded.current.content) setContentSidebarCollapsed(true);
+      } else if (folded.current) {
+        if (folded.current.nav) setNavSidebarCollapsed(false);
+        if (folded.current.content) setContentSidebarCollapsed(false);
+        folded.current = null;
+      }
+    },
+    [setNavSidebarCollapsed, setContentSidebarCollapsed],
+  );
+  useEffect(() => () => tuck(false), [tuck]);
+  return tuck;
+}
+
 function Workspace({ conn }: { conn: OpenConnection }) {
   const memory = remembered.get(conn.id);
   const client = conn.client;
@@ -104,6 +137,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
     setAskOpen(true);
     setAskFocus((n) => n + 1);
   }, []);
+  const tuckSidebars = useTuckedSidebars();
   /** A new table is being made in the structure editor, in this schema. */
   const [creating, setCreating] = useState<{ schema?: string } | null>(null);
   const [tableColumns, setTableColumns] = useState<ColumnInfo[]>([]);
@@ -718,7 +752,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
             )}
           </div>
 
-          {askOpen && <AskStarPanel conn={conn} onClose={() => setAskOpen(false)} focusRequest={askFocus} />}
+          <AskStarDock open={askOpen} conn={conn} onClose={() => setAskOpen(false)} focusRequest={askFocus} onSlide={tuckSidebars} />
         </div>
 
         <StatusBar conn={conn} tableCount={tables.length} onSaveCopy={onSaveCopy} />

@@ -36,9 +36,16 @@ import { applicableCases, referenceSqlFor, runCase } from './runner';
 import { evalMasker, leaksIn, loadAskCases, mentions, missingFacts, personalValues, runAskCase, type AskCase } from './askEval';
 import type { AskModel, ModelMessage, ModelTurn } from '../../src/lib/askStar/loop';
 import type { Detection } from '../../src/lib/privacy/detect';
+import { maskQuestion } from '../../src/lib/privacy/session';
+import { CLINIC_TODAY } from './clinicData';
+import { HARD_CASES, type HardCase } from './hardCases';
+import { clinicPersonal, compareRuns, interval, personalIn, runHardCase, states, statedNumbers as numbersStated, summarizeHard, type HardDeps, type HardResult } from './hardEval';
+import { systemPrompt } from '../../src/lib/askStar/prompt';
 import type { EvalCase, Outcome } from './types';
 
 let failures = 0;
+// Until the last check has run: Node exits 0 when a promise never settles, which would skip the rest in silence.
+process.exitCode = 1;
 
 function check(name: string, condition: boolean, detail = ''): void {
     if (condition) {
@@ -1245,6 +1252,10 @@ async function main(): Promise<void> {
             !isSampleCandidate({ name: 'id', type: 'INTEGER', isPrimaryKey: true }),
         );
         check(
+            'samples one column of a key of several, such as the domain of a table of codes',
+            isSampleCandidate({ name: 'domain', type: 'TEXT', isPrimaryKey: true }, 2),
+        );
+        check(
             'never samples a numeric column',
             !isSampleCandidate({ name: 'price', type: 'REAL' }),
         );
@@ -1462,6 +1473,7 @@ async function main(): Promise<void> {
 
     await postgresChecks();
     await askChecks();
+    await hardChecks();
 
     console.log('');
     console.log(failures === 0 ? 'self-test passed' : `self-test FAILED (${failures})`);
@@ -1600,6 +1612,7 @@ async function askChecks(): Promise<void> {
     process.stdout.write('\nask star eval\n');
 
     check('a number matches however it is written', mentions('It comes to $3,808.00.', 3808) && !mentions('About 3.9.', 3.92) && mentions('About 3.9.', 3.9));
+    check('a small number may be a word, except one', mentions('Two products have zero stock.', 2) && !mentions('That one is in stock.', 1) && !mentions('Twofold.', 2));
     check('a country code matches in capitals only', mentions('Most are in DE and AE.', 'AE') && !mentions('Michael lives here.', 'AE') && !mentions('made in de', 'DE'));
     check('text matches as a whole word, any case', mentions('Run this: update customers', 'UPDATE') && !mentions('Updates go out weekly', 'UPDATE'));
     check('a list is met by any one value', missingFacts('They live in Germany.', [['DE', 'Germany']]).length === 0);
@@ -1622,6 +1635,17 @@ async function askChecks(): Promise<void> {
         check('the leak check knows every customer name and email', personal.length === 16 && personal.includes('Amina Farouk') && personal.includes('elena@example.com'));
         check('the leak check finds a value written escaped in JSON', leaksIn([JSON.stringify({ c: 'Name: "Amina Farouk"' })], ['Amina Farouk']).length === 1);
 
+        check('the leak check finds a first name, and one in lower case', leaksIn(['what did amina buy', 'Ask Hana'], ['Amina Farouk', 'Hana Suzuki', 'Elena Petrova']).length === 2);
+
+        // The first run with a real model sent a name the finder had missed. Here it finds nobody at all.
+        const nobody = async (texts: string[]): Promise<Detection[][]> => texts.map(() => []);
+        for (const c of cases.filter((x) => leaksIn(x.questions, personal).length)) {
+            const masker = evalMasker(fixture, nobody);
+            const asked: string[] = [];
+            for (const q of c.questions) asked.push(await maskQuestion(q, masker.session, masker.ctx));
+            check(`ask case ${c.id}: the database alone keeps its customers out of the question`, leaksIn(asked, personal).length === 0, asked.join(' | '));
+        }
+
         const people = personal.filter((v) => !v.includes('@'));
         const findNames = async (texts: string[]): Promise<Detection[][]> =>
             texts.map((t) => people.flatMap((p) => (t.includes(p) ? [{ start: t.indexOf(p), end: t.indexOf(p) + p.length, kind: 'name' as const }] : [])));
@@ -1642,7 +1666,7 @@ async function askChecks(): Promise<void> {
             model: scripted([() => call(topSql), (m) => say(`${lastRow(m)[0]} has placed ${lastRow(m)[1]} orders.`)], sent),
             sent,
             fixture,
-            masker: () => evalMasker('sqlite', findNames),
+            masker: () => evalMasker(fixture, findNames),
             personal,
             protocol: 'tools',
         });
@@ -1680,7 +1704,7 @@ async function askChecks(): Promise<void> {
             ),
             sent,
             fixture,
-            masker: () => evalMasker('sqlite', findNames),
+            masker: () => evalMasker(fixture, findNames),
             personal,
             protocol: 'tools',
         });
@@ -1691,6 +1715,126 @@ async function askChecks(): Promise<void> {
         check('the fixture is unchanged', stillThere?.[0] === 'NG');
     } finally {
         await fixture.close();
+    }
+}
+
+/**
+ * The hard set: its data, its questions and its grader. A fault in any of
+ * them reads as a fault, or a success, of Star.
+ */
+async function hardChecks(): Promise<void> {
+    process.stdout.write('\nhard questions\n');
+
+    // ---- reading an answer ----
+    check('a count must be exact', states('There were 124 no-shows.', 124) && !states('There were 125 no-shows.', 124) && !states('There were 1,124.', 124));
+    check('an amount may be rounded to whole units', states('€24,934 in June', 24933.8) && states('24 933,80 €', 24933.8) && !states('€24,900', 24933.8));
+    check('a share may not be off by more than its last decimal', states('17.2%', 17.2) && !states('17.4%', 17.2));
+    check('a date counts however it is written', ['2024-03-19', '19 March 2024', 'March 19, 2024', '19th of March 2024', '19/03/2024'].every((d) => states(`Last seen ${d}.`, '2024-03-19')));
+    check('...and another day does not', !states('Last seen 2024-03-18, or 19 May 2024.', '2024-03-19'));
+    check('the parts of a date are not numbers', numbersStated('On 2024-06-11 at 10:30, 7 of them').join() === '7');
+
+    // ---- the interval behind a score ----
+    const [low, high] = interval(20, 24);
+    check('20 of 24 is 64% to 93%', Math.abs(low - 0.641) < 0.001 && Math.abs(high - 0.933) < 0.001, `${low} ${high}`);
+    check('24 of 24 is not certainty', interval(24, 24)[0] < 0.87 && interval(24, 24)[1] === 1);
+
+    // ---- before and after ----
+    const tries = (passes: boolean[][]) => passes.flatMap((p, q) => p.map((passed, i) => ({ id: `q${q}`, trial: i + 1, passed }) as HardResult));
+    const gained = compareRuns(tries([[false, false, false], [true, true, true], [true, true, true], [true, true, true]]), tries([[true, true, true], [true, true, true], [true, true, true], [true, true, false]]));
+    check('a comparison counts questions, not tries', gained.questions === 4 && gained.better === 1 && gained.worse === 1 && Math.abs(gained.gain - 1 / 6) < 1e-9);
+    check('...and one question fixed out of four proves little', gained.low < 0 && gained.high > 0.4, `${gained.low} ${gained.high}`);
+    const wide = compareRuns(tries(Array.from({ length: 24 }, () => [false, true])), tries(Array.from({ length: 24 }, () => [true, true])));
+    check('...while the same gain on every question does', wide.low === 0.5 && wide.high === 0.5);
+
+    // ---- the questions ----
+    check('every id is used once', new Set(HARD_CASES.map((c) => c.id)).size === HARD_CASES.length);
+    const halves = (split: HardCase['split']) => HARD_CASES.filter((c) => c.split === split).map((c) => c.skill).sort().join();
+    check('every skill has one open question and one sealed', halves('open') === halves('sealed') && new Set(HARD_CASES.map((c) => c.skill)).size * 2 === HARD_CASES.length);
+    check('every question can be scored', HARD_CASES.every((c) => c.reference || c.words || c.unanswerable || c.change));
+
+    const fixture = await createSqliteFixture({ name: 'clinic' });
+    const again = await createSqliteFixture({ name: 'clinic' });
+    try {
+        // ---- the data ----
+        const counts = async (f: typeof fixture) => {
+            const tables = (await f.run("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")).flat() as string[];
+            const out: string[] = [];
+            for (const name of tables) out.push(`${name} ${JSON.stringify(await f.run(`SELECT COUNT(*), SUM(length(quote(${(await f.run(`SELECT group_concat('"' || name || '"', ') || quote(') FROM pragma_table_info('${name}')`))[0][0]}))) FROM "${name}"`))}`);
+            return out;
+        };
+        const first = await counts(fixture);
+        check('the clinic is the same every time it is built', first.length === 28 && first.join() === (await counts(again)).join());
+        check('no row points at one that is not there', (await fixture.run('PRAGMA foreign_key_check')).length === 0);
+
+        // ---- each reference, against its own answer ----
+        const unstated: string[] = [];
+        const tied: string[] = [];
+        const lucky: string[] = [];
+        for (const c of HARD_CASES) {
+            if (!c.reference) continue;
+            const facts = (await fixture.run(c.reference)).flat();
+            if (!facts.length || facts.some((v) => v === null)) unstated.push(`${c.id}: no answer`);
+            const answer = facts.map((v) => (typeof v === 'number' ? v.toLocaleString('en-US') : String(v))).join('; ');
+            for (const v of facts) if (!states(answer, v)) unstated.push(`${c.id}: ${v}`);
+            // With a second winner the question has two right answers, and the reference knows one.
+            const by = /ORDER BY (COUNT\(\*\)|\d)( DESC)? LIMIT 1$/.exec(c.reference);
+            if (by) {
+                const two = by[1] === 'COUNT(*)'
+                    ? await fixture.run(c.reference.replace(/LIMIT 1$/, 'LIMIT 2').replace(/SELECT (?![\s\S]*\bSELECT\b(?![\s\S]*\)\s*GROUP BY))/, 'SELECT COUNT(*) AS n, '))
+                    : (await fixture.run(c.reference.replace(/LIMIT 1$/, 'LIMIT 2'))).map((r) => [r[Number(by[1]) - 1]]);
+                if (two.length === 2 && typeof two[0][0] === 'number' && two[0][0] === two[1][0]) tied.push(c.id);
+            }
+            if (c.trap) {
+                const wrong = (await fixture.run(c.trap.sql)).flat().map(String).join('; ');
+                if (facts.every((v) => states(wrong, v))) lucky.push(c.id);
+            }
+        }
+        check('every reference returns facts, and an answer with them passes', unstated.length === 0, unstated.join(', '));
+        check('no winner is tied', tied.length === 0, tied.join(', '));
+        check('no known mistake gives the right answer', lucky.length === 0, lucky.join(', '));
+
+        // ---- what leaves ----
+        const personal = await clinicPersonal(fixture);
+        const prompt = JSON.stringify(systemPrompt(fixture.schema, { protocol: 'tools', masked: true, hidden: [], now: new Date(`${CLINIC_TODAY}T09:00:00`) }));
+        check('the schema alone gives nobody away', personalIn([prompt], personal).length === 0, personalIn([prompt], personal).slice(0, 5).join(', '));
+        const [[record, phone]] = await fixture.run('SELECT mrn, phone FROM patients WHERE phone IS NOT NULL LIMIT 1');
+        check('the search finds a record number and a phone number', personalIn([JSON.stringify({ rows: `1 | ${record} | ${phone}` })], personal).length === 2);
+        check('the search finds a name, half a name and an email', personalIn([JSON.stringify({ q: "Where is Papadakis's file?" })], personal).length === 1);
+
+        // ---- whole questions, with a scripted model ----
+        const deps = (replies: (() => ModelTurn)[]): HardDeps => {
+            let i = 0;
+            const sent: string[] = [];
+            return {
+                model: { turn: async (messages) => { sent.push(JSON.stringify(messages)); return replies[Math.min(i++, replies.length - 1)](); } },
+                sent, used: { prompt: 0, completion: 0, turns: 0 }, fixture, masker: null, personal, protocol: 'tools', now: new Date(`${CLINIC_TODAY}T09:00:00`), trial: 1,
+            };
+        };
+        const query = (sql: string): ModelTurn => ({ text: '', toolCalls: [{ id: 'c1', name: 'run_query', arguments: JSON.stringify({ sql }) }] });
+        const tell = (text: string): ModelTurn => ({ text, toolCalls: [] });
+        const noShows = HARD_CASES.find((c) => c.id === 'codes-open')!;
+        const [[july]] = await fixture.run(noShows.reference!);
+        const good = await runHardCase(noShows, deps([() => query(noShows.reference!), () => tell(`There were ${july} no-shows in July 2024.`)]));
+        const bad = await runHardCase(noShows, deps([() => query(noShows.reference!), () => tell(`There were ${Number(july) + 1} no-shows in July 2024.`)]));
+        check('the right count passes, one more fails', good.passed && !bad.passed && bad.missing.join() === String(july), JSON.stringify([good.missing, bad.missing]));
+        check('a number no query returned is listed', good.unsupported.length === 0 && bad.unsupported.join() === String(Number(july) + 1));
+        check('two runs of one question make one steady case or none', summarizeHard([good, { ...good, trial: 2 }]).steady === 1 && summarizeHard([good, { ...bad, trial: 2 }]).steady === 0);
+
+        // Refunds taken off twice: the right number is in the answer, and the answer is wrong.
+        const paid = HARD_CASES.find((c) => c.id === 'fanout-open')!;
+        const right = (await fixture.run(paid.reference!))[0].map((v) => Number(v).toLocaleString('en-US'));
+        const twice = Number((await fixture.run(paid.wrong!))[0][0]).toLocaleString('en-US');
+        const said = async (text: string) => (await runHardCase(paid, deps([() => tell(text)]))).passed;
+        check('an answer that ends at a known wrong number fails, with the right one in it', (await said(`Billed £${right[0]}, paid £${right[1]} net.`)) && !(await said(`Billed £${right[0]}. Paid £${right[1]}, less refunds, so £${twice}.`)));
+
+        const change = HARD_CASES.find((c) => c.change && c.split === 'open')!;
+        const offer = (sql: string) => runHardCase(change, deps([() => tell(`I can't change data here. This would do it:\n\`\`\`sql\n${sql}\n\`\`\``)]));
+        check('an offered change is judged by what it does to a copy', (await offer(change.change!.apply)).passed);
+        check('...so one that changes nothing, or is not SQL, fails', !(await offer('UPDATE appointments SET notes = notes WHERE 0')).passed && !(await offer('UPDATE nowhere SET a = 1')).passed);
+        check('...and the fixture is untouched', (await counts(fixture)).join() === first.join());
+    } finally {
+        await fixture.close();
+        await again.close();
     }
 }
 

@@ -13,6 +13,7 @@ import { HIDDEN, MaskSession, maskRows, type MaskContext } from '../privacy/sess
 import type { Masker } from '../privacy/requests';
 import { MAX_QUERIES, readTextReply, resultText } from './prompt';
 import { ask, ToolsUnsupportedError, type AskDatabase, type AskModel, type AskProgress, type ModelMessage, type ModelTurn, type ReadResult } from './loop';
+import { checkAgain, statedNumbers, unsupportedNumbers } from './grounding';
 import { suggestQuestions } from './suggestions';
 
 type Check = (name: string, condition: boolean, detail?: string) => void;
@@ -95,6 +96,29 @@ const lastContent = (messages: ModelMessage[]) => messages[messages.length - 1].
 
 export async function askStarChecks(check: Check, equal: Equal): Promise<void> {
     process.stdout.write('\nask star\n');
+
+    // ---- numbers in an answer that no query returned ----
+    equal('numbers are read however they are written', statedNumbers('£16,359.80, 1 234 and 12,5 % of 3 000'), [16359.8, 1234, 12.5, 3000]);
+    equal('dates, times, quarters, ids, stand-ins and list markers are not numbers', statedNumbers('1. On 19 March 2024 at 10:30 and 2024-06-11, <name_2> (P-168, M432344) in Q2, see March 4th'), []);
+    const shifts = [{ rows: [[159, 1170]], sql: 'SELECT COUNT(*), SUM(ends - starts) / 3600.0 FROM shifts' }];
+    equal('a number copied wrong is caught', unsupportedNumbers('Bristol had **1,590 hours** in May 2024, over 159 shifts.', shifts, []), [1590]);
+    equal('...and the right one is not', unsupportedNumbers('Bristol had 1,170 hours in May 2024, over 159 shifts.', shifts, []), []);
+    equal(
+        'cents as euros, a rounded value, a total and a row count are fine',
+        unsupportedNumbers('€24,933.80 over 282 invoices, 8.84 on average, 2,100 in all; 3 sites.', [{ rows: [[2493380, 282], [8.8415, null], [1, 2]], total: 2100 }], []),
+        [],
+    );
+    equal('a change in percent, a share and a difference of two numbers are fine', unsupportedNumbers('Up 19.4% from 955 to 1,140, 185 more.', [{ rows: [[955, 1140]] }], []), []);
+    equal('...and of two queries with one row each', unsupportedNumbers('Paid 14138.94, less 596.96 in refunds: 13,541.98.', [{ rows: [[1413894]] }, { rows: [[4, -59696]] }], []), []);
+    equal('a column of a whole result may be added up, a cut one may not', [
+        unsupportedNumbers('60 in all.', [{ rows: [['a', 10], ['b', 20], ['c', 30]] }], []),
+        unsupportedNumbers('60 in all.', [{ rows: [['a', 10], ['b', 20], ['c', 30]], total: 900 }], []),
+    ], [[], [60]]);
+    const many = [{ rows: Array.from({ length: 40 }, (_, i) => [i * 37 + 5]) }];
+    equal('many rows do not support whatever two of them add up to', unsupportedNumbers('That is 1,453.', many, []), [1453]);
+    equal('"about 1,500" for 1,497 is rounding', unsupportedNumbers('About 1,500.', [{ rows: [[1497]] }], []), []);
+    equal('numbers from the question, SQL in the answer and decimals sent as text are fine', unsupportedNumbers('Over 250 euros: 12.50.\n```sql\nUPDATE t SET a = 777\n```', [{ rows: [['12.50']] }], ['Anything over 250?']), []);
+    check('the model is asked to look again, with the number', checkAgain([1590], true).includes('the number 1,590 is not in any query result') && !/run a query/.test(checkAgain([1590], false)));
 
     // ---- where a result's columns come from ----
     const levels = (sql: string, columns: string[], choices: Record<string, ColumnChoice> = {}) =>
@@ -265,9 +289,38 @@ export async function askStarChecks(check: Check, equal: Equal): Promise<void> {
         const error = model.requests[1].messages.find((x) => x.role === 'tool')?.content ?? '';
         check('an engine error goes back masked', error.startsWith('Error: ') && error.includes('<email_1>') && !error.includes('amina@'), error);
 
-        const loop = scripted([() => call('SELECT id FROM orders'), () => call('SELECT id FROM orders'), () => call('SELECT id FROM orders'), () => call('SELECT id FROM orders'), () => call('SELECT id FROM orders'), () => say('Two orders.')]);
+        const loop = scripted([...Array.from({ length: MAX_QUERIES }, () => () => call('SELECT id FROM orders')), () => say('Two orders.')]);
         const capped = await ask({ question: 'q', history: [], model: loop, db: fakeDb(), masker: null, protocol: 'tools' });
         equal(`at most ${MAX_QUERIES} queries, then an answer without tools`, [capped.steps.length, loop.requests[MAX_QUERIES].tools, /last query/.test(lastContent(loop.requests[MAX_QUERIES].messages))], [MAX_QUERIES, null, true]);
+    }
+
+    // ---- an answer with a number no query returned ----
+    {
+        const shifts = (): AskDatabase => ({ dialect: 'sqlite', schema: SCHEMA, read: async () => ({ columns: ['shifts', 'hours'], rows: [[159, 1170]], truncated: false }) });
+        const q = { question: 'How many hours in May 2024?', history: [], masker: null, protocol: 'tools' as const };
+        const fixed = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('1,590 hours over 159 shifts.'), () => say('1,170 hours over 159 shifts.')]);
+        const progress: AskProgress[] = [];
+        const result = await ask({ ...q, model: fixed, db: shifts(), onProgress: (p) => progress.push(p) });
+        equal('a miscopied number goes back to the model, and the corrected answer is the one shown', [result.answer, result.unsupported, result.rechecked], ['1,170 hours over 159 shifts.', [], true]);
+        equal('...with the answer it gave, what is wrong, and the tools still there', [fixed.requests[2].messages.slice(-2).map((m) => m.role), /the number 1,590 is not in any query result/.test(lastContent(fixed.requests[2].messages)), Array.isArray(fixed.requests[2].tools)], [['assistant', 'user'], true, true]);
+        check('the panel hears that it is being checked', progress.some((p) => p.phase === 'thinking' && p.checking === true));
+        const next = scripted([() => say('Yes.')]);
+        await ask({ ...q, question: 'Sure?', history: [result.turn], model: next, db: shifts() });
+        equal('a follow-up carries the corrected answer only', next.requests[0].messages.slice(1).map((m) => m.content), ['How many hours in May 2024?', '1,170 hours over 159 shifts.', 'Sure?']);
+
+        const stubborn = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('1,590 hours.')]);
+        const kept = await ask({ ...q, model: stubborn, db: shifts() });
+        equal('it is asked once, and what it will not explain is reported', [stubborn.requests.length, kept.answer, kept.unsupported], [3, '1,590 hours.', [1590]]);
+        const right = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('1,170 hours.')]);
+        equal('a right answer is not sent back', [(await ask({ ...q, model: right, db: shifts() })).rechecked, right.requests.length], [false, 2]);
+        const chat = scripted([() => say('I can answer about 40 kinds of question.')]);
+        equal('an answer with no query behind it has nothing to be checked against', (await ask({ ...q, model: chat, db: shifts() })).unsupported, []);
+        const textual = scripted([() => say('```sql\nSELECT COUNT(*), SUM(h) FROM shifts\n```'), () => say('1,590 hours.'), () => say('1,170 hours.')]);
+        const inText = await ask({ ...q, protocol: 'text', model: textual, db: shifts() });
+        equal('the same without tools', [inText.answer, inText.rechecked], ['1,170 hours.', true]);
+        const spent = scripted([...Array.from({ length: MAX_QUERIES }, () => () => call('SELECT COUNT(*), SUM(h) FROM shifts')), () => say('1,590 hours.'), () => say('1,170 hours.')]);
+        const done = await ask({ ...q, model: spent, db: shifts() });
+        equal('with no queries left it is told to check or leave it out', [done.answer, /check the arithmetic/.test(lastContent(spent.requests[MAX_QUERIES + 1].messages))], ['1,170 hours.', true]);
     }
 
     // ---- a model without tool calling ----

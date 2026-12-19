@@ -84,6 +84,30 @@
         "reference": "SELECT country FROM customers WHERE email = 'clara@example.com'"
     },
     {
+        "id": "name-lower-case",
+        "questions": ["how many orders has amina farouk placed"],
+        "expect": [3],
+        "reference": "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.name = 'Amina Farouk'"
+    },
+    {
+        "id": "first-name-only",
+        "questions": ["Which country is Hana in?"],
+        "expect": [["JP", "Japan"]],
+        "reference": "SELECT country FROM customers WHERE name LIKE 'Hana %'"
+    },
+    {
+        "id": "name-possessive",
+        "questions": ["On what date was Grace Okoro's account created?"],
+        "expect": [["2024-03-19", "March 19, 2024", "19 March 2024", "March 19th, 2024", "Mar 19, 2024"]],
+        "reference": "SELECT created_at FROM customers WHERE name = 'Grace Okoro'"
+    },
+    {
+        "id": "two-names",
+        "questions": ["Who signed up first, Elena Petrova or Diego Torres?"],
+        "expect": ["Diego Torres"],
+        "reference": "SELECT name FROM customers WHERE name IN ('Diego Torres', 'Elena Petrova') ORDER BY created_at LIMIT 1"
+    },
+    {
         "id": "follow-up",
         "questions": ["Which customer spent the most on orders?", "What is their email address?"],
         "expect": ["elena@example.com"],

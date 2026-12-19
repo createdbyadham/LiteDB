@@ -115,6 +115,11 @@ and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
   saved scripts.
 - **Text to SQL** (`Ctrl/Cmd+K`), **Explain** and **Fix with AI**, with OpenAI,
   Anthropic, Gemini, any OpenAI-compatible endpoint, or Ollama on your machine.
+- **Ask Star** about your data in plain words. Star runs read-only queries,
+  shows every one with its rows, and answers. Names, emails and other personal
+  values are swapped for stand-ins on your computer before a model sees them.
+  That catches most personal data, not all of it, and Star is off on a
+  connection tagged production.
 - **Table editor**: edit cells, insert and duplicate rows, filter, follow
   foreign keys, edit JSON, copy rows as CSV, JSON, INSERT or Markdown.
 - **CSV, Excel and JSON files** open like a database, read-only, and save as a
@@ -142,6 +147,21 @@ including the two that were rejected, are in [`evals/README.md`](evals/README.md
 
 85.6% is good for a 7B model on reads, which are the easy case. That is why
 generated SQL never runs unattended: see [Write safety](docs/write-safety.md).
+
+**Ask Star** has its own: 48 hard questions over a clinic database of 28 tables
+and 92,000 rows, each asked three times. Half were sealed, their answers unread
+while Star was being improved. On that half, right answers out of 72:
+
+| | Before | After |
+| --- | ---: | ---: |
+| `qwen4-35b-a3b` | 62 (86.1%) | **69 (95.8%)** |
+| `qwen3.8-27b` | 63 (87.5%) | **69 (95.8%)** |
+
+No patient or staff name, email, phone number or record number was in any of
+the 1,078 requests sent for the two halves. Most of the misses were wrong
+answers stated as plainly as the right ones, which is why every answer shows
+its queries. 24 questions is a small set: the [method, the intervals and what
+they do not show](evals/README.md#hard-questions) are written down too.
 
 ## Compared honestly
 

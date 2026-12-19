@@ -42,6 +42,7 @@ function pick(words: string[], seed: string, turn: number): string {
 }
 
 function label(progress: AskProgress | undefined, seed: string, turn: number): string {
+    if (progress?.phase === 'thinking' && progress.checking) return 'Checking the answer against the rows';
     if (!progress || progress.phase === 'thinking') {
         const after = progress?.queries ?? 0;
         // Each round starts on a different line from the last.

@@ -32,7 +32,7 @@ import { cellText, formatRows, sqlLiteral } from './sqlLiteral';
 import { refusedEditMessage } from './client';
 import { SAMPLE_FRENCH_CUSTOMERS, SAMPLE_SQL, sampleStatements } from '../sampleData';
 import { PG_ROW_LOCATOR_EXPR, parsePgRowAddress, pgLocatorWhere } from './pgClient';
-import { OmittedBlob } from './blob';
+import { catalogAsText, OmittedBlob } from './blob';
 import { asJsonDocument, parseCellText, typeFamily } from './cellParse';
 import { placeAfterStatement, statementAt, statementRanges } from '../sqlCursor';
 import { restoredTab, titleFromSql } from '../editorTabs';
@@ -61,6 +61,7 @@ import { isSettingsShortcut } from '../commands';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
+import { splitStatements } from '../sqlTokenizer';
 import { affectedLine, type ImpactCounts } from '../impactPreview';
 import { answeredRequests } from '../auditLog';
 import {
@@ -110,8 +111,12 @@ import { textToSqlReadiness, type ProviderSetup } from '../aiReadiness';
 import { describeSqlFile, formatBytes, lineAt, planSqlFile } from '../sqlFile';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { findPatterns, mayHoldNames, mergeDetections, regionOf, widenToWords, type Detection } from '../privacy/detect';
-import { columnKind, columnLevel, stricter, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
-import { MaskSession, maskProse, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
+import { columnKind, columnLevel, levelAcross, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
+import { resultColumns } from '../privacy/resultColumns';
+import { tablesNamed } from '../privacy/tables';
+import { serializeSchema } from '../promptBuilder';
+import { lookUpValues, lookupSql, personSql, type LookupReader } from '../privacy/lookup';
+import { MaskSession, maskProse, maskQuestion, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
 import { describeMasked, isLocalEndpoint, maskedLine, maskingApplies } from '../privacy/policy';
 import {
     explainErrorMessages,
@@ -126,8 +131,12 @@ import {
     type Masker,
 } from '../privacy/requests';
 import { askStarChecks } from '../askStar/selftest';
+import { asTheAppReads } from './mysqlAppRows';
+import { privacyServerChecks } from './privacyServerChecks';
 
 let failures = 0;
+// Until the last check has run: Node exits 0 when a promise never settles, which would skip the rest in silence.
+process.exitCode = 1;
 
 function check(name: string, condition: boolean, detail = ''): void {
     if (condition) {
@@ -1716,6 +1725,7 @@ async function mysqlClientChecks(): Promise<void> {
     const conn = await mysql.createConnection({ uri: url, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
     await conn.query("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
     const { MySqlClient } = await import('./mysqlClient');
+    // Read as the app reads them: MySQL 8 sends the names in its catalog as bytes.
     class Live extends MySqlClient {
         async run(statements: string[], options: RunOptions = {}): Promise<RunResponse> {
             const results = [];
@@ -1728,7 +1738,7 @@ async function mysqlClientChecks(): Promise<void> {
                         statement: i,
                         columns: isRows ? (fields ?? []).map((f) => f.name) : [],
                         columnTypes: [],
-                        rows: isRows ? (rows as unknown[][]) : [],
+                        rows: isRows ? asTheAppReads(statements[i], rows as unknown[][], fields ?? []) : [],
                         returnsRows: isRows,
                         rowsAffected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0),
                         truncated: false,
@@ -1751,6 +1761,8 @@ async function mysqlClientChecks(): Promise<void> {
         await conn.query(`CREATE TABLE litedb_lines (id INT PRIMARY KEY, grid_id INT, FOREIGN KEY (grid_id) REFERENCES ${GRID}(id))`);
         await client.init();
         await client.refreshTables();
+        const shown = [await client.query('SHOW TABLES'), await client.query('SHOW CREATE TABLE litedb_lines')].map((r) => r.rows.flat());
+        check('SHOW TABLES and SHOW CREATE TABLE come back as text', shown[0].includes('litedb_lines') && /FOREIGN KEY/.test(String(shown[1][1])), JSON.stringify(shown).slice(0, 200));
         check('tables in the connection database keep bare names', client.tables.some((t) => t.name === 'litedb grid') && client.tables.some((t) => t.name === 'litedb_lines'));
         const columns = await client.getColumns('litedb grid');
         check('an auto-increment key is generated and the primary key', columns[0].pk === 1 && columns[0].generated === true);
@@ -2091,15 +2103,13 @@ async function privacyChecks(): Promise<void> {
         [columnKind('email'), columnKind('phone_number'), columnKind('first_name'), columnKind('password_hash'), columnKind('dob'), columnKind('zip'), columnKind('ip_address'), columnKind('status')],
         ['email', 'phone', 'name', 'password', 'birthdate', 'address', 'ip', null],
     );
+    equal('a medical record number identifies a patient, a patient_id only joins tables', [columnKind('mrn'), columnKind('medical_record_no'), columnKind('nhs_number'), columnKind('patient_id')], ['id', 'id', 'id', null]);
     equal('name is a person in customers and a product name in products', [columnKind('name', 'customers'), columnKind('name', 'products')], ['name', null]);
     equal('the user choice wins over the rules', [columnLevel('email', 'users', 'show'), columnLevel('sku', 'items', 'mask'), columnLevel('sku', 'items', undefined)], ['show', 'mask', 'auto']);
 
     // As levelFor in privacy/index.ts: the user's choice in any table named, then the strictest rule.
     const levelIn = (choices: Record<string, ColumnChoice>) => (column: string, tables: string[]): ColumnLevel => {
-        for (const t of tables) if (choices[`${t}.${column}`]) return choices[`${t}.${column}`];
-        let level: ColumnLevel = 'auto';
-        for (const t of tables.length ? tables : [undefined]) level = stricter(level, columnLevel(column, t, undefined));
-        return level;
+        return levelAcross(column, tables, (t, c) => choices[`${t}.${c}`]);
     };
     const ctx = (dialect: SqlDialect, choices: Record<string, ColumnChoice> = {}): MaskContext => ({
         dialect,
@@ -2187,6 +2197,9 @@ async function privacyChecks(): Promise<void> {
         '2 names, an IP address and a value from a private column',
     ]);
 
+    await questionLookupChecks(levelIn);
+    await otherSchemaChecks();
+
     const schema: DatabaseSchema = {
         dialect: 'postgres',
         tables: [
@@ -2264,10 +2277,257 @@ async function privacyChecks(): Promise<void> {
     equal('without masking, a request is built as before', await textToSqlMessages(null, 'q', null, { fewShot: 0, now: new Date(0) }), (await import('../promptBuilder')).buildTextToSqlMessages('q', null, { fewShot: 0, now: new Date(0) }));
 }
 
+/** People in a question, found in the database itself (privacy/lookup.ts), against SQLite. */
+/** Tables outside the connection's own schema, which the app calls crm.clients and SQL calls "crm"."clients". */
+async function otherSchemaChecks(): Promise<void> {
+    process.stdout.write('\ntables in other schemas\n');
+    const text = (name: string) => ({ name, type: 'text' });
+    const schema: DatabaseSchema = {
+        dialect: 'postgres',
+        defaultSchema: 'public',
+        tables: [
+            { name: 'customers', columns: [text('first_name'), text('notes')] },
+            { name: 'clients', columns: [text('notes')] },
+            { name: 'crm.clients', sqlName: '"crm"."clients"', columns: [text('last_name'), text('notes')] },
+            { name: 'crm.leads', sqlName: '"crm"."leads"', columns: [text('notes')] },
+        ],
+    };
+    equal(
+        'a table in a query is the one the app means, whichever way it is written',
+        ['customers', 'public.customers', 'CRM.Clients', 'clients', 'leads', 'ops.clients'].map((t) => tablesNamed(t, schema)),
+        [['customers'], ['customers'], ['crm.clients'], ['clients'], ['crm.leads'], ['ops.clients']],
+    );
+    equal('...and with no schema open, either reading counts', tablesNamed('crm.clients', null), ['crm.clients', 'clients']);
+
+    const choices: Record<string, ColumnChoice> = { 'crm.clients.notes': 'hide', 'clients.notes': 'show', 'crm.leads.notes': 'mask' };
+    const levelOf = (column: string, tables: string[]) => levelAcross(column, [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))], (t, c) => choices[`${t}.${c}`]);
+    const levels = (sql: string, columns: string[]) => resultColumns(sql, 'postgres', columns, levelOf, schema).map((c) => c.level);
+    equal(
+        "a result's column has the choice made for its own table",
+        [
+            levels('SELECT notes FROM crm.clients', ['notes']),
+            levels('SELECT c.notes FROM "crm"."clients" AS c', ['notes']),
+            levels('SELECT notes FROM public.clients', ['notes']),
+            levels('SELECT l.notes AS a, c.notes AS b FROM clients c, crm.leads l', ['a', 'b']),
+            levels('SELECT * FROM crm.clients', ['last_name', 'notes']),
+        ],
+        [['hide'], ['hide'], ['show'], ['mask', 'show'], ['mask', 'hide']],
+    );
+    equal('Never mask on one table does not uncover the same column of another', [levelOf('notes', ['clients', 'crm.clients']), levelOf('notes', ['clients', 'customers'])], ['hide', 'show']);
+
+    const session = new MaskSession();
+    equal(
+        'a typed query is masked by its own tables, joined with a comma too',
+        await maskSql("SELECT 1 FROM clients c, crm.leads l WHERE l.notes = 'owes 40 euros'", session, { dialect: 'postgres', levelOf, findNames: undefined, patterns: {} }),
+        "SELECT 1 FROM clients c, crm.leads l WHERE l.notes = '<value_1>'",
+    );
+    const column = { table: 'crm.clients', sqlName: '"crm"."clients"', name: 'last_name', kind: 'name' as const };
+    check(
+        'the lookup and the model are given the name the server knows',
+        lookupSql(column, ['lindqvist'], [], 'postgres').includes(' FROM "crm"."clients" WHERE ') &&
+            personSql(column, ['first_name', 'last_name'], ['zofia', 'lindqvist'], 'postgres').includes(' FROM "crm"."clients" WHERE ') &&
+            serializeSchema(schema).includes('"crm"."clients"') &&
+            !serializeSchema(schema).includes('"crm.clients"'),
+        serializeSchema(schema),
+    );
+    equal('a column name with spaces is read like any other', [columnKind('Full Name'), columnKind('E-mail'), columnKind('Order Total')], ['name', 'email', null]);
+    equal('a product is not a person for being in user_data.products', [columnKind('name', 'user_data.products'), columnKind('name', 'crm.customers')], [null, 'name']);
+
+    const bytes = (s: string) => new TextEncoder().encode(s);
+    const read = (sql: string, cell: unknown) => {
+        const rows = [[cell]];
+        catalogAsText(sql, rows);
+        return rows[0][0];
+    };
+    equal(
+        "MySQL's own names are text, though its driver calls them binary",
+        [read('SELECT TABLE_NAME FROM information_schema.TABLES', bytes('clients')), read('show tables', bytes('café')), read('SHOW TABLES', null)],
+        ['clients', 'café', null],
+    );
+    check(
+        "...and a user's bytes stay bytes",
+        read('SELECT photo FROM staff', bytes('abc')) instanceof Uint8Array && read('SELECT x.photo FROM information_schema.TABLES, x', new Uint8Array([0xff, 0xd8])) instanceof Uint8Array,
+    );
+}
+
+async function questionLookupChecks(levelIn: (choices: Record<string, ColumnChoice>) => MaskContext['levelOf']): Promise<void> {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+        CREATE TABLE customers (id INTEGER, name TEXT, email TEXT, country TEXT, company TEXT);
+        INSERT INTO customers VALUES
+            (1, 'Grace Okoro', 'grace@example.com', 'NG', 'Blue Kite'), (2, 'Mark Price', 'mark@example.com', 'GB', 'Acme'),
+            (3, 'May Every', 'may@example.com', 'US', 'Acme'), (4, 'Élodie Martin', 'elodie@example.com', 'FR', 'Acme'),
+            (5, 'Dara O''Brien', 'dara@example.com', 'IE', 'Acme'), (6, 'Paris Orders', 'paris@example.com', 'US', 'Acme');
+        CREATE TABLE staff (id INTEGER, first_name TEXT, last_name TEXT);
+        INSERT INTO staff VALUES (1, 'Olu', 'Adeyemi'), (2, 'Ngozi', 'Bello');
+        CREATE TABLE patients (id INTEGER, first_name TEXT, last_name TEXT);
+        INSERT INTO patients VALUES (1, 'Olu', 'Bello'), (2, 'Ngozi', 'Adeyemi'), (3, 'Grace', 'Okoro'), (4, 'Femi', 'Ade'), (5, 'Femi', 'Ade'), (6, 'Femi', 'Ade');
+        CREATE TABLE products (id INTEGER, name TEXT);
+        INSERT INTO products VALUES (1, 'Monitor Stand');
+    `);
+    const insert = db.prepare('INSERT INTO customers (id, name) VALUES (?, ?)');
+    for (let i = 0; i < 450; i++) insert.run(100 + i, `John N${i}x`);
+    const text = (name: string) => ({ name, type: 'TEXT' });
+    const schema: DatabaseSchema = {
+        dialect: 'sqlite',
+        tables: [
+            { name: 'customers', columns: [{ name: 'id', type: 'INTEGER' }, text('name'), text('email'), text('country'), text('company')] },
+            { name: 'staff', columns: [text('first_name'), text('last_name')] },
+            { name: 'products', columns: [text('name')] },
+            { name: 'orders', columns: [text('status')] },
+        ],
+    };
+    /** With a second table of people, where the same first and last names are on other rows. */
+    const clinic: DatabaseSchema = { ...schema, tables: [...schema.tables, { name: 'patients', columns: [text('first_name'), text('last_name')] }] };
+    const ran: string[] = [];
+    const read: LookupReader = async (sql, maxRows) => {
+        ran.push(sql);
+        return db.prepare(sql).all().slice(0, maxRows).map((row) => Object.values(row as object));
+    };
+    interface Setup {
+        choices?: Record<string, ColumnChoice>;
+        findNames?: MaskContext['findNames'];
+        read?: LookupReader;
+        budgetMs?: number;
+        schema?: DatabaseSchema;
+    }
+    const ask = async (question: string, o: Setup = {}) => {
+        const session = new MaskSession();
+        const levelOf = levelIn(o.choices ?? {});
+        const lookUp = (t: string) => lookUpValues(t, { schema: o.schema ?? schema, levelOf, read: o.read ?? read, budgetMs: o.budgetMs });
+        return { sent: await maskQuestion(question, session, { dialect: 'sqlite', levelOf, findNames: o.findNames, patterns: {}, lookUp }), session };
+    };
+    const sent = async (question: string, o?: Setup) => (await ask(question, o)).sent;
+    const each = async (questions: string[], o?: Setup) => {
+        const out: string[] = [];
+        for (const q of questions) out.push(await sent(q, o));
+        return out;
+    };
+
+    equal(
+        'a customer named in a question is found with no name finder',
+        await each(['Move Grace Okoro to Ghana.', 'How many orders has Grace placed?', "What is Dara O'Brien's email?", 'What is Dara O\u2019Brien\u2019s email?']),
+        ['Move <name_1> to Ghana.', 'How many orders has <name_1> placed?', "What is <name_1>'s email?", 'What is <name_1>\u2019s email?'],
+    );
+    const lower = await ask('how many orders has grace okoro placed');
+    equal("in lower case, the query gets the database's spelling", [lower.sent, lower.session.unmaskSql("SELECT 1 FROM customers WHERE name = '<name_1>'", 'sqlite')], [
+        'how many orders has <name_1> placed',
+        "SELECT 1 FROM customers WHERE name = 'Grace Okoro'",
+    ]);
+    const first = await ask('Is Grace or Olu or Dara O\'Brien in Ghana?');
+    equal(
+        'the model is told which stand-in is only part of a name, and not which person',
+        [first.sent, first.session.partsNote(), lower.session.partsNote()],
+        ['Is <name_1> or <name_2> or <name_3> in Ghana?', "<name_1> is only part of a longer value in the database, such as a first name: match with LIKE '%<name_1>%', not =.", null],
+    );
+    equal('...in Text to SQL too', first.session.note()?.endsWith("LIKE '%<name_1>%', not =."), true);
+    const where = async (question: string, o?: Setup) => (await ask(question, o)).session.namesNote();
+    equal(
+        'the model is told which columns a name is in',
+        [await where('what did Olu sell'), await where('orders in May')],
+        ['<name_1> is in staff.first_name.', null],
+    );
+    equal(
+        'a person is placed by the row with both names, so a colleague is not looked for among the patients',
+        [await where('move olu adeyemi to Leeds', { schema: clinic }), await where("Copy Ngozi Bello's shifts to Olu Adeyemi", { schema: clinic })],
+        [
+            "<name_1> <name_2> is one person in staff (first_name = '<name_1>' AND last_name = '<name_2>').",
+            "<name_1> <name_2> is one person in staff (first_name = '<name_1>' AND last_name = '<name_2>'). <name_3> <name_4> is one person in staff (first_name = '<name_3>' AND last_name = '<name_4>').",
+        ],
+    );
+    const both = await ask('When did Grace Okoro last visit?', { schema: clinic });
+    equal(
+        'someone written whole in one table and in two columns of another is found in both',
+        [both.sent, both.session.namesNote(), both.session.unmaskText('<name_2>, <name_3>')],
+        ['When did <name_1> last visit?', "<name_2> <name_3> is one person in patients (first_name = '<name_2>' AND last_name = '<name_3>'). <name_1> is in customers.name.", 'Grace, Okoro'],
+    );
+    equal(
+        'two people with one name are told apart, not merged into whichever comes first',
+        await where('When did Femi Ade last visit?', { schema: clinic }),
+        "<name_1> <name_2> is several people in patients (first_name = '<name_1>' AND last_name = '<name_2>'). Answer for each of them, told apart.",
+    );
+    equal('two people named one after the other are not one person', await where('Compare Ngozi, Adeyemi', { schema: clinic }), '<name_1> is in staff.first_name, patients.first_name; <name_2> is in staff.last_name, patients.last_name.');
+    const lost = await ask('move Olu Adeyemi', { schema: clinic, read: (sql, maxRows, signal) => (sql.startsWith('SELECT 1') ? Promise.reject(new Error('no')) : read(sql, maxRows, signal)) });
+    equal('when that cannot be checked, the names are still masked and their columns told', [lost.sent, lost.session.namesNote()?.startsWith('<name_1> is in staff.first_name, patients.first_name;'), lost.session.valuesChecked], ['move <name_1> <name_2>', true, true]);
+    await maskQuestion('and Dara?', first.session, { dialect: 'sqlite', levelOf: levelIn({}), patterns: {}, lookUp: (t) => lookUpValues(t, { schema, levelOf: levelIn({}), read }) });
+    check('...and the example uses the newest one, which the question is about', first.session.partsNote()?.startsWith('<name_1>, <name_4> are only part') === true && first.session.partsNote()!.includes("LIKE '%<name_4>%'"), String(first.session.partsNote()));
+    const accent = await ask('orders by élodie martin');
+    equal('a name starting with É, which SQLite cannot lower, is found too', [accent.sent, accent.session.unmaskText('<name_1>')], ['orders by <name_1>', 'Élodie Martin']);
+    const parts = await ask('what did Olu Adeyemi sell');
+    equal(
+        'a first and a last name in two columns stay two values',
+        [parts.sent, parts.session.unmaskSql("SELECT 1 FROM staff WHERE first_name = '<name_1>' AND last_name = '<name_2>'", 'sqlite')],
+        ['what did <name_1> <name_2> sell', "SELECT 1 FROM staff WHERE first_name = 'Olu' AND last_name = 'Adeyemi'"],
+    );
+    const plain = ['Mark every order as paid', 'What is the price of every product?', 'orders in May', 'customers in Paris', 'Show orders placed in March by country', 'How many Monitor Stand were sold?', 'Orders per customer'];
+    equal('everyday words stay, though customers are called Mark Price, May Every and Paris Orders', await each(plain), plain);
+    equal(
+        '...but not where they read as a name',
+        await each(['move mark price to france', 'What did Price buy?', "Where is May Every's parcel?", "Which items are in Grace's order?"]),
+        ['move <name_1> to france', 'What did <name_1> buy?', "Where is <name_1>'s parcel?", "Which items are in <name_1>'s order?"],
+    );
+    equal('a name shared by hundreds of rows does not hide the others', await sent('Did John or Grace Okoro or Olu pay?'), 'Did <name_1> or <name_2> or <name_3> pay?');
+    equal(
+        'a column the user masks counts, one they show does not',
+        [
+            await sent('Orders from Blue Kite', { choices: { 'customers.company': 'mask' } }),
+            await sent('Orders from Blue Kite'),
+            await sent('Orders from Grace Okoro', { choices: { 'customers.name': 'show' } }),
+        ],
+        ['Orders from <value_1>', 'Orders from Blue Kite', 'Orders from Grace Okoro'],
+    );
+
+    const guess = stubNames(['Zainab Musa', "Grace Okoro's", 'Olu Adeyemi']);
+    equal(
+        'the name finder covers who the database does not know, and gives way where it does',
+        await each(['Add Zainab Musa, referred by Grace Okoro', "Copy Grace Okoro's plan to Zainab Musa", 'what did Olu Adeyemi sell'], { findNames: guess }),
+        ['Add <name_1>, referred by <name_2>', "Copy <name_1>'s plan to <name_2>", 'what did <name_1> <name_2> sell'],
+    );
+
+    ran.length = 0;
+    await sent("'; DROP TABLE customers; -- Amina O'Hara% \\' x");
+    check('the check only reads, one statement at a time, whatever the question says', ran.length > 0 && ran.every((sql) => splitStatements(sql, 'sqlite').length === 1 && classifyStatement(sql, 'sqlite').kind === 'read'), ran[0]);
+    equal(
+        'names and values are quoted for each dialect',
+        [lookupSql({ table: 'my "t"', name: 'na`me', kind: 'username' }, ["o'b"], [], 'mysql'), lookupSql({ table: 'my "t"', name: 'name', kind: 'username' }, ["o'b"], [], 'postgres')],
+        [
+            "SELECT DISTINCT CAST(`na``me` AS CHAR) FROM `my \"t\"` WHERE LOWER(CAST(`na``me` AS CHAR)) IN ('o''b') LIMIT 200",
+            `SELECT DISTINCT CAST("name" AS TEXT) FROM "my ""t""" WHERE LOWER(CAST("name" AS TEXT)) IN ('o''b') LIMIT 200`,
+        ],
+    );
+
+    equal(
+        '...and where a person is asked for',
+        [personSql({ table: 'a"b' }, ['first', 'last'], ["o'b", 'x'], 'postgres'), personSql({ table: 't' }, ['a', 'b'], ['x', 'y\\'], 'mysql')],
+        [
+            `SELECT 1 FROM "a""b" WHERE LOWER(CAST("first" AS TEXT)) IN ('o''b') AND LOWER(CAST("last" AS TEXT)) IN ('x') LIMIT 2`,
+            "SELECT 1 FROM `t` WHERE LOWER(CAST(`a` AS CHAR)) IN ('x') AND LOWER(CAST(`b` AS CHAR)) IN ('y\\\\') LIMIT 2",
+        ],
+    );
+
+    const slow = await ask('Orders from Grace Okoro', { read: () => new Promise(() => undefined), budgetMs: 20 });
+    const refused = await ask('Orders from Grace and Olu', {
+        read: (sql, maxRows, signal) => (sql.includes('customers') ? Promise.reject(new Error('permission denied')) : read(sql, maxRows, signal)),
+    });
+    equal(
+        'a database too slow to ask, or that refuses, is reported',
+        [slow.session.valuesChecked, refused.session.valuesChecked, refused.sent, lower.session.valuesChecked],
+        [false, false, 'Orders from Grace and <name_1>', true],
+    );
+    equal(
+        '...in the line under the answer',
+        maskedLine({ masked: 0, counts: {}, namesChecked: true, valuesChecked: false }),
+        'Your question was not compared with every private column: the database took too long or refused.',
+    );
+    db.close();
+}
+
 definitionChecks();
 sharePasswordChecks();
 sqlFileChecks();
 void privacyChecks()
+    .then(() => privacyServerChecks(check))
     .then(() => askStarChecks(check, equal))
     .then(sampleChecks)
     .then(saveCopyChecks)

@@ -18,6 +18,7 @@ import { visibleTables, type OpenConnection } from '@/lib/db/connections';
 import { mascot, useMascot } from '@/lib/mascot';
 import { cn } from '@/lib/utils';
 import { MaskedNote } from '../SqlEditor/MaskedNote';
+import { checkedInFull } from '@/lib/privacy/policy';
 import { AnswerText } from './AnswerText';
 import { SentDetail } from './SentView';
 import { StarGlyph } from './StarGlyph';
@@ -139,9 +140,25 @@ function Entry({ entry, dialect, onOpenSql, onRetry }: { entry: ChatEntry; diale
             )}
             {open === 'steps' && <Steps steps={entry.steps} dialect={dialect} onOpenSql={onOpenSql} />}
             {open === 'sent' && entry.sent && <SentDetail sent={entry.sent} reply={entry.reply} masking={entry.masking} />}
+            {entry.status === 'done' && entry.unsupported && entry.unsupported.length > 0 && <UnsupportedNote numbers={entry.unsupported} />}
             {/* Said where it shows: names that were not looked for are a gap in the masking, not a detail. */}
-            {entry.status === 'done' && entry.masking && !entry.masking.namesChecked && <MaskedNote report={{ ...entry.masking, masked: 0 }} />}
+            {entry.status === 'done' && entry.masking && !checkedInFull(entry.masking) && <MaskedNote report={{ ...entry.masking, masked: 0 }} />}
         </section>
+    );
+}
+
+/** Under an answer with a number no query returned, after Star has looked again: worked out in its head, or wrong. */
+function UnsupportedNote({ numbers }: { numbers: number[] }) {
+    const shown = numbers.slice(0, 4).map((n) => n.toLocaleString(undefined, { maximumFractionDigits: 6 }));
+    const rest = numbers.length - shown.length;
+    return (
+        <p className="flex items-start gap-1.5 text-[11px] leading-snug text-muted-foreground">
+            <AlertCircle className="mt-px h-3 w-3 shrink-0 text-key" />
+            <span>
+                No query returned <span className="tabular-nums text-foreground">{shown.join(', ')}</span>
+                {rest > 0 && ` and ${rest} more`}, so check {numbers.length === 1 ? 'it' : 'them'} before you rely on {numbers.length === 1 ? 'it' : 'them'}.
+            </span>
+        </p>
     );
 }
 
@@ -176,7 +193,7 @@ function Suggestions({ conn, onPick, disabled }: { conn: OpenConnection; onPick:
     );
 }
 
-export function AskStarPanel({ conn, onClose, focusRequest }: { conn: OpenConnection; onClose: () => void; focusRequest: number }) {
+function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConnection; onClose: () => void; focusRequest: number; settled: boolean }) {
     const chat = useChat(conn.id);
     const provider = useProvider();
     const consented = useConsent(conn.id, provider.key);
@@ -189,11 +206,13 @@ export function AskStarPanel({ conn, onClose, focusRequest }: { conn: OpenConnec
     const needsConsent = !provider.local && !consented;
     const ready = !blocked && !provider.missing && !needsConsent;
 
-    // Star sits on the panel while it is open.
-    useEffect(() => (prefs.visible ? mascot.perchOn('chat') : undefined), [prefs.visible]);
+    // Star hops onto the panel once it has slid in, and off again as it starts to close.
+    useEffect(() => (prefs.visible && settled ? mascot.perchOn('chat') : undefined), [prefs.visible, settled]);
 
+    // Without scrolling: while the panel slides in, its box is narrower than the panel, and
+    // the browser would scroll the box to bring the field into view.
     useEffect(() => {
-        if (ready) input.current?.focus();
+        if (ready) input.current?.focus({ preventScroll: true });
     }, [ready, focusRequest]);
 
     // Follow the newest answer as it grows.
@@ -339,5 +358,81 @@ export function AskStarPanel({ conn, onClose, focusRequest }: { conn: OpenConnec
                 )}
             </footer>
         </aside>
+    );
+}
+
+const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+/**
+ * Ask Star beside the editors. It slides in from the right while the side
+ * bars fold (onSlide, in the same frame), so the table keeps about the width
+ * it had, and slides out again when closed, staying mounted until it is gone.
+ * With reduced motion it is simply there or not.
+ */
+export function AskStarDock({
+    open,
+    conn,
+    onClose,
+    focusRequest,
+    onSlide,
+}: {
+    open: boolean;
+    conn: OpenConnection;
+    onClose: () => void;
+    focusRequest: number;
+    /** Called as the panel starts to slide in (true) or out (false). */
+    onSlide?: (wide: boolean) => void;
+}) {
+    const [still] = useState(reducedMotion);
+    const slide = useRef(onSlide);
+    slide.current = onSlide;
+    const [mounted, setMounted] = useState(open);
+    const [wide, setWide] = useState(open && still);
+    const [settled, setSettled] = useState(open && still);
+
+    useEffect(() => {
+        if (open) {
+            setMounted(true);
+            if (still) {
+                setWide(true);
+                setSettled(true);
+                slide.current?.(true);
+                return;
+            }
+            // Two frames: the panel is drawn at no width first, so its width has somewhere to
+            // move from and the slow frame that first draws it is over before anything moves.
+            let inner = 0;
+            const outer = requestAnimationFrame(() => {
+                inner = requestAnimationFrame(() => {
+                    setWide(true);
+                    slide.current?.(true);
+                });
+            });
+            return () => {
+                cancelAnimationFrame(outer);
+                cancelAnimationFrame(inner);
+            };
+        }
+        setSettled(false);
+        setWide(false);
+        slide.current?.(false);
+        if (still) setMounted(false);
+    }, [open, still]);
+
+    if (!mounted) return null;
+    return (
+        <div
+            className={cn(
+                'h-full shrink-0 overflow-hidden transition-[width,opacity] duration-300 ease-in-out motion-reduce:transition-none',
+                wide ? 'w-[380px] opacity-100' : 'w-0 opacity-0',
+            )}
+            onTransitionEnd={(e) => {
+                if (e.target !== e.currentTarget || e.propertyName !== 'width') return;
+                if (open) setSettled(true);
+                else setMounted(false);
+            }}
+        >
+            <AskStarPanel conn={conn} onClose={onClose} focusRequest={focusRequest} settled={settled} />
+        </div>
     );
 }

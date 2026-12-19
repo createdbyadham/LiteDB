@@ -53,7 +53,8 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        "h-full bg-background border-r flex flex-col shrink-0",
+        "h-full bg-background border-r flex flex-col shrink-0 overflow-hidden",
+        "transition-[width] duration-300 ease-in-out motion-reduce:transition-none",
         collapsed ? "w-12" : "w-60",
         className
       )}
@@ -72,6 +73,7 @@ export function Sidebar({
               size="icon"
               className={cn("h-7 w-7 text-muted-foreground", collapsed && "mx-auto")}
               onClick={onToggleCollapse}
+              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             >
               <ChevronRight className={cn(
                 "h-4 w-4 transition-transform duration-200",
@@ -158,6 +160,7 @@ export function Sidebar({
                 <TooltipTrigger asChild>
                   <button
                     onClick={item.onClick}
+                    aria-label={item.label}
                     className={cn(
                       "w-full flex items-center justify-center p-2 rounded-md transition-colors",
                       "hover:bg-muted/50",

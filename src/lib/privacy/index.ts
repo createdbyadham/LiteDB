@@ -3,38 +3,47 @@
 // numbers) and what the last request masked.
 
 import { activeConnection } from '../queryGate';
-import type { SqlDialect } from '../schemaTypes';
+import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { columnChoice } from './choices';
-import { columnLevel, stricter, type ColumnLevel } from './columns';
+import { levelAcross, type ColumnLevel } from './columns';
 import { regionOf } from './detect';
+import { lookUpValues, type LookupReader } from './lookup';
 import { findNames, nameFinder } from './names';
 import { MaskSession, type MaskContext } from './session';
+import { tablesNamed } from './tables';
 
 export { MaskSession } from './session';
 export { nameFinder, NAME_MODEL } from './names';
-export { describeMasked, isLocalEndpoint, maskedLine, maskingApplies, MASKING_MODES, type MaskingMode, type MaskReport } from './policy';
+export { checkedInFull, describeMasked, isLocalEndpoint, maskedLine, maskingApplies, MASKING_MODES, type MaskingMode, type MaskReport } from './policy';
 import type { MaskReport } from './policy';
 
-/** The level for a column, checking the user's choice in each table the statement names, then the rules. */
-export function levelFor(column: string, tables: string[]): ColumnLevel {
+/** The level for a column, by the user's choice and then the rules, in each table the statement names. */
+export function levelFor(column: string, tables: string[], schema?: DatabaseSchema | null): ColumnLevel {
     const id = activeConnection()?.id;
-    if (id) {
-        for (const table of tables) {
-            const choice = columnChoice(id, table, column);
-            if (choice) return choice;
-        }
-    }
-    let level: ColumnLevel = 'auto';
-    for (const table of tables.length ? tables : [undefined]) level = stricter(level, columnLevel(column, table, undefined));
-    return level;
+    const keys = [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))];
+    return levelAcross(column, keys, (table, name) => (id ? columnChoice(id, table, name) : undefined));
 }
 
-export function maskContext(dialect: SqlDialect, options: { names: boolean }): MaskContext {
+/**
+ * Runs the local check of a question on the open connection. Set by
+ * db/connections.ts, which imports the AI service and so cannot be imported here.
+ */
+let readOpenDatabase: LookupReader | null = null;
+
+export function setLookupReader(read: LookupReader | null): void {
+    readOpenDatabase = read;
+}
+
+export function maskContext(dialect: SqlDialect, options: { names: boolean; schema?: DatabaseSchema | null }): MaskContext {
     const locale = typeof navigator !== 'undefined' ? navigator.language : undefined;
+    const { schema } = options;
+    const read = readOpenDatabase;
+    const levelOf = (column: string, tables: string[]) => levelFor(column, tables, schema);
     return {
         dialect,
-        levelOf: levelFor,
+        levelOf,
         findNames: options.names ? findNames : undefined,
+        lookUp: schema && read ? (text) => lookUpValues(text, { schema, levelOf, read }) : undefined,
         patterns: { defaultCountry: regionOf(locale) },
     };
 }
@@ -46,5 +55,6 @@ export function reportFor(session: MaskSession, namesWanted: boolean): MaskRepor
         counts: session.counts(),
         namesChecked: !namesWanted || status.state === 'ready',
         nameError: namesWanted && status.state === 'failed' ? status.error : undefined,
+        valuesChecked: session.valuesChecked,
     };
 }

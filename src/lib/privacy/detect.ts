@@ -40,6 +40,12 @@ export interface Detection {
     start: number;
     end: number;
     kind: SensitiveKind;
+    /** The value as the database writes it, where the text spells it another way: "amina farouk" for Amina Farouk. */
+    as?: string;
+    /** Only some words of the value in the database: "Grace" for Grace Okoro. */
+    part?: boolean;
+    /** The columns it was found in, as table.column. */
+    places?: string[];
 }
 
 const KEY = new RegExp(
@@ -129,7 +135,13 @@ export function mergeDetections(spans: Detection[]): Detection[] {
     for (const span of sorted) {
         const last = out[out.length - 1];
         if (last && span.start < last.end) {
-            last.end = Math.max(last.end, span.end);
+            if (span.end > last.end) {
+                last.end = span.end;
+                // The joined span is no longer the value the database knows.
+                delete last.as;
+                delete last.part;
+                delete last.places;
+            }
             if (SPECIFICITY.indexOf(span.kind) < SPECIFICITY.indexOf(last.kind)) last.kind = span.kind;
         } else out.push({ ...span });
     }

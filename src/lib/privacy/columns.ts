@@ -40,6 +40,7 @@ const RULES: [RegExp, SensitiveKind][] = [
     [/credit_?card|card_?(no|num|number)|^pan$/, 'card'],
     [/ssn|social_?security|national_?id|passport|licen[cs]e_?(no|num|number)|tax_?id|emirates_?id|id_?number|^nid$/, 'id'],
     [/account_?(no|num|number)/, 'id'],
+    [/^mrn$|medical_?record|nhs_?(no|num|number)/, 'id'],
     [/^dob$|birth/, 'birthdate'],
     [/^ip$|ip_?addr|remote_?addr|last_?ip/, 'ip'],
     [/address|street|^addr|post_?code|zip_?code|^zip$/, 'address'],
@@ -53,10 +54,24 @@ const PEOPLE_TABLE =
 
 /** The kind of personal data a column's name says it holds, or null. */
 export function columnKind(column: string, table?: string): SensitiveKind | null {
-    const name = column.toLowerCase();
+    // "Full Name" and full-name, common in imported sheets, are full_name.
+    const name = column.trim().toLowerCase().replace(/[\s-]+/g, '_');
     for (const [rule, kind] of RULES) if (rule.test(name)) return kind;
-    if (name === 'name' && table && PEOPLE_TABLE.test(table.toLowerCase())) return 'name';
+    // The table's own name: user_data.products holds products.
+    if (name === 'name' && table && PEOPLE_TABLE.test(table.slice(table.lastIndexOf('.') + 1).toLowerCase())) return 'name';
     return null;
+}
+
+/**
+ * A column's level when it may come from any of several tables: the strictest
+ * of them. "Never mask" on one table's column does not uncover another's, and
+ * counts where the other tables have nothing to say.
+ */
+export function levelAcross(column: string, tables: string[], choiceOf: (table: string, column: string) => ColumnChoice | undefined): ColumnLevel {
+    if (!tables.length) return columnLevel(column, undefined, undefined);
+    const levels = tables.map((t) => columnLevel(column, t, choiceOf(t, column)));
+    const strictest = levels.reduce(stricter);
+    return strictest === 'auto' && levels.includes('show') ? 'show' : strictest;
 }
 
 /**

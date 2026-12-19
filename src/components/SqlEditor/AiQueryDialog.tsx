@@ -233,7 +233,7 @@ export function AiQueryDialog({
         toast(
           report.masked > 0
             ? { title: 'Personal data stayed on this computer', description: `${masked} The SQL has the real values.` }
-            : { title: 'Sent without the name check', description: masked },
+            : { title: 'Sent without every name check', description: masked },
         );
       }
     } catch (error) {

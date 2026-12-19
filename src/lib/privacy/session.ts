@@ -13,6 +13,7 @@
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import { columnKind, concealed, type ColumnLevel } from './columns';
+import type { LookupResult, Person } from './lookup';
 import {
     findPatterns,
     mayHoldNames,
@@ -32,6 +33,10 @@ interface Entry {
     raw?: { quote: string; text: string };
     /** Written as a bare number, and put back as one. */
     numeric?: boolean;
+    /** Only some words of the value in the database: a first name. */
+    part?: boolean;
+    /** The columns a question's value was found in, as table.column. */
+    places?: string[];
 }
 
 /** `<email_1>`, `<Name_2>`, `< phone_3 >`: models change the case and spacing now and then. */
@@ -41,12 +46,25 @@ export class MaskSession {
     private byPlain = new Map<string, Entry>();
     private byStandIn = new Map<string, Entry>();
     private counters = new Map<SensitiveKind, number>();
+    /** False when the last question could not be compared with every private column in time. */
+    valuesChecked = true;
+
+    /** People asked about, and the tables where one row has both their names. */
+    private people = new Map<string, { names: [string, string]; in: Person['in'] }>();
+
+    /** Remembers where a person is, by stand-in: the model is told, so it looks in the right table. */
+    notePerson(p: Person): void {
+        const names: [string, string] = [this.standIn(p.names[0], 'name'), this.standIn(p.names[1], 'name')];
+        this.people.set(names.join(' '), { names, in: p.in });
+    }
 
     /** The stand-in for a value, the same one every time it is asked for. */
-    standIn(plain: string, kind: SensitiveKind, extra: Pick<Entry, 'raw' | 'numeric'> = {}): string {
+    standIn(plain: string, kind: SensitiveKind, extra: Pick<Entry, 'raw' | 'numeric' | 'part' | 'places'> = {}): string {
         const known = this.byPlain.get(plain);
         if (known) {
             if (extra.raw && !known.raw) known.raw = extra.raw;
+            if (extra.part) known.part = true;
+            if (extra.places) known.places = extra.places;
             return known.standIn;
         }
         const n = (this.counters.get(kind) ?? 0) + 1;
@@ -91,7 +109,7 @@ export class MaskSession {
         let out = '';
         let at = 0;
         for (const span of mergeDetections(spans)) {
-            out += text.slice(at, span.start) + this.standIn(text.slice(span.start, span.end), span.kind);
+            out += text.slice(at, span.start) + this.standIn(span.as ?? text.slice(span.start, span.end), span.kind, { ...(span.part ? { part: true } : {}), ...(span.places ? { places: span.places } : {}) });
             at = span.end;
         }
         return out + text.slice(at);
@@ -143,6 +161,33 @@ export class MaskSession {
         return [...new Set(made)];
     }
 
+    /**
+     * What a model could see in "Grace" and cannot in <name_1>: that it is a
+     * first name, so = finds nobody. Null when every stand-in is a whole value.
+     */
+    partsNote(): string | null {
+        const parts = [...this.byPlain.values()].filter((e) => e.part).map((e) => e.standIn);
+        if (!parts.length) return null;
+        return `${parts.join(', ')} ${parts.length === 1 ? 'is' : 'are'} only part of a longer value in the database, such as a first name: match with LIKE '%${parts[parts.length - 1]}%', not =.`;
+    }
+
+    /**
+     * Where the names in the question are: without it a model looks for a
+     * doctor among the patients, finds nobody, and says so.
+     */
+    namesNote(): string | null {
+        const people = [...this.people.values()].slice(-6);
+        const whole = people.map((p) => {
+            const where = p.in.slice(0, 4).map((r) => `${r.several ? 'several people' : 'one person'} in ${r.table} (${r.columns[0]} = '${p.names[0]}' AND ${r.columns[1]} = '${p.names[1]}')`);
+            const apart = p.in.some((r) => r.several) ? ' Answer for each of them, told apart.' : '';
+            return `${p.names.join(' ')} is ${where.join(' and ')}.${apart}`;
+        });
+        const told = new Set(people.flatMap((p) => p.names));
+        const found = [...this.byPlain.values()].filter((e) => e.places?.length && !told.has(e.standIn)).slice(-8);
+        const where = found.map((e) => `${e.standIn} is in ${e.places!.slice(0, 6).join(', ')}`);
+        return [...whole, where.length ? `${where.join('; ')}.` : null, this.partsNote()].filter(Boolean).join(' ') || null;
+    }
+
     /** What to tell the model when anything was masked. */
     note(): string | null {
         if (!this.size) return null;
@@ -150,7 +195,8 @@ export class MaskSession {
             'Some values in this request were replaced with placeholders such as <email_1> or <name_2>, to keep personal data private.',
             'Each placeholder always stands for the same real value.',
             'Use a placeholder exactly as written wherever its value belongs (inside quotes in SQL), and never guess the real value.',
-        ].join(' ');
+            this.namesNote(),
+        ].filter(Boolean).join(' ');
     }
 
     private lookup(kind: string, n: string): Entry | undefined {
@@ -175,7 +221,9 @@ export interface MaskContext {
     /** Rules and the user's choice for a column, given the tables the statement names. */
     levelOf: (column: string, tables: string[]) => ColumnLevel;
     /** The name model: spans per text, in order. Left out, names in free text are not looked for. */
-    findNames?: (texts: string[]) => Promise<Detection[][]>;
+    findNames?: (texts: string[], options?: { question?: boolean }) => Promise<Detection[][]>;
+    /** Private values of the open database named in a question (lookup.ts). Left out, they are not looked for. */
+    lookUp?: (text: string) => Promise<LookupResult>;
     patterns?: PatternOptions;
 }
 
@@ -195,6 +243,47 @@ export async function maskProse(text: string, session: MaskSession, ctx: MaskCon
     if (!text) return text;
     const [spans] = await detectIn([text], session, ctx, [true]);
     return session.replace(text, spans);
+}
+
+/**
+ * What the user asked, in their own words. Names come up here more than
+ * anywhere, and nothing about a question says which word is one, so it is
+ * also compared with the private values in the database. Where both find the
+ * same person the database decides: it knows where the name ends, how it is
+ * spelled, and whether it is one value or a first and a last name.
+ */
+export async function maskQuestion(text: string, session: MaskSession, ctx: MaskContext): Promise<string> {
+    if (!text) return text;
+    const looked = ctx.lookUp ? await ctx.lookUp(text) : { spans: [], people: [], complete: true };
+    session.valuesChecked = looked.complete;
+    const [named] = ctx.findNames ? await ctx.findNames([text], { question: true }) : [[]];
+    const guessed = [...named.map((d) => withoutPossessive(text, widenToWords(text, d))), ...session.knownIn(text)];
+    const masked = session.replace(text, mergeDetections([...findPatterns(text, ctx.patterns), ...looked.spans, ...outside(text, guessed, looked.spans)]));
+    for (const person of looked.people) session.notePerson(person);
+    return masked;
+}
+
+/** "Grace's plan" names Grace: the 's belongs to the sentence. */
+function withoutPossessive(text: string, span: Detection): Detection {
+    return /[^\s]['\u2019]s$/i.test(text.slice(span.start, span.end)) ? { ...span, end: span.end - 2 } : span;
+}
+
+/** The pieces of `spans` that `taken` does not cover, when they still hold a word. */
+function outside(text: string, spans: Detection[], taken: Detection[]): Detection[] {
+    let left = spans;
+    for (const t of taken) {
+        left = left.flatMap((s) => {
+            if (t.end <= s.start || t.start >= s.end) return [s];
+            return [{ ...s, end: t.start }, { ...s, start: t.end }].filter((p) => p.end > p.start);
+        });
+    }
+    return left
+        .map((s) => {
+            const piece = text.slice(s.start, s.end);
+            const start = s.start + (piece.length - piece.trimStart().length);
+            return { ...s, start, end: Math.max(start, s.end - (piece.length - piece.trimEnd().length)) };
+        })
+        .filter((s) => /[\p{L}\p{N}]/u.test(text.slice(s.start, s.end)) && !/^['\u2019]s$/i.test(text.slice(s.start, s.end)));
 }
 
 interface Literal {
@@ -318,14 +407,23 @@ function statementTables(tokens: SqlToken[]): string[] {
     const out = new Set<string>();
     tokens.forEach((t, i) => {
         if (t.kind !== 'word' || !/^(FROM|JOIN|UPDATE|INTO|TABLE)$/.test(t.value)) return;
+        const isName = (k: number) => tokens[k]?.kind === 'word' || tokens[k]?.kind === 'ident';
         let j = i + 1;
-        let name: SqlToken | undefined = tokens[j];
-        // schema.table: the table is the last part.
-        while (tokens[j + 1]?.value === '.' && tokens[j + 2]) {
-            j += 2;
-            name = tokens[j];
+        while (isName(j)) {
+            const path = [identName(tokens[j])];
+            while (tokens[j + 1]?.value === '.' && isName(j + 2)) {
+                j += 2;
+                path.push(identName(tokens[j]));
+            }
+            // schema.table, and not the database some servers allow before them.
+            out.add(path.slice(-2).join('.'));
+            // The next one of FROM orders o, customers AS c.
+            j++;
+            if (tokens[j]?.kind === 'word' && tokens[j].value === 'AS') j++;
+            if (isName(j)) j++;
+            if (t.value !== 'FROM' || tokens[j]?.value !== ',') return;
+            j++;
         }
-        if (name && (name.kind === 'word' || name.kind === 'ident')) out.add(identName(name));
     });
     return [...out];
 }

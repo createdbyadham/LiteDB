@@ -577,7 +577,7 @@ function newMasker(options: { names: boolean }): { masker: Masker | null; names:
   if (!maskingApplies(settings.masking, provider, settings.configs[provider].endpoint)) return { masker: null, names: false };
   const dialect = currentSchema?.dialect ?? activeConnection()?.dialect ?? 'sqlite';
   const names = options.names && settings.maskNames;
-  return { masker: { session: new MaskSession(), ctx: maskContext(dialect, { names }) }, names };
+  return { masker: { session: new MaskSession(), ctx: maskContext(dialect, { names, schema: currentSchema }) }, names };
 }
 
 function noteMasking(masker: Masker | null, names: boolean): void {
@@ -1179,7 +1179,7 @@ export const aiService = {
     const provider = settings.activeProvider;
     if (!maskingApplies(settings.masking, provider, settings.configs[provider].endpoint)) return { masker: null, names: false };
     const dialect = currentSchema?.dialect ?? activeConnection()?.dialect ?? 'sqlite';
-    return { masker: { session, ctx: maskContext(dialect, { names: settings.maskNames }) }, names: settings.maskNames };
+    return { masker: { session, ctx: maskContext(dialect, { names: settings.maskNames, schema: currentSchema }) }, names: settings.maskNames };
   },
   /** Ask Star: tool calls first, unless this model already refused them. */
   chatProtocol(): Protocol {

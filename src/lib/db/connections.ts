@@ -8,14 +8,16 @@ import { useSyncExternalStore } from 'react';
 import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
 import { clearActiveConnection, setActiveConnection, setDefaultPolicy, setReadOnlyLock } from '@/lib/queryGate';
 import { serverHandoff, type HandoffServer } from '@/lib/mcpHandoff';
-import { aiService, type DatabaseSchema, type TableSchema } from '@/lib/aiService';
+import { aiService } from '@/lib/aiService';
+import { setLookupReader } from '@/lib/privacy';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import type { TableInfo } from '@/lib/types';
+import { aiSchemaOf } from './aiSchema';
 import type { DbClient } from './client';
 import { SqliteClient } from './sqliteClient';
 import { PgClient, type VectorColumnInfo } from './pgClient';
 import { MySqlClient } from './mysqlClient';
-import { dbClose, dbDataVersion, dbOpenFile, dbOpenMySql, dbOpenPostgres, dbOpenSqlite, inTauri, type MySqlConnectConfig, type OpenInfo, type PgConnectConfig } from './native';
+import { dbCancel, dbClose, dbDataVersion, dbOpenFile, dbOpenMySql, dbOpenPostgres, dbOpenSqlite, inTauri, type MySqlConnectConfig, type OpenInfo, type PgConnectConfig } from './native';
 import { isDataFile, saveCopyAs, type NewFileSystem } from './dataFiles';
 import { fileName, findSqliteConnection, saveConnection, touchConnection, type SavedConnection } from './savedConnections';
 
@@ -125,22 +127,8 @@ export function schemasWithTables(conn: OpenConnection): string[] {
 
 async function pushSchemaToAi(conn: OpenConnection): Promise<void> {
     try {
-        const tables = visibleTables(conn);
-        const schemas: TableSchema[] = [];
-        for (const t of tables) {
-            const columns = await conn.client.getColumns(t.name);
-            schemas.push({
-                name: t.name,
-                columns: columns.map((c) => ({
-                    name: c.name,
-                    type: c.type,
-                    isPrimaryKey: c.pk > 0,
-                    isNotNull: c.notnull === 1,
-                })),
-            });
-        }
+        const schema = await aiSchemaOf(conn.client, visibleTables(conn));
         if (state.activeId !== conn.id) return;
-        const schema: DatabaseSchema = { dialect: conn.dialect, tables: schemas };
         await aiService.setSchemaWithSamples(schema, async (sql) => {
             try {
                 return (await conn.client.query(sql)).rows;
@@ -152,6 +140,23 @@ async function pushSchemaToAi(conn: OpenConnection): Promise<void> {
         // Best effort: Text to SQL still works from table names alone.
     }
 }
+
+/** The question's words, compared with the private columns of the open database before an AI request leaves (privacy/lookup.ts). */
+setLookupReader(async (sql, maxRows, signal) => {
+    const conn = state.connections.find((c) => c.id === state.activeId);
+    if (!conn) throw new Error('No database is open.');
+    signal.throwIfAborted();
+    const queryId = `mask-${crypto.randomUUID()}`;
+    const stop = () => void dbCancel(queryId).catch(() => undefined);
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+        const response = await conn.client.run([sql], { readOnly: true, maxRows, stopAtLimit: true, queryId });
+        if (response.errors.length) throw new Error(response.errors[0].message);
+        return response.results[response.results.length - 1]?.rows ?? [];
+    } finally {
+        signal.removeEventListener('abort', stop);
+    }
+});
 
 // --- external changes --------------------------------------------------------
 

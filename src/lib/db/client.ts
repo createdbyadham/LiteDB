@@ -71,6 +71,8 @@ export function isComparable(value: unknown): value is string | number | bigint 
 
 export abstract class DbClient {
     abstract readonly dialect: SqlDialect;
+    /** Where a bare table name is looked for; null when the connection has none. */
+    abstract defaultSchema: string | null;
     /** Every table and view, refreshed by `refreshTables`. */
     tables: TableInfo[] = [];
 

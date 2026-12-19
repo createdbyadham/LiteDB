@@ -3,7 +3,7 @@ import type { DatabaseSchema, SqlDialect } from '../../src/lib/schemaTypes';
 export type Dialect = SqlDialect;
 
 /** Which fixture database a case is written against. */
-export type FixtureName = 'storefront' | 'library';
+export type FixtureName = 'storefront' | 'library' | 'clinic';
 
 export type Slice =
     | 'single-table'
@@ -114,6 +114,8 @@ export interface FixtureDb {
     dialect: Dialect;
     name: FixtureName;
     schema: DatabaseSchema;
+    /** SQLite: the file, for a check that needs its own copy or its own connection. */
+    path?: string;
     /** Execute read-only. Returns rows as positional arrays. */
     run(sql: string): Promise<unknown[][]>;
     /** The same, with the column names, for a caller that shows the result. */

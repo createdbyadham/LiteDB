@@ -47,6 +47,13 @@ export interface MaskReport {
     /** False when the name model was wanted and could not load. */
     namesChecked: boolean;
     nameError?: string;
+    /** False when the question could not be compared with every private column in time. Absent: nothing to compare. */
+    valuesChecked?: boolean;
+}
+
+/** Whether something that should have been looked for was not. */
+export function checkedInFull(report: MaskReport): boolean {
+    return report.namesChecked && report.valuesChecked !== false;
 }
 
 /** What a request masked, as one sentence; null when there is nothing to say. */
@@ -54,7 +61,8 @@ export function maskedLine(report: MaskReport | null | undefined): string | null
     if (!report) return null;
     const masked = report.masked > 0 ? `Masked before sending: ${describeMasked(report.counts)}.` : '';
     const names = report.namesChecked ? '' : 'Names were not checked: the name finder did not load.';
-    return [masked, names].filter(Boolean).join(' ') || null;
+    const values = report.valuesChecked === false ? 'Your question was not compared with every private column: the database took too long or refused.' : '';
+    return [masked, names, values].filter(Boolean).join(' ') || null;
 }
 
 /** "2 names and an email address", for the line under an answer. */

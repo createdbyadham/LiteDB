@@ -12,15 +12,18 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSchema, TableSchema } from '../../src/lib/schemaTypes';
 import { attachSampleValues } from '../../src/lib/schemaSamples';
+import { fillClinic } from './clinicData';
 import type { Dialect, FixtureDb, FixtureName } from './types';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(HERE, '..', 'fixtures');
 
 /** File stems per fixture. The storefront names are historical. */
-const FIXTURE_FILES: Record<FixtureName, { sqlite: string; postgres: string; seed: string }> = {
+const FIXTURE_FILES: Record<FixtureName, { sqlite: string; postgres?: string; seed?: string; fill?: (db: DatabaseSync) => void }> = {
     storefront: { sqlite: 'schema.sqlite.sql', postgres: 'schema.postgres.sql', seed: 'seed.sql' },
     library: { sqlite: 'library.sqlite.sql', postgres: 'library.postgres.sql', seed: 'library.seed.sql' },
+    // Too many rows for a seed file: made by code, the same ones every time.
+    clinic: { sqlite: 'clinic.sqlite.sql', fill: fillClinic },
 };
 
 function readFixture(name: string): string {
@@ -75,7 +78,7 @@ function introspectSqlite(db: DatabaseSync): DatabaseSchema {
             columns: cols.map((c) => ({
                 name: c.name,
                 type: c.type,
-                isPrimaryKey: c.pk === 1,
+                isPrimaryKey: Number(c.pk) > 0,
                 isNotNull: c.notnull === 1,
             })),
         };
@@ -105,9 +108,10 @@ export async function createSqliteFixture(options: FixtureOptions = {}): Promise
     for (const statement of splitStatements(readFixture(files.sqlite))) {
         writer.exec(statement);
     }
-    for (const statement of splitStatements(readFixture(files.seed))) {
+    for (const statement of files.seed ? splitStatements(readFixture(files.seed)) : []) {
         writer.exec(statement);
     }
+    files.fill?.(writer);
     const baseSchema = introspectSqlite(writer);
     writer.close();
 
@@ -138,6 +142,7 @@ export async function createSqliteFixture(options: FixtureOptions = {}): Promise
         dialect: 'sqlite',
         name,
         schema,
+        path,
         run,
         query,
         async close(): Promise<void> {
@@ -199,6 +204,7 @@ export async function createPostgresFixture(
 ): Promise<FixtureDb> {
     const name = options.name ?? 'storefront';
     const files = FIXTURE_FILES[name];
+    if (!files.postgres || !files.seed) throw new Error(`The ${name} fixture is SQLite only.`);
     let pg: any;
     try {
         pg = await import('pg');

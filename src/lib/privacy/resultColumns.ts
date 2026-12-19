@@ -15,6 +15,7 @@ import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import { columnKind, concealed, stricter, type ColumnLevel } from './columns';
 import type { SensitiveKind } from './detect';
+import { tablesNamed } from './tables';
 
 /** What masking does with one column of a result, and the kind of value it holds when it says. */
 export interface ResultColumn {
@@ -35,7 +36,7 @@ type Item =
 
 interface Branch {
     items: Item[];
-    /** Alias or table name, as the statement refers to it, to the table; null for a subquery. */
+    /** Alias or table name, as the statement refers to it, to the table as written, `schema.table` included; null for a subquery. */
     tables: Map<string, string | null>;
 }
 
@@ -137,14 +138,18 @@ function readFrom(tokens: SqlToken[], depth: number): Map<string, string | null>
         let j = i + 1;
         if (tokens[j]?.kind === 'word' && tokens[j].value === 'LATERAL') j++;
         let table: string | null = null;
+        let bare = '';
         if (tokens[j]?.value === '(') {
             j = afterGroup(tokens, j);
         } else if (isName(tokens[j])) {
-            table = nameOf(tokens[j]);
+            const path = [nameOf(tokens[j])];
             while (tokens[j + 1]?.value === '.' && tokens[j + 2]) {
                 j += 2;
-                table = nameOf(tokens[j]);
+                path.push(nameOf(tokens[j]));
             }
+            // schema.table, and not the database some servers allow before them.
+            table = path.slice(-2).join('.');
+            bare = path[path.length - 1];
             j++;
         } else {
             i = j;
@@ -156,7 +161,8 @@ function readFrom(tokens: SqlToken[], depth: number): Map<string, string | null>
             tables.set(nameOf(alias), table);
             j++;
         }
-        if (table) tables.set(table, table);
+        // Two tables of one name, from two schemas: both count.
+        if (table) tables.set(tables.has(bare) && tables.get(bare) !== table ? table : bare, table);
         i = j;
     }
     return tables;
@@ -235,7 +241,7 @@ export function resultColumns(
             return table ? [table] : [];
         }
         const inBranch = [...new Set([...branch.tables.values()].filter((t): t is string => !!t))];
-        const holding = inBranch.filter((t) => known.get(t.toLowerCase())?.has(ref.column.toLowerCase()));
+        const holding = inBranch.filter((t) => tablesNamed(t, schema).some((k) => known.get(k.toLowerCase())?.has(ref.column.toLowerCase())));
         return holding.length ? holding : inBranch;
     };
     const ofItem = (branch: Branch, item: Item, name: string): ResultColumn => {

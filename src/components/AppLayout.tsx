@@ -122,6 +122,7 @@ const AppLayout = ({
             : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
         )}
         onClick={item.onClick}
+        aria-label={sidebarCollapsed ? item.label : undefined}
       >
         {item.icon}
         {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
@@ -149,7 +150,11 @@ const AppLayout = ({
       {/* Sidebar */}
       <aside 
         className={cn(
-          "flex flex-col h-full bg-sidebar border-r border-sidebar-border shrink-0",
+          "flex flex-col h-full bg-sidebar border-r border-sidebar-border shrink-0 overflow-hidden",
+          // Slides between its two widths, in step with the Ask Star panel opening beside the table.
+          // A gentle start: the frame that starts the slide redraws the page and can run long,
+          // and a curve that moves most at the start would jump there.
+          "transition-[width] duration-300 ease-in-out motion-reduce:transition-none",
           sidebarCollapsed ? "w-14" : "w-60"
         )}
       >
@@ -198,6 +203,7 @@ const AppLayout = ({
               !sidebarCollapsed && "justify-between"
             )}
             onClick={toggleNavSidebar}
+            aria-label={sidebarCollapsed ? 'Expand menu' : undefined}
           >
             {!sidebarCollapsed && <span className="text-xs">Collapse</span>}
             {sidebarCollapsed ? (

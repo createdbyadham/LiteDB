@@ -162,6 +162,11 @@ export function quoteIdent(name: string, kind: IdentKind = 'identifier', dialect
     return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** A table the AI features know (schemaTypes.ts), as a statement names it. */
+export function tableSql(table: { name: string; sqlName?: string }, dialect: 'sqlite' | 'postgres' | 'mysql'): string {
+    return table.sqlName ?? quoteIdent(table.name, 'table', dialect);
+}
+
 /**
  * A name as an editor completion inserts it: bare when the database reads it
  * back unchanged, quoted otherwise. Postgres folds unquoted names to lower

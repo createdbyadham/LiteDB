@@ -10,6 +10,7 @@ import { sqlLiteral } from './sqlLiteral';
 
 export class SqliteClient extends DbClient {
     readonly dialect = 'sqlite' as const;
+    readonly defaultSchema = 'main';
     private rowidCache = new Map<string, boolean>();
 
     constructor(

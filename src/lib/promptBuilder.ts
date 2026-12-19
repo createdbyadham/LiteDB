@@ -86,7 +86,7 @@ export function serializeSchema(schema: DatabaseSchema, qualifyColumns = false):
                 return `${name} ${c.type}${pk}${nn}${samples}`.trim();
             })
             .join(', ');
-        lines.push(`table ${quote}${table.name}${quote}: ${cols}`);
+        lines.push(`table ${table.sqlName ?? `${quote}${table.name}${quote}`}: ${cols}`);
     }
     return lines.join('\n');
 }

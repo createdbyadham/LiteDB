@@ -23,10 +23,14 @@ export interface ColumnSchema {
 
 export interface TableSchema {
     name: string;
+    /** The table as SQL names it, quoted, when `name` in quotes would not find it: `"crm"."clients"` for crm.clients. */
+    sqlName?: string;
     columns: ColumnSchema[];
 }
 
 export interface DatabaseSchema {
     dialect: SqlDialect;
+    /** Where a bare table name is looked for, such as `public`. Absent when not known. */
+    defaultSchema?: string;
     tables: TableSchema[];
 }

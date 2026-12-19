@@ -35,6 +35,7 @@
     "eval": "tsx evals/src/index.ts",
     "eval:verify": "tsx evals/src/index.ts --verify-references",
     "eval:selftest": "tsx evals/src/selftest.ts",
+    "eval:hard": "tsx evals/src/hard.ts",
     "eval:ask": "tsx evals/src/ask.ts",
     "eval:schema": "tsx evals/src/dump-schema.ts",
     "eval:models": "tsx evals/src/index.ts --list-models",

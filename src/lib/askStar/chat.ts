@@ -36,6 +36,8 @@ export interface ChatEntry {
     /** The final reply as the model wrote it, placeholders and all. */
     reply?: string;
     masking?: MaskReport | null;
+    /** Numbers in the answer that no query returned (grounding.ts). */
+    unsupported?: number[];
 }
 
 export interface ChatView {
@@ -223,6 +225,7 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
             steps: result.steps,
             sent: result.sent,
             reply: result.reply,
+            unsupported: result.unsupported,
             masking: masker ? reportFor(masker.session, names) : null,
         });
         mascot.gesture('nod');

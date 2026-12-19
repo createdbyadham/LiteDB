@@ -17,7 +17,7 @@ import {
 } from '../promptBuilder';
 import type { InlinePrompt } from '../inlineSuggest';
 import type { DatabaseSchema } from '../schemaTypes';
-import { maskProse, maskSchemaSamples, maskSql, withMaskNote, type MaskContext, type MaskSession } from './session';
+import { maskProse, maskQuestion, maskSchemaSamples, maskSql, withMaskNote, type MaskContext, type MaskSession } from './session';
 
 export interface Masker {
     session: MaskSession;
@@ -33,7 +33,8 @@ const samples = (m: Masker | null, schema: DatabaseSchema | null) =>
 
 export async function textToSqlMessages(m: Masker | null, prompt: string, schema: DatabaseSchema | null, options: PromptOptions): Promise<ChatMessage[]> {
     const sent = await samples(m, schema);
-    return noted(m, buildTextToSqlMessages(await prose(m, prompt), sent, options));
+    const question = m ? await maskQuestion(prompt, m.session, m.ctx) : prompt;
+    return noted(m, buildTextToSqlMessages(question, sent, options));
 }
 
 /** A model's SQL that failed to compile, sent back with the database's error. `modelSql` is as the model wrote it, stand-ins and all. */

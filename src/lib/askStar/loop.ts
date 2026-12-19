@@ -13,9 +13,10 @@ import { classifyStatement } from '../sqlClassifier';
 import { guardReadOnly } from '../sqlGuard';
 import { splitStatements } from '../sqlTokenizer';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
-import { maskProse, maskRows, type SentCell } from '../privacy/session';
+import { maskProse, maskQuestion, maskRows, type SentCell } from '../privacy/session';
 import { resultColumns } from '../privacy/resultColumns';
 import type { Masker } from '../privacy/requests';
+import { checkAgain, unsupportedNumbers } from './grounding';
 import {
     MAX_QUERIES,
     MAX_ROWS,
@@ -100,6 +101,8 @@ interface Call {
 interface Round {
     text: string;
     calls: Call[];
+    /** Instead of calls: the reply was an answer, and this is what LiteDB said was wrong with it. */
+    check?: string;
 }
 
 /** A question and its answer, as the model saw them: masked. Earlier ones are sent back with each new question. */
@@ -116,7 +119,8 @@ export interface Turn {
  */
 export type AskProgress =
     | { phase: 'masking' }
-    | { phase: 'thinking'; queries: number }
+    /** `checking`: a number in the answer is in no result, and the model is looking again. */
+    | { phase: 'thinking'; queries: number; checking?: boolean }
     | { phase: 'querying'; sql: string; note: string; queries: number };
 
 export interface AskOptions {
@@ -146,6 +150,10 @@ export interface AskResult {
     sent: ModelMessage[];
     /** The final reply as the model wrote it, placeholders and all. */
     reply: string;
+    /** Numbers in the answer that no query returned, still there after the model looked again. */
+    unsupported: number[];
+    /** The model was asked to look again. */
+    rechecked: boolean;
     /** The protocol it finished on: `text` after the provider refused tools. */
     protocol: Protocol;
 }
@@ -163,7 +171,9 @@ export function render(history: Turn[], turn: Turn, protocol: Protocol, system: 
     }
     out.push({ role: 'user', content: turn.question });
     for (const round of turn.rounds) {
-        if (protocol === 'tools') {
+        if (round.check) {
+            out.push({ role: 'assistant', content: round.text }, { role: 'user', content: round.check });
+        } else if (protocol === 'tools') {
             out.push({
                 role: 'assistant',
                 content: round.text,
@@ -212,10 +222,11 @@ export async function ask(o: AskOptions): Promise<AskResult> {
     const maskedProse = (text: string) => (masker ? maskProse(text, masker.session, masker.ctx) : Promise.resolve(text));
 
     if (masker) o.onProgress?.({ phase: 'masking' });
-    const turn: Turn = { question: await maskedProse(o.question), rounds: [], answer: null };
+    const turn: Turn = { question: masker ? await maskQuestion(o.question, masker.session, masker.ctx) : o.question, rounds: [], answer: null };
     const steps: AskStep[] = [];
     let protocol = o.protocol;
     let queries = 0;
+    let rechecked = false;
     let sent: ModelMessage[] = [];
 
     /** Run one query the model asked for, and say what came back, masked. */
@@ -268,20 +279,27 @@ export async function ask(o: AskOptions): Promise<AskResult> {
         }
     };
 
-    const finish = (answer: string, reply: string): AskResult => {
-        turn.answer = answer;
-        return { answer: unmaskAnswer(answer, masker, db.dialect), turn, steps, sent, reply, protocol };
+    /** Numbers in an answer that no query of this question returned. Nothing to compare with when none ran. */
+    const unsupportedIn = (answer: string): number[] => {
+        const evidence = steps.filter((s) => s.status === 'ok').map((s) => ({ rows: s.rows ?? [], total: s.total, sql: s.sql }));
+        if (!evidence.length) return [];
+        return unsupportedNumbers(answer, evidence, [o.question, ...o.history.flatMap((t) => [t.question, t.answer ?? ''])]);
     };
 
-    for (let round = 0; round <= MAX_QUERIES + 2; round++) {
+    const finish = (answer: string, reply: string): AskResult => {
+        turn.answer = answer;
+        return { answer: unmaskAnswer(answer, masker, db.dialect), turn, steps, sent, reply, unsupported: unsupportedIn(answer), rechecked, protocol };
+    };
+
+    for (let round = 0; round <= MAX_QUERIES + 3; round++) {
         stopIfAborted(o.signal);
         // Out of queries: ask for the answer, in a request that offers no tool to call.
-        const last = queries >= MAX_QUERIES || round === MAX_QUERIES + 2;
+        const last = queries >= MAX_QUERIES || round === MAX_QUERIES + 3;
         const p: Protocol = last ? 'text' : protocol;
-        const messages = render(o.history, turn, p, systemPrompt(db.schema, { protocol: p, masked: !!masker, hidden, now }));
-        if (last) messages.push({ role: 'user', content: 'That was the last query for this question. Answer now, in plain words, with what you found.' });
+        const messages = render(o.history, turn, p, systemPrompt(db.schema, { protocol: p, masked: !!masker, parts: masker?.session.namesNote(), hidden, now }));
+        if (last && !turn.rounds.at(-1)?.check) messages.push({ role: 'user', content: 'That was the last query for this question. Answer now, in plain words, with what you found.' });
         sent = messages;
-        o.onProgress?.({ phase: 'thinking', queries });
+        o.onProgress?.({ phase: 'thinking', queries, ...(turn.rounds.at(-1)?.check ? { checking: true } : {}) });
 
         let reply: ModelTurn;
         try {
@@ -321,6 +339,12 @@ export async function ask(o: AskOptions): Promise<AskResult> {
                         ? 'The model spent its whole reply reasoning and wrote no answer. Try again, or choose a model without thinking in Settings, AI provider.'
                         : 'The model sent back an empty answer. Try again, or try another model in Settings, AI provider.',
                 );
+            }
+            const loose = rechecked ? [] : unsupportedIn(text);
+            if (loose.length) {
+                rechecked = true;
+                turn.rounds.push({ text, calls: [], check: checkAgain(loose, queries < MAX_QUERIES) });
+                continue;
             }
             return finish(text, reply.text);
         }

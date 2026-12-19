@@ -6,7 +6,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type { SslMode } from './pgUrl';
-import { OmittedBlob } from './blob';
+import { catalogAsText, OmittedBlob } from './blob';
 
 export interface RunOptions {
     /** Rows kept per result set. Beyond this the result is marked truncated. */
@@ -131,7 +131,7 @@ export function decodeCell(value: unknown): unknown {
     return value.$blob === null ? new OmittedBlob(value.size) : decodeBase64(value.$blob);
 }
 
-function decodeResponse(response: RunResponse): RunResponse {
+function decodeResponse(response: RunResponse, statements: string[]): RunResponse {
     for (const result of response.results) {
         for (const row of result.rows) {
             for (let i = 0; i < row.length; i++) {
@@ -139,6 +139,7 @@ function decodeResponse(response: RunResponse): RunResponse {
                 if (cell !== null && typeof cell === 'object') row[i] = decodeCell(cell);
             }
         }
+        catalogAsText(statements[result.statement] ?? '', result.rows);
     }
     return response;
 }
@@ -178,7 +179,7 @@ export async function dbRun(
     options: RunOptions = {},
 ): Promise<RunResponse> {
     const response = await invoke<RunResponse>('db_run', { id, statements, options });
-    return decodeResponse(response);
+    return decodeResponse(response, statements);
 }
 
 export async function dbCancel(queryId: string): Promise<boolean> {

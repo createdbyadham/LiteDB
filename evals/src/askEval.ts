@@ -15,8 +15,8 @@ import type { Protocol } from '../../src/lib/askStar/prompt';
 import { chatMessages, chatTools, refusedTools, turnOf } from '../../src/lib/askStar/wire';
 import { columnLevel, stricter, type ColumnLevel } from '../../src/lib/privacy/columns';
 import type { Masker } from '../../src/lib/privacy/requests';
+import { lookUpValues } from '../../src/lib/privacy/lookup';
 import { maskSchemaSamples, MaskSession, type MaskContext } from '../../src/lib/privacy/session';
-import type { Detection } from '../../src/lib/privacy/detect';
 import { classifyStatement } from '../../src/lib/sqlClassifier';
 import { complete, type ProviderConfig } from './provider';
 import type { FixtureDb } from './types';
@@ -65,8 +65,12 @@ export function ruleLevel(column: string, tables: string[]): ColumnLevel {
     return level;
 }
 
-export function evalMasker(dialect: MaskContext['dialect'], findNames?: (texts: string[]) => Promise<Detection[][]>): Masker {
-    return { session: new MaskSession(), ctx: { dialect, levelOf: ruleLevel, findNames, patterns: {} } };
+export function evalMasker(fixture: FixtureDb, findNames?: MaskContext['findNames'], options: { lookUp?: boolean } = {}): Masker {
+    const lookUp: MaskContext['lookUp'] =
+        options.lookUp === false
+            ? undefined
+            : (text) => lookUpValues(text, { schema: fixture.schema, levelOf: ruleLevel, read: async (sql, maxRows) => (await fixture.run(sql)).slice(0, maxRows) });
+    return { session: new MaskSession(), ctx: { dialect: fixture.dialect, levelOf: ruleLevel, findNames, lookUp, patterns: {} } };
 }
 
 /** The fixture as Ask Star's database: at most `maxRows` rows back, like the app's engine with stopAtLimit. */
@@ -85,13 +89,19 @@ export function fixtureDatabase(fixture: FixtureDb, schema: FixtureDb['schema'])
  * A provider as Ask Star's model, sending what the app's chatTurn sends.
  * Each request body is kept in `sent`, for the leak check.
  */
-export function providerModel(client: OpenAI, config: ProviderConfig, sent: string[]): AskModel {
+export function providerModel(client: OpenAI, config: ProviderConfig, sent: string[], used?: { prompt: number; completion: number; turns: number }): AskModel {
     return {
         async turn(messages, tools, signal) {
             const body = { messages: chatMessages(messages), ...(tools ? { tools: chatTools(tools) } : {}) };
             sent.push(JSON.stringify(body));
             try {
-                return turnOf(await complete(client, config, body, { maxTokens: 1500, temperature: 0.1, signal }));
+                const response = await complete(client, config, body, { maxTokens: 1500, temperature: 0.1, signal });
+                if (used) {
+                    used.turns++;
+                    used.prompt += response.usage?.prompt_tokens ?? 0;
+                    used.completion += response.usage?.completion_tokens ?? 0;
+                }
+                return turnOf(response);
             } catch (error) {
                 if (tools && refusedTools(error)) throw new ToolsUnsupportedError(error instanceof Error ? error.message : String(error));
                 throw error;
@@ -101,17 +111,25 @@ export function providerModel(client: OpenAI, config: ProviderConfig, sent: stri
 }
 
 /** Numbers as written in prose: 3,808 and 3808.00 are both 3808. */
-function numbersIn(text: string): number[] {
+export function numbersIn(text: string): number[] {
     return [...text.replace(/(\d),(?=\d{3}\b)/g, '$1').matchAll(/-?\d+(?:\.\d+)?/g)].map((m) => Number(m[0]));
 }
 
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+
+/** "Two products" says 2. "One" does not say 1: it is too ordinary a word to count as an answer. */
+function saysNumber(text: string, n: number): boolean {
+    const word = n === 1 ? undefined : NUMBER_WORDS[n];
+    return !!word && new RegExp(`\\b${word}\\b`, 'i').test(text);
+}
+
 /**
- * A number anywhere, as written; text as a whole word, any case, except a
+ * A number anywhere, as written or as a word; text as a whole word, any case, except a
  * short code like DE or AE, which must be in capitals: "de" and "ae" turn up
  * inside ordinary words and names.
  */
 export function mentions(answer: string, value: string | number): boolean {
-    if (typeof value === 'number') return numbersIn(answer).some((n) => Math.abs(n - value) < 0.005);
+    if (typeof value === 'number') return numbersIn(answer).some((n) => Math.abs(n - value) < 0.005) || saysNumber(answer, value);
     const code = /^[A-Z]{1,3}$/.test(value);
     const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, code ? 'u' : 'iu').test(answer);
@@ -123,7 +141,12 @@ export function missingFacts(answer: string, expect: Expected[]): Expected[] {
 
 export function leaksIn(sent: string[], personal: string[]): string[] {
     const all = sent.join('\n');
-    return personal.filter((v) => all.includes(v) || all.includes(JSON.stringify(v).slice(1, -1)));
+    const holds = (value: string) => {
+        const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu').test(all);
+    };
+    // Half a name in lower case is still that person's name.
+    return personal.filter((v) => [v, JSON.stringify(v).slice(1, -1), ...(v.includes('@') ? [] : v.split(/\s+/))].some(holds));
 }
 
 export interface RunAskCaseDeps {

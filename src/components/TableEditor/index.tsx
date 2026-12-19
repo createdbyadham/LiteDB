@@ -54,6 +54,7 @@ import { EditDialog } from '@/components/EditDialog';
 import { JsonViewer } from '@/components/JsonViewer';
 import { VectorBadge } from '@/components/VectorAdmin/VectorBadge';
 import { MaskChoiceMenu } from './MaskChoiceMenu';
+import { useNarrowerThan } from '@/components/SqlEditor/useTabStrip';
 import { toast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
@@ -628,12 +629,16 @@ const TableEditor = ({
     );
   };
 
+  // With Ask Star open, or in a small window: the search box gives way first, then the labels, so the table's name stays.
+  const { ref: toolbarRef, narrow } = useNarrowerThan<HTMLDivElement>(800);
+  const crowded = narrow && selectedRows.size > 0;
+
   const pageAllChecked = canAddressRows && rowObjects.length > 0 && rowObjects.every((row) => selectedRows.has(rowKey(row)));
 
   return (
     <div className="flex flex-col h-full animate-fade-in">
       <div className="border-b bg-background">
-        <div className="flex items-center justify-between gap-3 px-4 h-12">
+        <div ref={toolbarRef} className="flex items-center justify-between gap-3 px-4 h-12">
           <div className="flex items-center gap-2 min-w-0">
             <Database strokeWidth={1.5} className="h-4 w-4 shrink-0 text-muted-foreground" />
             <h1 className="truncate text-sm font-medium">{tableName}</h1>
@@ -644,13 +649,14 @@ const TableEditor = ({
             </span>
             {modeSwitch}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-1 items-center justify-end gap-2">
             {selectedRows.size > 0 && (
               <>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button variant="outline" size="sm" className="h-8 text-xs">
-                      <Copy className="mr-1.5 h-3.5 w-3.5" /> Copy {selectedRows.size}
+                    <Button variant="outline" size="sm" className={cn('h-8 text-xs', crowded && 'px-2')} aria-label={`Copy ${selectedRows.size}`} title={crowded ? 'Copy the selected rows' : undefined}>
+                      <Copy className="mr-1.5 h-3.5 w-3.5" /> {!crowded && 'Copy '}
+                      {selectedRows.size}
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-60">
@@ -662,31 +668,47 @@ const TableEditor = ({
                   </DropdownMenuContent>
                 </DropdownMenu>
                 {!readOnly && (
-                  <Button variant="outline" size="sm" className="h-8 text-xs text-destructive hover:text-destructive" onClick={() => setShowDeleteDialog(true)}>
-                    <Trash2 className="mr-1.5 h-3.5 w-3.5" /> Delete {selectedRows.size}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={cn('h-8 text-xs text-destructive hover:text-destructive', crowded && 'px-2')}
+                    onClick={() => setShowDeleteDialog(true)}
+                    aria-label={`Delete ${selectedRows.size}`}
+                    title={crowded ? 'Delete the selected rows' : undefined}
+                  >
+                    <Trash2 className="mr-1.5 h-3.5 w-3.5" /> {!crowded && 'Delete '}
+                    {selectedRows.size}
                   </Button>
                 )}
               </>
             )}
-            <div className="relative w-56">
+            <div className="relative min-w-24 max-w-56 flex-1">
               <Search className="absolute left-2.5 top-2 h-4 w-4 text-muted-foreground" />
               <Input placeholder="Search rows" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} className="pl-8 h-8 text-xs" />
             </div>
-            <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setFilterDraft({ column: columns[0] ?? '', op: '=', value: '' })} disabled={columns.length === 0}>
-              <Filter className="mr-1.5 h-3.5 w-3.5" /> Filter
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setFilterDraft({ column: columns[0] ?? '', op: '=', value: '' })}
+              disabled={columns.length === 0}
+              aria-label="Filter"
+              title={narrow ? 'Filter' : undefined}
+            >
+              <Filter className={cn('h-3.5 w-3.5', !narrow && 'mr-1.5')} /> {!narrow && 'Filter'}
             </Button>
             {conn.dataFile && onSaveCopy && (
               <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onSaveCopy} title="Write every table to a new SQLite file and open that to edit. The original file is not changed.">
-                <Save className="mr-1.5 h-3.5 w-3.5" /> Save as SQLite database…
+                <Save className="mr-1.5 h-3.5 w-3.5" /> {narrow ? 'Save as…' : 'Save as SQLite database…'}
               </Button>
             )}
             {!readOnly && (
               <>
-                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onImport} title="Import CSV into this table">
+                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onImport} aria-label="Import CSV into this table" title="Import CSV into this table">
                   <Upload className="h-3.5 w-3.5" />
                 </Button>
-                <Button size="sm" className="h-8 text-xs" onClick={() => openInsert()}>
-                  <Plus className="mr-1 h-3.5 w-3.5" /> Insert row
+                <Button size="sm" className="h-8 text-xs" onClick={() => openInsert()} aria-label="Insert row" title={crowded ? 'Insert row' : undefined}>
+                  <Plus className={cn('h-3.5 w-3.5', !crowded && 'mr-1')} /> {!crowded && 'Insert row'}
                 </Button>
               </>
             )}

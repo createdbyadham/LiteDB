@@ -18,6 +18,7 @@ import { loadConfig } from '../../../mcp/src/config';
 import { openDatabase, type Database } from '../../../mcp/src/db';
 import type { RunOptions, RunResponse, StatementResult } from './native';
 import type { DbClient } from './client';
+import { asTheAppReads } from './mysqlAppRows';
 import {
     draftOf,
     newColumn,
@@ -294,7 +295,7 @@ export async function structureChecks(check: Check): Promise<void> {
         const exec: Exec = async (sql) => {
             const [rows, fields] = await conn.query({ sql, rowsAsArray: true });
             const isRows = Array.isArray(rows);
-            return { columns: isRows ? (fields ?? []).map((f) => f.name) : [], rows: isRows ? (rows as unknown[][]) : [], affected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0) };
+            return { columns: isRows ? (fields ?? []).map((f) => f.name) : [], rows: isRows ? asTheAppReads(sql, rows as unknown[][], fields ?? []) : [], affected: isRows ? 0 : Number((rows as { affectedRows?: number }).affectedRows ?? 0) };
         };
         const { MySqlClient } = await import('./mysqlClient');
         class LiveMySql extends MySqlClient {

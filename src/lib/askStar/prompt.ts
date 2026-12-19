@@ -11,7 +11,7 @@ import type { SentCell } from '../privacy/session';
 import type { DatabaseSchema } from '../schemaTypes';
 
 /** Queries Star may run for one question. */
-export const MAX_QUERIES = 5;
+export const MAX_QUERIES = 8;
 /** Rows of each result the model sees. */
 export const MAX_ROWS = 50;
 /** Characters of a result the model sees, rows included; past it rows are cut. */
@@ -49,6 +49,8 @@ export interface PromptOptions {
     protocol: Protocol;
     /** Values leave as stand-ins. */
     masked: boolean;
+    /** Where the names in the question were found, and which are only part of a value (MaskSession.namesNote). */
+    parts?: string | null;
     /** `table.column` whose values never leave, for the model to know not to ask. */
     hidden: string[];
     now: Date;
@@ -62,6 +64,10 @@ export function systemPrompt(schema: DatabaseSchema | null, o: PromptOptions): s
         `A query returns at most ${MAX_ROWS} rows, with the total count when there are more. Let the database do the work: COUNT, SUM, GROUP BY and WHERE rather than reading rows to count them yourself.`,
         'The user sees each query you ran and its rows under your answer, so never repeat the SQL in the answer.',
         'Answer briefly, in plain words: a sentence or two with the numbers you found, then a short list only when it helps.',
+        'A row may stand for something that did not happen or no longer counts. Look at status, void, deleted, test and archive columns and tables, and at what their codes mean, before counting a row as what the user asked about.',
+        'Know what a column holds before you add it up: amounts may be in cents or in more than one currency, and a refund may already be negative.',
+        'When a query is intricate, such as a streak, the latest row per group or several joins, check what it says about one case against the rows of that case before you answer.',
+        'When a search finds nothing, look where else it could be, such as another table that holds people or an archive, before saying it is not there.',
         'Use only the tables and columns in the schema. When a query fails, read the error and try a corrected one.',
     ];
     const reply =
@@ -77,7 +83,7 @@ export function systemPrompt(schema: DatabaseSchema | null, o: PromptOptions): s
   <privacy>
     Personal values in this conversation are replaced with placeholders such as <email_1> or <name_2>, before you see them. Each placeholder always stands for the same real value.
     To filter on one, put it in quotes exactly as written: WHERE email = '<email_1>'. In your answer, write the placeholder as it is: the user sees the real value in its place.
-    Never guess what a placeholder hides, and never make one up.${o.hidden.length ? `\n    These columns are hidden: their values come back as [hidden], and filtering on them tells you nothing: ${o.hidden.join(', ')}.` : ''}
+    Never guess what a placeholder hides, and never make one up.${o.parts ? `\n    ${o.parts}` : ''}${o.hidden.length ? `\n    These columns are hidden: their values come back as [hidden], and filtering on them tells you nothing: ${o.hidden.join(', ')}.` : ''}
   </privacy>`
         : '';
     const context = schema
