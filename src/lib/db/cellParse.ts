@@ -16,21 +16,29 @@ export interface CellColumn {
 }
 
 /**
- * A declared type in lower case, without the values MySQL lists in an ENUM or
- * a SET. Search this for a word and not the type itself: enum('print','web')
- * has an "int" in it, and is no number.
+ * A declared type in lower case, without anything quoted: the values MySQL
+ * lists in an ENUM or a SET, and a name the user gave a type in Postgres.
+ * Search this for a word and not the type itself: enum('print','web') has an
+ * "int" in it, and is no number.
  */
 export function typeWords(type: string): string {
-    return type.toLowerCase().replace(/'[^']*'/g, "''");
+    return type.toLowerCase().replace(/'[^']*'|"[^"]*"/g, "''");
 }
+
+// Whole names only. A Postgres enum can be called maintenance_status or
+// sprint, and neither is an integer for the "int" in it.
+const INTEGER = /\b((u|tiny|small|medium|big|long|huge)*int(eger)?\d*|(small|big)?serial\d*)\b/;
+const NUMBER = /\b(real|float\d*|floating|double|numeric|decimal\d*|(small)?money)\b/;
 
 /** What a column's declared type expects, roughly. Postgres and SQLite spellings both. */
 export function typeFamily(type: string): 'integer' | 'number' | 'boolean' | 'json' | 'text' {
-    const t = typeWords(type);
+    const t = typeWords(type).trim();
+    // Postgres arrays and ranges are typed as their text: {1,2} or [1,5).
+    if (/\[\d*\]$|range$/.test(t)) return 'text';
     if (/^(json|jsonb)\b/.test(t)) return 'json';
-    if (/bool/.test(t)) return 'boolean';
-    if (/int|serial/.test(t) && !/interval|point/.test(t)) return 'integer';
-    if (/real|floa|doub|numeric|decimal|money/.test(t)) return 'number';
+    if (/\bbool(ean)?\b/.test(t)) return 'boolean';
+    if (INTEGER.test(t)) return 'integer';
+    if (NUMBER.test(t)) return 'number';
     return 'text';
 }
 

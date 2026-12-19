@@ -9,7 +9,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
 import { cn } from '@/lib/utils';
-import { typeWords } from '@/lib/db/cellParse';
+import { typeFamily } from '@/lib/db/cellParse';
 import { cellText } from '@/lib/db/sqlLiteral';
 import { defaultCell } from './defaultCell';
 
@@ -60,8 +60,8 @@ const MIN_WIDTH = 64;
 const MAX_WIDTH = 420;
 
 function isNumericType(type?: string): boolean {
-  const words = typeWords(type ?? '');
-  return /int|real|floa|doub|numeric|decimal|money|serial/.test(words) && !/interval|point/.test(words);
+  const family = typeFamily(type ?? '');
+  return family === 'integer' || family === 'number';
 }
 
 /** A starting width from the header and the first rows' text. */

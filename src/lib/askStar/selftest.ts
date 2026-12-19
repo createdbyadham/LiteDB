@@ -199,7 +199,7 @@ export async function askStarChecks(check: Check, equal: Equal): Promise<void> {
     );
     equal(
         "an enum is no date or amount to ask about, whatever its values say",
-        suggestQuestions({ tables: [{ name: 'jobs', columns: [{ name: 'state', type: "enum('updated','new')" }, { name: 'cost_type', type: "enum('print','web')" }] }] } as unknown as Parameters<typeof suggestQuestions>[0], ['jobs']),
+        suggestQuestions({ tables: [{ name: 'jobs', columns: [{ name: 'state', type: "enum('updated','new')" }, { name: 'cost_type', type: "enum('print','web')" }, { name: 'upkeep', type: 'update_status' }, { name: 'price_level', type: 'maintenance_status' }] }] } as unknown as Parameters<typeof suggestQuestions>[0], ['jobs']),
         ['How many rows are in jobs?'],
     );
     equal('with no schema yet, suggestions fall back to the table names', suggestQuestions(null, ['a', 'b']), ['How many rows are in a?', 'Which table has the most rows?']);

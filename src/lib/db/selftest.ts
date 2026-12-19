@@ -133,6 +133,7 @@ import {
 import { askStarChecks } from '../askStar/selftest';
 import { asTheAppReads } from './mysqlAppRows';
 import { mysqlTextChecks } from './mysqlTextChecks';
+import { pgTypeChecks } from './pgTypeChecks';
 import { privacyServerChecks } from './privacyServerChecks';
 
 let failures = 0;
@@ -395,11 +396,19 @@ equal('type families', [typeFamily('character varying(20)'), typeFamily('serial'
 for (const type of ["enum('print','web')", "set('boolean','real')", "ENUM('floating','doubles','numeric','decimal','money','serial')", "enum('it''s an int','json')"]) {
     equal(`${type} holds text, whatever its values say`, [typeFamily(type), parseCellText(col(type), 'web')], ['text', { ok: true, value: 'web' }]);
 }
-equal(
-    'the types around it are read as before',
-    ['tinyint(1) unsigned', 'UNSIGNED BIG INT', 'int8', 'double precision', 'DECIMAL(10,2)', 'bool', 'json', 'point', 'varchar(20)', ''].map(typeFamily),
-    ['integer', 'integer', 'integer', 'number', 'number', 'boolean', 'json', 'text', 'text', 'text'],
-);
+for (const type of ['maintenance_status', 'sprint', '"Print Int"', 'crm.real_estate', 'boolean_like', 'json_kind', 'integer[]', 'INT4[]', 'numeric(10,2)[]', 'boolean[]', 'jsonb[]', 'int8range', 'int4multirange', 'numrange']) {
+    equal(`Postgres ${type} is edited as text`, typeFamily(type), 'text');
+}
+const FAMILIES: Record<string, string[]> = {
+    integer: ['INTEGER', 'INT', 'int2', 'int4', 'int8', 'INT64', 'uint32', 'smallint', 'bigint(20) unsigned', 'mediumint', 'tinyint(1) unsigned', 'int(10) unsigned zerofill', 'UNSIGNED BIG INT', 'LONG INTEGER', 'serial', 'bigserial', 'SMALLSERIAL'],
+    number: ['REAL', 'FLOAT', 'float8', 'FLOATING POINT', 'double', 'double precision', 'DOUBLE UNSIGNED', 'numeric', 'numeric(10,2)', 'DECIMAL(10,2) unsigned', 'money'],
+    boolean: ['bool', 'BOOLEAN'],
+    json: ['json', 'JSONB'],
+    text: ['point', 'interval', 'INTERVAL DAY', 'varchar(20)', 'timestamp with time zone', 'uuid', 'vector(3)', 'BLOB', ''],
+};
+for (const [family, types] of Object.entries(FAMILIES)) {
+    equal(`the types that hold ${family === 'text' ? 'anything else' : family} are still read so`, types.filter((t) => typeFamily(t) !== family), []);
+}
 check('JSON text is recognised for the viewer', JSON.stringify(asJsonDocument('{"a":[1,2]}')) === '{"a":[1,2]}');
 check('plain text is not JSON', asJsonDocument('hello') === undefined && asJsonDocument('{not json}') === undefined);
 
@@ -2530,6 +2539,7 @@ void privacyChecks()
     .then(runnerChecks)
     .then(mysqlClientChecks)
     .then(() => mysqlTextChecks(check, equal))
+    .then(() => pgTypeChecks(check, equal))
     .then(() => structureChecks(check))
     .then(() => sampleGuideChecks(check, equal))
     .catch((error: unknown) => {

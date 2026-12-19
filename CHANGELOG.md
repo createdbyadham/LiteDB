@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Some MySQL and MariaDB `ENUM` and `SET` columns could not be edited.** LiteDB looked for words such as "int" in the whole type, and MySQL lists the allowed values there, so `enum('print','web')` passed for a whole number and every value was refused. The values are now left out when LiteDB works out what a column holds. Such a column is no longer lined up to the right like a number, offered to Ask Star as an amount or a date, or taken for a whole-number key by Undo.
+- **Some Postgres enum, array and range columns could not be edited either.** An enum type whose name has such a word in it, like `maintenance_status`, was taken for a number too. So were `integer[]` and `int8range`, which refused `{1,2,3}` and `[1,5)`. LiteDB now goes by the type's whole name, and arrays and ranges are edited as the text Postgres shows.
 
 ## [2.13.1] - 2026-12-19
 

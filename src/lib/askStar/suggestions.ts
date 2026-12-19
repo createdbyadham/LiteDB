@@ -6,12 +6,15 @@
 //
 // Pure: no I/O.
 
-import { typeWords } from '../db/cellParse';
+import { typeFamily, typeWords } from '../db/cellParse';
 import { columnKind } from '../privacy/columns';
 import type { DatabaseSchema, TableSchema } from '../schemaTypes';
 
 const words = (name: string) => name.replace(/[_-]+/g, ' ').trim();
 const isId = (name: string) => /(^|_)id$/i.test(name);
+
+const isDate = (type: string) => /\b((small)?datetime\d*|date|time(tz)?|timestamp(tz)?)\b/.test(typeWords(type));
+const isAmount = (type: string) => ['integer', 'number'].includes(typeFamily(type)) || /\b(num|number|dec)\b/.test(typeWords(type));
 
 type Kind = 'group' | 'month' | 'top';
 
@@ -23,12 +26,12 @@ function questionFor(kind: Kind, table: TableSchema): string | null {
         return c ? `How many ${t} are there for each ${words(c.name)}?` : null;
     }
     if (kind === 'month') {
-        const c = plain.find((col) => /date|time/.test(typeWords(col.type)) || /(_at|_on|date)$/i.test(col.name));
+        const c = plain.find((col) => isDate(col.type) || /(_at|_on|date)$/i.test(col.name));
         return c ? `How many new ${t} were there each month?` : null;
     }
     const c = plain.find(
         (col) =>
-            /int|real|\bnum|dec|float|double|money/.test(typeWords(col.type)) &&
+            isAmount(col.type) &&
             /price|total|amount|cost|revenue|value|score|rating|stock|quantity|qty|balance|salary|spend/i.test(col.name),
     );
     return c ? `Which ${t} have the highest ${words(c.name)}?` : null;
