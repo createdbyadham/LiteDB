@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.13.1] - 2026-12-19
+
 ### Fixed
 
 - **JSON on MariaDB, and other text with a binary collation, opened as a byte count.** MariaDB keeps every JSON column as text with a `_bin` collation, and any `VARCHAR`, `CHAR`, `TEXT`, `ENUM` or `SET` column on MySQL or MariaDB can have one. The server marks such text as binary, and LiteDB took it for a file: the table view and the SQL editor showed its size in place of the text, and it could not be edited. It is now read as the text it is, in the SQL editor and for agents and Ask Star too, and it can be searched, edited, exported and undone like any other text. MariaDB's `UUID` and `INET6` columns had the same problem and now show their values. `BLOB`, `BINARY` and `VARBINARY` columns still hold bytes, even when those bytes would read as text. As text, these columns are also masked before an AI request like any other: until now Star was told only that a value was binary and how long it was.
@@ -343,6 +345,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.13.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.1
 [2.13.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.0
 [2.12.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.12.0
 [2.11.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.11.2
