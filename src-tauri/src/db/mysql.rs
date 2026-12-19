@@ -1002,6 +1002,45 @@ mod tests {
         .await;
     }
 
+    /// A row whose first value is 16 MB or more starts with the byte that also
+    /// marks the end of a result. sqlx 0.9.1 mixes the two up.
+    #[tokio::test]
+    async fn a_first_value_of_16_mb_does_not_end_the_result() {
+        let Some(options) = live() else {
+            eprintln!("skipped: set EVAL_MYSQL_URL");
+            return;
+        };
+        let pool = MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut conn = pool.acquire().await.unwrap();
+        let id = connection_id(&mut conn).await.unwrap();
+        let ctx = RunCtx {
+            pool: &pool,
+            id,
+            cancelled: &cancelled,
+        };
+        let size = 16 * 1024 * 1024;
+        let statements = [
+            format!("SELECT REPEAT('a', {size}), 'one' UNION ALL SELECT 'small', 'two'"),
+            "SELECT 'next'".to_string(),
+        ];
+        let r = run_statements(&mut conn, &statements, &RunOptions::default(), &ctx).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let rows = &r.results[0].rows;
+        assert_eq!(rows.len(), 2, "both rows arrive");
+        assert_eq!(rows[0][0].as_str().map(str::len), Some(size));
+        assert_eq!(rows[1][1], serde_json::json!("two"));
+        assert_eq!(
+            r.results[1].rows[0][0],
+            serde_json::json!("next"),
+            "nothing is left over for the next statement to read"
+        );
+    }
+
     /// Every MariaDB JSON column is LONGTEXT with a `_bin` collation. The bytes here
     /// are valid UTF-8, so only the column can say which is which.
     #[tokio::test]

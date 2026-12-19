@@ -51,7 +51,15 @@ tauri-plugin-process = "~2.3"
 
 # sqlx-mysql 0.8.6 as published, with one change in src/type_info.rs: text with a
 # `_bin` collation, which is every MariaDB JSON column, is text and not bytes.
-# sqlx 0.9 tells them apart itself. On the move to 0.9, delete vendor/sqlx-mysql
-# and this section, and have `cell` in src/db/mysql.rs ask `<str as Type<MySql>>::compatible`.
+#
+# sqlx 0.9 tells them apart itself, but 0.9.1 loses rows: one whose first value is
+# 16 MB or more starts with 0xFE, and its MySQL driver takes that for the end of the
+# result, with no error (src/connection/executor.rs; 0.8.6 also checks the length).
+# The test a_first_value_of_16_mb_does_not_end_the_result fails on such a version.
+# Once that is fixed, for the move: delete vendor/sqlx-mysql and this section, and
+# - have `cell` in src/db/mysql.rs ask `<str as Type<MySql>>::compatible`, and
+#   read VECTOR as bytes. `name()` still calls _bin text VARBINARY or LONGBLOB.
+# - turn on the `mysql-rsa` feature, or MySQL 8 refuses passwords without TLS.
+# - set `.collation("utf8mb4_unicode_ci")`, which 0.8 sent and 0.9 leaves to the server.
 [patch.crates-io]
 sqlx-mysql = { path = "vendor/sqlx-mysql" }
