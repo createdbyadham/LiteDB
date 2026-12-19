@@ -1,6 +1,6 @@
 [package]
 name = "LiteDB"
-version = "2.13.1"
+version = "2.13.2"
 description = "LiteDB - a desktop client for SQLite, PostgreSQL and MySQL"
 authors = ["Adham Ehab"]
 edition = "2021"
