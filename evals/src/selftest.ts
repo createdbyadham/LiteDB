@@ -1108,6 +1108,20 @@ async function main(): Promise<void> {
             'if these were equal the dialog would warn about the wrong thing',
         );
         check('the preview returns a query plan', (impact.plan ?? '').length > 0);
+        // As an agent's connection answers: EXPLAIN of a write is refused there.
+        const readOnlyRun = (sql: string) => (/^EXPLAIN/.test(sql) ? Promise.reject(new Error('this run is read-only')) : fixture.run(sql));
+        const added: [string, number | null][] = [
+            ["INSERT INTO orders (status) VALUES ('new'), ('(new), (old)')", 2],
+            ['INSERT INTO orders DEFAULT VALUES', 1],
+            ["INSERT INTO orders (status) SELECT status FROM orders WHERE status = 'cancelled' -- again", Number(actual)],
+            ["INSERT INTO orders (status) WITH x AS (SELECT 1 AS n) SELECT 'new' FROM x RETURNING id;", 1],
+            ["INSERT INTO orders (status) VALUES ('new') ON CONFLICT DO NOTHING", null],
+            ["INSERT OR IGNORE INTO orders (status) SELECT status FROM orders", null],
+        ];
+        for (const [sql, want] of added) {
+            const { exactRows, error } = await previewStatement(classifyStatement(sql), 'sqlite', readOnlyRun);
+            check(`an INSERT's rows are counted: ${sql}`, exactRows === want && (want === null || error === null), `${exactRows}, ${error}`);
+        }
         check('the preview reports no error', impact.error === null, impact.error ?? '');
 
         const unboundedImpact = await previewStatement(

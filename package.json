@@ -28,7 +28,7 @@
     "typecheck:evals": "tsc --noEmit -p evals/tsconfig.json",
     "typecheck:mcp": "tsc --noEmit -p mcp/tsconfig.json",
     "mcp": "tsx mcp/src/index.ts",
-    "mcp:build": "esbuild mcp/src/index.ts --bundle --platform=node --target=node22 --format=esm --packages=external --splitting --outdir=mcp/dist --banner:js=\"#!/usr/bin/env node\" && node mcp/scripts/verify-bundle.mjs",
+    "mcp:build": "node -e \"require('node:fs').rmSync('mcp/dist', { recursive: true, force: true })\" && esbuild mcp/src/index.ts --bundle --platform=node --target=node22 --format=esm --external:@modelcontextprotocol/sdk --external:pg --external:zod --external:mysql2 --external:@huggingface/transformers --splitting --outdir=mcp/dist --banner:js=\"#!/usr/bin/env node\" && node mcp/scripts/verify-bundle.mjs",
     "mcp:mcpb": "node mcp/scripts/build-mcpb.mjs",
     "eval:leaderboard": "tsx evals/src/leaderboard.ts",
     "mcp:selftest": "tsx mcp/src/selftest.ts",

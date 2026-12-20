@@ -49,14 +49,17 @@ import {
 import { mysqlConnectionId } from '../../src/lib/connectionId';
 import { mergeLiteDbMcp, temporaryInstall, temporaryInstallWarning } from '../../src/lib/mcpAgentConfig';
 import { CLAUDE_STORE_PACKAGE, windowsClaudeConfigPaths } from '../../src/lib/claudeDesktopMcp';
-import { buildRequest } from './approvalRequest';
+import { buildRequest, type AppAnswer } from './approvalRequest';
 import * as approvals from './approvals';
+import type { PendingApproval } from './approvals';
+import type { DecisionRecord } from './audit';
 import { installFileAudit as installAudit } from './auditFile';
 import { ConfigError, IN_MEMORY_MESSAGE, NO_DATABASE_MESSAGE, defaultAuditPath, loadConfig, type ServerConfig } from './config';
 import { openDatabase, postgresConnectFailure, ReadOnlyServerError, TooManyChangesError, type Database } from './db';
+import { maskingChecks } from './maskingChecks';
 import { renderTable } from './render';
 import { LiveSession, nodeToolContext } from './session';
-import { executeApprovedInput, runApproved, runQuery, type ToolContext } from './tools/query';
+import { executeApprovedInput, reviewAndRun, runApproved, runQuery, type ToolContext } from './tools/query';
 import { describeTable, listTables } from './tools/schema';
 
 let failures = 0;
@@ -1136,6 +1139,38 @@ async function main(): Promise<void> {
         const held = lastUndo();
         await approve("DELETE FROM orders WHERE id = 1");
         check('a row deleted since is not brought back by an older undo', applyUndo(harness.dbPath, held)?.restore === 0 && countRows(harness, 'orders', 'id = 1') === 0);
+
+        // Review and run, for a change Ask Star wrote: the same road in one go, its entries kept by the app.
+        const kept: DecisionRecord[] = [];
+        const shown: PendingApproval[] = [];
+        const logged = auditEntries(harness).length;
+        const review = (sql: string, answer: AppAnswer = 'approved', on = ctx) =>
+            reviewAndRun(
+                {
+                    ...on,
+                    record: async (entry) => void kept.push(entry),
+                    approve: async (approval) => {
+                        shown.push(approval);
+                        return answer;
+                    },
+                },
+                sql,
+            );
+        const matching = countRows(harness, 'orders', 'id >= 2');
+        const ran = await review('UPDATE orders SET total = 7 WHERE id >= 2 RETURNING id');
+        check('a reviewed change runs, and counts the rows RETURNING gave back', ran.status === 'done' && ran.actualRows === matching && matching > 0, JSON.stringify(ran));
+        check('...after the card had its exact count', shown[0]?.estimates[0]?.exactRows === matching);
+        check('...with Undo saved and the entry left to the app', kept.length === 1 && kept[0].decision === 'approved' && !!kept[0].undo?.link && auditEntries(harness).length === logged, JSON.stringify(kept[0]?.undo));
+        const no = await review('DELETE FROM orders', 'declined');
+        check('a no runs nothing', no.status === 'declined' && kept[1]?.decision === 'declined' && countRows(harness, 'orders') > 0);
+        const bad = await review("UPDATE orders SET total = 1 WHERE id = 2; INSERT INTO nowhere VALUES (1)");
+        check('a script that fails part way leaves nothing behind', bad.status === 'failed' && countRows(harness, 'orders', 'id = 2 AND total = 1') === 0, JSON.stringify(bad.status));
+        const cards = shown.length;
+        const readOnly = await review('DELETE FROM orders', 'approved', { ...ctx, config: { ...ctx.config, policy: 'read-only' } });
+        const reads = await review('SELECT 1');
+        check('a read-only connection and a plain read never get as far as the card', readOnly.status === 'refused' && reads.status === 'refused' && shown.length === cards);
+        const loose = await review("UPDATE orders SET total = 8 WHERE id = 2", 'approved', { ...ctx, config: { ...ctx.config, policy: 'unrestricted', directWrites: { maxRows: 100 } } });
+        check('the card comes up whatever the connection lets agents do alone', loose.status === 'done' && shown.length === cards + 1);
     } finally {
         await db.close();
         rmSync(harness.dir, { recursive: true, force: true });
@@ -1693,6 +1728,7 @@ async function main(): Promise<void> {
         'the vector summary must not swallow JSON stored as text',
     );
 
+    await maskingChecks(check);
     await embeddingChecks();
     await mysqlChecks();
     await mysqlHandoffChecks();

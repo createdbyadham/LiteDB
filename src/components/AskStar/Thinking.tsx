@@ -6,7 +6,7 @@
 // own words.
 
 import { useEffect, useState } from 'react';
-import { AlertCircle, Ban, Check } from 'lucide-react';
+import { AlertCircle, PencilLine, Check } from 'lucide-react';
 import type { AskProgress, AskStep } from '@/lib/askStar/loop';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import { cn } from '@/lib/utils';
@@ -55,11 +55,11 @@ function label(progress: AskProgress | undefined, seed: string, turn: number): s
 function Done({ step, dialect }: { step: AskStep; dialect?: SqlDialect }) {
     const icon =
         step.status === 'ok' ? <Check className="h-3 w-3 text-muted-foreground" />
-        : step.status === 'write' ? <Ban className="h-3 w-3 text-key" />
+        : step.status === 'write' ? <PencilLine className="h-3 w-3 text-key" />
         : <AlertCircle className="h-3 w-3 text-destructive" />;
     const result =
         step.status === 'ok' ? rowsWord(step.total ?? step.rows?.length ?? 0)
-        : step.status === 'write' ? 'not run'
+        : step.status === 'write' ? 'for you to review'
         : 'failed';
     return (
         <li className="flex items-center gap-2 duration-300 animate-in fade-in slide-in-from-bottom-1">

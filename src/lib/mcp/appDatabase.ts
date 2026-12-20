@@ -11,6 +11,7 @@
 // Postgres runs on the app's pool, never on the editor's session, with every
 // read in a READ ONLY transaction that is rolled back (src-tauri/src/db).
 
+import type { SqlDialect } from '@/lib/schemaTypes';
 import { mysqlNotAtomic } from '@/lib/sqlClassifier';
 import {
     MySqlCatalog,
@@ -18,6 +19,7 @@ import {
     ReadOnlyServerError,
     SqliteCatalog,
     TooManyChangesError,
+    type Database,
     type QueryResult,
     type WriteAllOptions,
 } from '../../../mcp/src/catalog';
@@ -237,4 +239,13 @@ export class AppMySqlDatabase extends MySqlCatalog {
     async release(): Promise<void> {}
 
     async close(): Promise<void> {}
+}
+
+/** The database behind an open connection, for statements a model wrote. `path`: the SQLite file. */
+export function databaseForModel(conn: { id: string; dialect: SqlDialect; path?: string | null; dataFile?: boolean }, writable: boolean): Database {
+    if (conn.dataFile) return new AppFileDatabase(conn.id);
+    if (conn.dialect === 'mysql') return new AppMySqlDatabase(conn.id, writable);
+    if (conn.dialect === 'postgres') return new AppPostgresDatabase(conn.id, writable);
+    if (!conn.path) throw new Error('This SQLite database has no file to open.');
+    return new AppSqliteDatabase(conn.path, writable);
 }

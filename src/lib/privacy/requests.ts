@@ -17,7 +17,7 @@ import {
 } from '../promptBuilder';
 import type { InlinePrompt } from '../inlineSuggest';
 import type { DatabaseSchema } from '../schemaTypes';
-import { maskProse, maskQuestion, maskSchemaSamples, maskSql, withMaskNote, type MaskContext, type MaskSession } from './session';
+import { maskError, maskProse, maskQuestion, maskSchemaSamples, maskSql, withMaskNote, type MaskContext, type MaskSession } from './session';
 
 export interface Masker {
     session: MaskSession;
@@ -25,6 +25,8 @@ export interface Masker {
 }
 
 const prose = (m: Masker | null, text: string) => (m ? maskProse(text, m.session, m.ctx) : Promise.resolve(text));
+/** A database's error about `statement`. */
+const failure = (m: Masker | null, text: string, statement: string) => (m ? maskError(text, m.session, m.ctx, statement) : Promise.resolve(text));
 const sql = (m: Masker | null, text: string) => (m ? maskSql(text, m.session, m.ctx) : Promise.resolve(text));
 const noted = (m: Masker | null, messages: ChatMessage[]) => (m ? withMaskNote(messages, m.session) : messages);
 /** Sample values travel in the schema of every request that has one: masked or dropped in all of them. */
@@ -39,17 +41,17 @@ export async function textToSqlMessages(m: Masker | null, prompt: string, schema
 
 /** A model's SQL that failed to compile, sent back with the database's error. `modelSql` is as the model wrote it, stand-ins and all. */
 export async function repairMessages(m: Masker | null, previous: ChatMessage[], modelSql: string, error: string): Promise<ChatMessage[]> {
-    return buildRepairMessages(previous, modelSql, await prose(m, error));
+    return buildRepairMessages(previous, modelSql, await failure(m, error, modelSql));
 }
 
 export async function explainErrorMessages(m: Masker | null, statement: string, error: string, schema: DatabaseSchema | null): Promise<ChatMessage[]> {
     const masked = await sql(m, statement);
-    return noted(m, buildExplainErrorMessages(masked, await prose(m, error), await samples(m, schema)));
+    return noted(m, buildExplainErrorMessages(masked, await failure(m, error, statement), await samples(m, schema)));
 }
 
 export async function fixQueryMessages(m: Masker | null, statement: string, error: string, schema: DatabaseSchema | null): Promise<ChatMessage[]> {
     const masked = await sql(m, statement);
-    return noted(m, buildFixQueryMessages(masked, await prose(m, error), await samples(m, schema)));
+    return noted(m, buildFixQueryMessages(masked, await failure(m, error, statement), await samples(m, schema)));
 }
 
 export async function explainQueryMessages(m: Masker | null, statement: string, plan: string | null, schema: DatabaseSchema | null): Promise<ChatMessage[]> {

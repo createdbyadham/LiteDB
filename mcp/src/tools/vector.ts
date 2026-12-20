@@ -189,6 +189,10 @@ export async function semanticSearch(
     if (args.text && args.rowId) {
         return { text: 'Give `text` or `row_id`, not both.', isError: true };
     }
+    // A placeholder for a personal value stands for it here too.
+    const asked = args.text ?? args.rowId ?? '';
+    const real = ctx.mask?.textFromAgent(asked) ?? { text: asked };
+    if ('refused' in real) return { text: real.refused, isError: true };
 
     const table = await ctx.db.resolveTable(args.table);
     const vectorColumns = await findVectorColumns(ctx.db);
@@ -217,7 +221,7 @@ export async function semanticSearch(
 
     if (args.text) {
         const { vector, dims } = await embed(
-            args.text,
+            real.text,
             ctx.config.embeddingModelId,
             ctx.config.modelCachePath,
         );
@@ -253,7 +257,7 @@ export async function semanticSearch(
             };
         }
         const quotedKey = ctx.db.quote(primaryKey.name);
-        const id = literal(String(args.rowId));
+        const id = literal(real.text);
         const distance = `t.${quotedVector} ${args.metric} source.${quotedVector}`;
         const { order, similarity } = expressions(args.metric, distance);
         sql =
@@ -298,12 +302,13 @@ export async function semanticSearch(
         };
     }
 
+    const rows = ctx.mask ? await ctx.mask.rows(sql, result, ctx.config.maxRows) : result.rows;
     return {
         text: [
             `${pluralRows(result.rows.length)} for ${describedQuery}, ` +
                 `ranked by ${METRIC_LABEL[args.metric]}.`,
             '',
-            renderTable(result.columns, result.rows, { maxRows: ctx.config.maxRows }),
+            renderTable(result.columns, rows, { maxRows: ctx.config.maxRows, total: result.rows.length }),
             '',
             'Higher `similarity` is closer. Vector columns are summarised as their ' +
                 'length rather than printed.',

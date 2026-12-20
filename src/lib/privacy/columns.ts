@@ -74,6 +74,51 @@ export function levelAcross(column: string, tables: string[], choiceOf: (table: 
     return strictest === 'auto' && levels.includes('show') ? 'show' : strictest;
 }
 
+/** Which columns to mask on one connection, as plain data. */
+export interface MaskRules {
+    /** The rules for column names, and the look at each value. Off: only the columns the user chose. */
+    auto: boolean;
+    /** The user's choices, by `table.column` in lower case. */
+    columns: Record<string, ColumnChoice>;
+}
+
+/** What to mask for agents on one connection: it travels to litedb-mcp in the handoff file. */
+export interface Masking extends MaskRules {
+    /** Look for names in free text too, where the name model can run. */
+    names: boolean;
+}
+
+/** Whether there is anything to mask at all: the rules are on, or a column was chosen. */
+export function masksAnything(masking: Masking): boolean {
+    return masking.auto || Object.values(masking.columns).some((choice) => choice !== 'show');
+}
+
+/** The engines' own tables that keep samples of other tables' values, and the columns they keep them in. */
+const STATISTICS_TABLE = /(^|\.)(pg_stats(_ext(_exprs)?)?|pg_statistic(_ext_data)?|sqlite_stat[34]|column_statistics|column_stats)$/i;
+const STATISTICS_VALUES = /^(most_common_(vals|base_freqs|elems)|histogram_bounds|range_bounds_histogram|stavalues\d|stxd(mcv|expr)|sample|histogram|min_value|max_value)$/i;
+
+/** The strictest choice that conceals a column of this name in any table. */
+function concealedAnywhere(rules: MaskRules, column: string): ColumnChoice | undefined {
+    const end = `.${column.toLowerCase()}`;
+    const chosen = Object.entries(rules.columns).filter(([key, choice]) => choice !== 'show' && key.endsWith(end));
+    return chosen.length ? (chosen.some(([, choice]) => choice === 'hide') ? 'hide' : 'mask') : undefined;
+}
+
+/**
+ * The level of a column under `rules`, when it may come from any of `tables`.
+ * `isTable` says which of them are known to be tables. A view shows columns of
+ * tables it does not name, so unless the user chose for the view itself, what
+ * they chose for a column of that name in any table counts.
+ */
+export function levelBy(rules: MaskRules, column: string, tables: string[], isTable: (table: string) => boolean = () => true): ColumnLevel {
+    if (STATISTICS_VALUES.test(column) && tables.some((t) => STATISTICS_TABLE.test(t))) return 'hide';
+    const choiceOf = (table: string, name: string): ColumnChoice | undefined =>
+        rules.columns[`${table}.${name}`.toLowerCase()] ?? (isTable(table) ? undefined : concealedAnywhere(rules, name));
+    if (rules.auto) return levelAcross(column, tables, choiceOf);
+    const chosen = tables.map((t) => choiceOf(t, column)).filter((c): c is ColumnChoice => c !== undefined);
+    return chosen.length ? chosen.reduce<ColumnLevel>(stricter, 'show') : 'show';
+}
+
 /**
  * The user's choice wins; otherwise a column the rules recognise is masked,
  * and one that holds secrets (passwords, hashes, tokens, keys) is hidden: a

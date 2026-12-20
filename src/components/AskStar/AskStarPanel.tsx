@@ -1,6 +1,7 @@
 // Ask Star: a chat beside the editors that answers questions about the open
 // database in words, with the queries it ran and their rows under each
-// answer. It only reads. Before a hosted provider sees anything from a
+// answer. It only reads: a change it writes waits under the answer until the
+// user reviews it and runs it. Before a hosted provider sees anything from a
 // connection it asks once, it is off on a connection tagged production, and
 // with masking on personal values leave as stand-ins (src/lib/askStar).
 
@@ -9,13 +10,17 @@ import { AlertCircle, ArrowRight, ArrowUp, ChevronRight, EyeOff, Laptop, Message
 import { Button } from '@/components/ui/button';
 import { aiService } from '@/lib/aiService';
 import type { TextToSqlReadiness } from '@/lib/aiReadiness';
-import { askQuestion, clearChat, stopChat, useChat, type ChatEntry } from '@/lib/askStar/chat';
+import { changeKey, leftOut, whyReadOnly } from '@/lib/askStar/changes';
+import { chartFor } from '@/lib/askStar/chart';
+import { askQuestion, clearChat, reviewChange, stopChat, useChat, type ChatEntry } from '@/lib/askStar/chat';
 import { giveConsent, useConsent } from '@/lib/askStar/consent';
 import { MAX_ROWS } from '@/lib/askStar/prompt';
 import { suggestQuestions } from '@/lib/askStar/suggestions';
 import { emitAppCommand } from '@/lib/commands';
 import { visibleTables, type OpenConnection } from '@/lib/db/connections';
 import { mascot, useMascot } from '@/lib/mascot';
+import { policyFor } from '@/lib/queryGate';
+import { requestUndo } from '@/lib/undoEvents';
 import { cn } from '@/lib/utils';
 import { MaskedNote } from '../SqlEditor/MaskedNote';
 import { checkedInFull } from '@/lib/privacy/policy';
@@ -23,6 +28,7 @@ import { AnswerText } from './AnswerText';
 import { SentDetail } from './SentView';
 import { StarGlyph } from './StarGlyph';
 import { StepSummary, Steps } from './StepList';
+import type { ChangeControls } from './SuggestedSql';
 import { Thinking } from './Thinking';
 
 /** The provider as Settings has it now, read again whenever Settings saves. */
@@ -47,6 +53,19 @@ function useProvider() {
         };
     }, []);
     return { ...provider, missing: readiness?.status === 'missing' ? readiness : null };
+}
+
+/** Why changes cannot run on this connection, as its mode is now. */
+function useReadOnly(conn: OpenConnection): string | null {
+    const read = useCallback(() => whyReadOnly(conn.dataFile, policyFor(conn.id)), [conn.dataFile, conn.id]);
+    const [why, setWhy] = useState(read);
+    useEffect(() => {
+        const check = () => setWhy(read());
+        check();
+        window.addEventListener('sqlPolicyChanged', check);
+        return () => window.removeEventListener('sqlPolicyChanged', check);
+    }, [read]);
+    return why;
 }
 
 function PrivacyChip({ masked, local, name }: { masked: boolean; local: boolean; name: string }) {
@@ -77,7 +96,7 @@ function Toggle({ open, onClick, title, children }: { open: boolean; onClick: ()
         <button
             type="button"
             className={cn(
-                'flex items-center gap-1 rounded text-xs transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                'flex items-center gap-1 whitespace-nowrap rounded text-xs transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 open ? 'text-foreground' : 'text-muted-foreground',
             )}
             onClick={onClick}
@@ -93,18 +112,29 @@ function Toggle({ open, onClick, title, children }: { open: boolean; onClick: ()
 /** An answer counts as new for the moment after it arrives: it comes in a block at a time then, not when the panel opens again. */
 const FRESH_MS = 1500;
 
-function Entry({ entry, dialect, onOpenSql, onRetry }: { entry: ChatEntry; dialect: OpenConnection['dialect']; onOpenSql: (sql: string) => void; onRetry?: () => void }) {
+function Entry({ entry, conn, readOnly, onOpenSql, onRetry }: { entry: ChatEntry; conn: OpenConnection; readOnly: string | null; onOpenSql: (sql: string) => void; onRetry?: () => void }) {
+    const { dialect } = conn;
     const [open, setOpen] = useState<'steps' | 'sent' | null>(null);
     const running = entry.status === 'running';
     const toggle = (what: 'steps' | 'sent') => setOpen((v) => (v === what ? null : what));
     const masked = entry.masking?.masked ?? 0;
     const took = entry.endedAt ? Math.max(1, Math.round((entry.endedAt - entry.startedAt) / 1000)) : null;
+    const proposed = useMemo(() => leftOut(entry.answer ?? '', entry.steps.filter((s) => s.status === 'write').map((s) => s.sql)), [entry.answer, entry.steps]);
+    const chart = useMemo(() => (entry.status === 'done' ? chartFor(entry.steps, entry.answer ?? '') : null), [entry.status, entry.steps, entry.answer]);
+    const changes: ChangeControls = {
+        readOnly,
+        stateOf: (sql) => entry.changes?.[changeKey(sql)],
+        review: (sql) => void reviewChange(conn, entry.id, sql),
+        undo: requestUndo,
+    };
     const fresh = entry.endedAt !== undefined && Date.now() - entry.endedAt < FRESH_MS;
     return (
         <section className="space-y-2.5">
             <div className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-muted px-3 py-1.5 text-sm leading-6 [overflow-wrap:anywhere]">{entry.question}</div>
             {running && <Thinking id={entry.id} startedAt={entry.startedAt} progress={entry.progress} steps={entry.steps} dialect={dialect} />}
-            {entry.answer && <AnswerText text={entry.answer} onOpenSql={onOpenSql} dialect={dialect} fresh={fresh} />}
+            {!running && (entry.answer || proposed.length > 0) && (
+                <AnswerText text={entry.answer ?? ''} chart={chart} proposed={proposed} changes={changes} onOpenSql={onOpenSql} dialect={dialect} fresh={fresh} />
+            )}
             {entry.status === 'failed' && (
                 <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-xs leading-5 text-destructive">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -119,7 +149,7 @@ function Entry({ entry, dialect, onOpenSql, onRetry }: { entry: ChatEntry; diale
             )}
             {entry.status === 'stopped' && <p className="text-xs text-muted-foreground">Stopped.</p>}
             {!running && (entry.steps.length > 0 || entry.sent) && (
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     {entry.steps.length > 0 && (
                         <Toggle open={open === 'steps'} onClick={() => toggle('steps')}>
                             <StepSummary steps={entry.steps} />
@@ -170,7 +200,7 @@ function Suggestions({ conn, onPick, disabled }: { conn: OpenConnection; onPick:
             <StarGlyph size={22} className="text-foreground" />
             <p className="mt-3 text-sm font-medium">Ask about the data in {conn.name}</p>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                Star runs read-only queries and answers in words. Under each answer are the queries it ran and their rows, so you can check it.
+                Star runs read-only queries and answers in words, with the queries and their rows under each answer so you can check it. Ask for a change and it writes the statement for you to review and run.
             </p>
             {questions.length > 0 && (
                 <div className="mt-5 space-y-1.5">
@@ -202,6 +232,7 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
     const input = useRef<HTMLTextAreaElement>(null);
     const scroller = useRef<HTMLDivElement>(null);
 
+    const readOnly = useReadOnly(conn);
     const blocked = conn.production;
     const needsConsent = !provider.local && !consented;
     const ready = !blocked && !provider.missing && !needsConsent;
@@ -289,7 +320,8 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
                             <Entry
                                 key={entry.id}
                                 entry={entry}
-                                dialect={conn.dialect}
+                                conn={conn}
+                                readOnly={readOnly}
                                 onOpenSql={openSql}
                                 onRetry={i === chat.entries.length - 1 && !chat.busy && ready ? () => send(entry.question) : undefined}
                             />
@@ -353,7 +385,7 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
                                 </Button>
                             )}
                         </div>
-                        <p className={cn('mt-1.5 text-[11px] text-muted-foreground')}>Reads only · up to {MAX_ROWS} rows per query</p>
+                        <p className={cn('mt-1.5 text-[11px] text-muted-foreground')}>Star only reads · up to {MAX_ROWS} rows per query</p>
                     </form>
                 )}
             </footer>

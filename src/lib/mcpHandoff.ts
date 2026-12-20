@@ -18,6 +18,7 @@
 // Cleared on disconnect *and* when the window closes, so quitting the app
 // does not leave the last database (and its password) advertised to an agent.
 
+import { COLUMN_CHOICES, masksAnything, type ColumnChoice, type Masking } from './privacy/columns';
 import type { SqlDialect } from './schemaTypes';
 import type { SafetyPolicy } from './sqlPolicy';
 
@@ -76,7 +77,17 @@ export interface McpHandoff {
      * server then refuses with a way forward instead of failing to sign in.
      */
     passwordWithheld?: true;
+    /** Personal data the server masks before an agent sees it. Absent: values go as they are. */
+    masking?: Masking;
 }
+
+/**
+ * What the file has for a policy when there is something to mask. Servers
+ * before 0.4.0 would pass every value on, and they all stop at a policy they
+ * do not know, repeating it: so this is what they say. Later ones read the
+ * policy from `maskedPolicy`.
+ */
+export const MASKED_POLICY = 'masks personal data from agents, which needs litedb-mcp 0.4.0 or later, or the LiteDB --mcp command';
 
 /** The switch in Settings → Agents that puts the password in the handoff. */
 export const SHARE_PASSWORD_SETTING = 'Let litedb-mcp sign in to Postgres and MySQL';
@@ -118,7 +129,8 @@ export function mcpPolicyFromApp(policy: SafetyPolicy): Exclude<SafetyPolicy, 'y
 }
 
 export function serializeHandoff(handoff: McpHandoff): string {
-    return `${JSON.stringify(handoff, null, 2)}\n`;
+    const written = handoff.masking ? { ...handoff, policy: MASKED_POLICY, maskedPolicy: handoff.policy } : handoff;
+    return `${JSON.stringify(written, null, 2)}\n`;
 }
 
 function asString(value: unknown, field: string): string {
@@ -138,6 +150,19 @@ function asPolicy(value: unknown): SafetyPolicy {
         return value;
     }
     throw new HandoffError(`Handoff policy is not recognised (got ${JSON.stringify(value)}).`);
+}
+
+/** What to mask. Refused when it cannot be read: passing values on because of a damaged file is the wrong way to fail. */
+function asMasking(value: unknown): Masking {
+    const raw = value as Partial<Record<keyof Masking, unknown>> | null | undefined;
+    const columns = raw?.columns;
+    const readable =
+        typeof raw?.auto === 'boolean' &&
+        !!columns &&
+        typeof columns === 'object' &&
+        Object.values(columns).every((choice) => COLUMN_CHOICES.includes(choice as ColumnChoice));
+    if (!readable) throw new HandoffError('The LiteDB handoff file does not say what to mask. Reconnect in the app to rewrite it.');
+    return { auto: raw.auto as boolean, names: raw.names !== false, columns: columns as Record<string, ColumnChoice> };
 }
 
 function asServer(value: unknown, dialect: 'postgres' | 'mysql'): HandoffServer {
@@ -193,13 +218,15 @@ export function parseHandoff(contents: string): McpHandoff {
         throw new HandoffError('The LiteDB handoff file has no dialect. Reconnect in the app.');
     }
 
+    const masked = raw.policy === MASKED_POLICY || raw.masking !== undefined;
     const handoff: McpHandoff = {
         version: HANDOFF_VERSION,
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
         connectionId: asString(raw.connectionId, 'connectionId'),
         label: asString(raw.label, 'label'),
         dialect,
-        policy: asPolicy(raw.policy),
+        policy: asPolicy(masked ? raw.maskedPolicy : raw.policy),
+        ...(masked ? { masking: asMasking(raw.masking) } : {}),
         ...(raw.production === true ? { production: true } : {}),
         ...(raw.approveInApp === true ? { approveInApp: true } : {}),
         ...directWritesFrom(raw.directWrites, raw.production === true),
@@ -409,6 +436,7 @@ export interface HandoffOptions {
     directWrites?: { maxRows: number } | null;
     /** Write the Postgres or MySQL password for the npm server. Off unless asked for. */
     sharePassword?: boolean;
+    masking?: Masking;
 }
 
 /** What the handoff says about `connection`. */
@@ -435,6 +463,7 @@ export function buildHandoff(
         ...(options.approveInApp ? { approveInApp: true } : {}),
         ...(options.directWrites && !connection.production ? { directWrites: options.directWrites } : {}),
         ...(withheld ? { passwordWithheld: true as const } : {}),
+        ...(options.masking && masksAnything(options.masking) ? { masking: options.masking } : {}),
     };
 }
 

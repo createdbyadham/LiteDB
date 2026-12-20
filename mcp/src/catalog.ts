@@ -96,6 +96,8 @@ export interface Database {
     writeAll(sqls: string[], options?: WriteAllOptions): Promise<QueryResult[]>;
     /** Every base table, ordered by name. */
     tableNames(): Promise<string[]>;
+    /** The schema whose tables are listed by their bare name. Null until they have been listed, or when there is none. */
+    readonly defaultSchema: string | null;
     /**
      * Resolve a caller-supplied name against the real tables.
      *
@@ -206,6 +208,7 @@ export async function inTransaction(
 /** SQLite's catalog, over whatever runs the SQL. */
 export abstract class SqliteCatalog implements Database {
     readonly dialect: SqlDialect = 'sqlite';
+    readonly defaultSchema = 'main';
     protected tables: { names: string[]; at: number } | null = null;
 
     abstract read(sql: string): Promise<QueryResult>;
@@ -289,6 +292,7 @@ export abstract class SqliteCatalog implements Database {
 /** Postgres's catalog, over whatever runs the SQL. */
 export abstract class PostgresCatalog implements Database {
     readonly dialect: SqlDialect = 'postgres';
+    defaultSchema: string | null = null;
     protected tables: { names: string[]; at: number } | null = null;
     /** Where each listed name lives. Same naming as the app's sidebar. */
     protected locations = new Map<string, { schema: string; table: string }>();
@@ -313,7 +317,7 @@ export abstract class PostgresCatalog implements Database {
         const now = Date.now();
         if (this.tables && now - this.tables.at < TABLE_CACHE_MS) return this.tables.names;
         const { rows } = await this.read(
-            `SELECT n.nspname, c.relname, n.nspname = current_schema() AS in_default
+            `SELECT n.nspname, c.relname, n.nspname = current_schema() AS in_default, current_schema()
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -323,6 +327,7 @@ export abstract class PostgresCatalog implements Database {
              ORDER BY n.nspname = current_schema() DESC, n.nspname, c.relname`,
         );
         this.locations.clear();
+        if (rows.length) this.defaultSchema = typeof rows[0][3] === 'string' ? rows[0][3] : null;
         const names = rows.map((r) => {
             const schema = String(r[0]);
             const table = String(r[1]);
@@ -459,6 +464,7 @@ const MYSQL_SYSTEM_SCHEMAS = "('mysql', 'information_schema', 'performance_schem
  */
 export abstract class MySqlCatalog implements Database {
     readonly dialect: SqlDialect = 'mysql';
+    defaultSchema: string | null = null;
     protected tables: { names: string[]; at: number } | null = null;
     protected locations = new Map<string, { schema: string; table: string }>();
 
@@ -478,12 +484,13 @@ export abstract class MySqlCatalog implements Database {
         const now = Date.now();
         if (this.tables && now - this.tables.at < TABLE_CACHE_MS) return this.tables.names;
         const { rows } = await this.read(
-            `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_SCHEMA = DATABASE() AS in_default
+            `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_SCHEMA = DATABASE() AS in_default, DATABASE()
              FROM information_schema.TABLES
              WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ${MYSQL_SYSTEM_SCHEMAS}
              ORDER BY in_default DESC, TABLE_SCHEMA, TABLE_NAME`,
         );
         this.locations.clear();
+        if (rows.length) this.defaultSchema = typeof rows[0][3] === 'string' ? rows[0][3] : null;
         const names = rows.map((r) => {
             const schema = String(r[0]);
             const table = String(r[1]);

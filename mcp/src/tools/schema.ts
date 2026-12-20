@@ -127,10 +127,11 @@ export async function describeTable(
         };
         // Sampled through the read connection, so this tool cannot see
         // anything a plain SELECT through this server could not.
-        const enriched = await attachSampleValues(
+        const sampled = await attachSampleValues(
             schema,
             async (sql) => (await ctx.db.read(sql)).rows,
         );
+        const enriched = ctx.mask ? await ctx.mask.samples(sampled) : sampled;
         for (const column of enriched.tables[0]?.columns ?? []) {
             if (column.sampleValues?.length) samples[column.name] = column.sampleValues;
         }
@@ -141,11 +142,13 @@ export async function describeTable(
         const flags: string[] = [];
         if (c.isPrimaryKey) flags.push('PRIMARY KEY');
         if (c.isNotNull) flags.push('NOT NULL');
-        if (c.defaultValue !== null) flags.push(`DEFAULT ${c.defaultValue}`);
+        const masked = ctx.mask?.columnNote(resolved, c.name) ?? null;
+        if (c.defaultValue !== null && !masked) flags.push(`DEFAULT ${c.defaultValue}`);
         const fk = fkByColumn.get(c.name);
         if (fk) flags.push(`-> ${fk.referencesTable}.${fk.referencesColumn}`);
         const sample = samples[c.name];
         if (sample) flags.push(`values: ${sample.join(', ')}`);
+        if (masked) flags.push(masked);
         return `  ${c.name} ${c.type}${flags.length ? `  [${flags.join('; ')}]` : ''}`;
     });
 

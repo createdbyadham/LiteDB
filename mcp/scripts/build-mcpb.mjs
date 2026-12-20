@@ -41,7 +41,8 @@ await build({
     format: 'cjs',
     // Optional: 490 MB of ONNX runtime, and a native driver pg does not need.
     external: ['@huggingface/transformers', 'pg-native'],
-    define: { 'import.meta.env': 'undefined' },
+    // The second is for a Web Worker, which Node never starts.
+    define: { 'import.meta.env': 'undefined', 'import.meta.url': '""' },
     logLevel: 'warning',
 });
 copyFileSync(join(ROOT, 'packaging/mcpb/manifest.json'), join(OUT, 'manifest.json'));

@@ -26,6 +26,7 @@ import {
     parseHandoff,
     postgresTarget,
 } from '../../src/lib/mcpHandoff';
+import type { Masking } from '../../src/lib/privacy/columns';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { SafetyPolicy } from '../../src/lib/sqlPolicy';
 import { DEFAULT_APPROVAL_WAIT_MS, type ToolConfig } from './toolConfig';
@@ -159,6 +160,14 @@ function parsePolicy(raw: string | undefined): SafetyPolicy | null {
     return value as SafetyPolicy;
 }
 
+/** LITEDB_MASK=on, or true from the Claude Desktop extension, masks by what columns are called and what values look like. */
+function parseMask(raw: string | undefined): Masking | null {
+    const value = raw?.trim().toLowerCase();
+    if (!value || value === 'off' || value === 'false') return null;
+    if (value === 'on' || value === 'true') return { auto: true, names: true, columns: {} };
+    throw new ConfigError(`LITEDB_MASK must be on or off (got "${raw}").`);
+}
+
 function parseMaxRows(raw: string | undefined): number {
     if (!raw) return 200;
     const value = Number(raw);
@@ -232,9 +241,10 @@ function fromEnv(
     dialect: SqlDialect,
     target: string,
     connectionId: string,
-    shared: Omit<ServerConfig, 'dialect' | 'target' | 'connectionId' | 'source' | 'policy'> & {
+    shared: Omit<ServerConfig, 'dialect' | 'target' | 'connectionId' | 'source' | 'policy' | 'masking'> & {
         policy: SafetyPolicy | null;
     },
+    masking: Masking | null,
 ): ServerConfig {
     return {
         dialect,
@@ -246,6 +256,7 @@ function fromEnv(
         embeddingModelId: shared.embeddingModelId,
         modelCachePath: shared.modelCachePath,
         source: 'env',
+        masking,
     };
 }
 
@@ -272,15 +283,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         approvalWaitMs: parseApprovalWait(env.LITEDB_APPROVAL_WAIT_MS),
     };
 
+    // Mostly for a database given here, which has no app to say what is private in it.
+    const masking = parseMask(given(env.LITEDB_MASK));
+
     if (databaseUrl && /^(mysql|mariadb):\/\//i.test(databaseUrl)) {
         const url = databaseUrl.replace(/^mariadb:/i, 'mysql:');
-        return fromEnv('mysql', url, describeMySql(url), shared);
+        return fromEnv('mysql', url, describeMySql(url), shared, masking);
     }
     if (databaseUrl) {
-        return fromEnv('postgres', databaseUrl, describePostgres(databaseUrl), shared);
+        return fromEnv('postgres', databaseUrl, describePostgres(databaseUrl), shared, masking);
     }
     if (sqlitePath) {
-        return fromEnv('sqlite', sqlitePath, sqliteConnectionId(sqlitePath), shared);
+        return fromEnv('sqlite', sqlitePath, sqliteConnectionId(sqlitePath), shared, masking);
     }
 
     const handoffPath = env.LITEDB_HANDOFF_PATH?.trim() || defaultHandoffPath(env);
@@ -296,6 +310,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         // What the app allows agents to do without asking. Never for a
         // production connection; parseHandoff drops it there too.
         directWrites: handoff.production ? null : (handoff.directWrites ?? null),
+        label: handoff.label,
+        // Asked for here, it is on whatever the app's own switch says.
+        masking: masking ? { ...masking, ...handoff.masking, auto: true } : (handoff.masking ?? null),
     };
 
     if (handoff.dialect === 'sqlite') {

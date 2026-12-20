@@ -20,7 +20,9 @@ import {
 } from './auditLog';
 import { approveInAppEnabled, sharePasswordFor } from './agentApprovals';
 import { DIRECT_WRITES_CHANGED, directWritesFor } from './agentDirectWrites';
+import { AGENT_MASKING_CHANGED, agentMaskingFor } from './agentMasking';
 import { clearHandoff, writeActiveHandoff, type HandoffServer } from './mcpHandoff';
+import { COLUMN_CHOICES_CHANGED } from './privacy/choices';
 import type { SqlDialect } from './schemaTypes';
 import type { StatementClassification } from './sqlClassifier';
 import { DEFAULT_POLICY, FILE_COPY_EDIT_HINT, type Provenance, type SafetyPolicy } from './sqlPolicy';
@@ -134,6 +136,7 @@ function advertise(connection: ActiveConnection, policy: SafetyPolicy): void {
         approveInApp: approveInAppEnabled(),
         directWrites: directWritesFor(connection.id, connection.production),
         sharePassword: sharePasswordFor(connection.dialect),
+        masking: agentMaskingFor(connection.id, connection.production),
     });
 }
 
@@ -156,8 +159,10 @@ if (typeof window !== 'undefined') {
     const readvertise = () => {
         if (active) advertise(active, policyFor(active.id));
     };
-    window.addEventListener('agentApprovalSettingChanged', readvertise);
-    window.addEventListener(DIRECT_WRITES_CHANGED, readvertise);
+    // The last is for "Find names in free text".
+    for (const event of ['agentApprovalSettingChanged', DIRECT_WRITES_CHANGED, AGENT_MASKING_CHANGED, COLUMN_CHOICES_CHANGED, 'aiSettingsChanged']) {
+        window.addEventListener(event, readvertise);
+    }
 }
 
 export function clearActiveConnection(): void {
@@ -307,9 +312,11 @@ export function isOwnAuditEntry(id: string): boolean {
  * searches the log for later, "when did something delete from orders" is a
  * question about a statement.
  */
-export async function recordDecision(record: DecisionRecord): Promise<void> {
+/** Resolves to the entries it wrote, one per statement. */
+export async function recordDecision(record: DecisionRecord): Promise<AuditEntry[]> {
     const connection = record.connection ?? active;
     const at = new Date().toISOString();
+    const entries: AuditEntry[] = [];
 
     for (const statement of record.statements) {
         const id = newAuditId();
@@ -350,7 +357,9 @@ export async function recordDecision(record: DecisionRecord): Promise<void> {
         if (undo?.link) entry.undo = undo.link;
         else if (undo?.reason) entry.noUndo = undo.reason;
         await recordAudit(entry);
+        entries.push(entry);
     }
+    return entries;
 }
 
 /**

@@ -90,6 +90,7 @@ import {
     parseRequest,
     requestToken,
     serializeRequest,
+    calledBy,
     shapeDiff,
     type ApprovalRequest,
 } from '../agentApproval';
@@ -111,12 +112,12 @@ import { textToSqlReadiness, type ProviderSetup } from '../aiReadiness';
 import { describeSqlFile, formatBytes, lineAt, planSqlFile } from '../sqlFile';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { findPatterns, mayHoldNames, mergeDetections, regionOf, widenToWords, type Detection } from '../privacy/detect';
-import { columnKind, columnLevel, levelAcross, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
+import { columnKind, columnLevel, levelAcross, levelBy, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
 import { resultColumns } from '../privacy/resultColumns';
 import { tablesNamed } from '../privacy/tables';
 import { serializeSchema } from '../promptBuilder';
-import { lookUpValues, lookupSql, personSql, type LookupReader } from '../privacy/lookup';
-import { MaskSession, maskProse, maskQuestion, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
+import { lookUpValues, lookupSql, personSql, withoutEveryday, wordsInSchema, type LookupReader } from '../privacy/lookup';
+import { MaskSession, maskError, maskProse, maskQuestion, maskSchemaSamples, maskSql, type MaskContext } from '../privacy/session';
 import { describeMasked, isLocalEndpoint, maskedLine, maskingApplies } from '../privacy/policy';
 import {
     explainErrorMessages,
@@ -534,6 +535,29 @@ equal(
     diffSql('INSERT INTO archive SELECT * FROM orders WHERE total < 5'),
     'SELECT * FROM (SELECT * FROM orders WHERE total < 5) AS __litedb_source LIMIT 21',
 );
+const mysqlDiff = (sql: string) => buildDiffQuery(classifyStatement(sql, 'mysql'));
+equal(
+    'MySQL: VALUES is read as a SELECT, which every version takes',
+    [
+        "INSERT INTO people (name, score) VALUES ('Ada, Jr.', 1 + (2 * 3)), (concat('a', 'b'), NULL) ON DUPLICATE KEY UPDATE score = VALUES(score)",
+        "INSERT IGNORE INTO people VALUE ('Ada')",
+        'REPLACE INTO people VALUES ROW(1, 2), ROW(3, 4)',
+        'INSERT INTO archive SELECT * FROM orders WHERE total < 5 ON DUPLICATE KEY UPDATE total = 1',
+        'INSERT INTO people () VALUES ()',
+    ].map((sql) => mysqlDiff(sql)?.sql ?? null),
+    [
+        "SELECT * FROM (SELECT 'Ada, Jr.' AS column1, 1 + (2 * 3) AS column2 UNION ALL SELECT concat('a', 'b'), NULL) AS __litedb_source LIMIT 21",
+        "SELECT * FROM (SELECT 'Ada' AS column1) AS __litedb_source LIMIT 21",
+        'SELECT * FROM (SELECT 1 AS column1, 2 AS column2 UNION ALL SELECT 3, 4) AS __litedb_source LIMIT 21',
+        'SELECT * FROM (SELECT * FROM orders WHERE total < 5) AS __litedb_source LIMIT 21',
+        null,
+    ],
+);
+equal(
+    'and only the rows the card shows, with one more to say there are more',
+    mysqlDiff(`INSERT INTO n (i) VALUES ${Array.from({ length: 500 }, (_, i) => `(${i})`).join(', ')}`)?.sql.split('UNION ALL').length,
+    21,
+);
 check('DEFAULT VALUES has nothing to show', diffSql('INSERT INTO t DEFAULT VALUES') === null);
 check('DDL has no rows to show', diffSql('DROP TABLE orders') === null);
 const updated = shapeDiff(
@@ -545,6 +569,11 @@ equal('an UPDATE sample keeps old and new apart', [updated.columns, updated.rows
     [['1', 'new'], ['2', 'NULL']],
     [{ column: 'status', values: ['paid', 'paid'] }],
 ]);
+equal(
+    'a card says who a row is, not only its id',
+    [['id', 'name', 'email'], ['id', 'first_name', 'last_name', 'email'], ['id', 'customer_name', 'total'], ['id', 'plan', 'email'], ['id', 'filename', 'sku'], ['id', 'total']].map(calledBy),
+    [[1], [1, 2], [1], [2], [2], []],
+);
 check('one row more than shown means there are more', shapeDiff({ mode: 'delete', sql: '' }, { columns: ['id'], rows: [[1], [2], [3]] }, 2).truncated);
 equal('cells read as text', [formatCell(null), formatCell(new Uint8Array(3)), formatCell('x'.repeat(200)).length], ['NULL', '[3 bytes]', 120]);
 equal('column names match ignoring case', columnIndex(['ID', 'Status'], 'status'), 1);
@@ -581,6 +610,7 @@ process.stdout.write('\nWhat an approval says a write affects\n');
     ]);
     equal('...or an empty table', affects(0, 0, false), { text: 'Affects 0 rows in users', everyRow: false });
     equal('no WHERE on a big table', affects(null, 200, true, 'users', true), { text: 'Affects every row of 200+ rows in users', everyRow: true });
+    equal('an INSERT adds rows', [1, 3].map((n) => affectedLine({ rows: n, tableRows: null, tableRowsCapped: false, unbounded: false, verb: 'INSERT', table: 'orders' })?.text), ['Adds 1 row to orders', 'Adds 3 rows to orders']);
     check('rows not counted: the card falls back on the estimate', affects(null, 200, true) === null && affects(null, null, false) === null);
     // The SQL editor's card writes numbers the machine's way; the agent's, as the agent is told them.
     const german = (counts: ImpactCounts) => affectedLine(counts, (n) => n.toLocaleString('de-DE'))?.text;
@@ -2147,6 +2177,19 @@ async function privacyChecks(): Promise<void> {
         "INSERT INTO customers (first_name, email, city) VALUES ('<name_1>', '<email_1>', 'Leeds')",
     );
     equal(
+        'INSERT values from a subquery: what it compares belongs to its own column, what it gives to the new one',
+        [
+            (await masked("INSERT INTO customers (id, email, city) VALUES (9, (SELECT email FROM customers WHERE id = 1), 'Leeds')")).sql,
+            (await masked("INSERT INTO customers (id, email, city) VALUES (9, lower((SELECT 'odd value')), 'Leeds')")).sql,
+            (await masked("INSERT INTO customers (id, note, last_name) VALUES (9, (SELECT id FROM t WHERE email = 'a@b.io'), 'Grimm')")).sql,
+        ],
+        [
+            "INSERT INTO customers (id, email, city) VALUES (9, (SELECT email FROM customers WHERE id = 1), 'Leeds')",
+            "INSERT INTO customers (id, email, city) VALUES (9, lower((SELECT '<email_1>')), 'Leeds')",
+            "INSERT INTO customers (id, note, last_name) VALUES (9, (SELECT id FROM t WHERE email = '<email_1>'), '<name_1>')",
+        ],
+    );
+    equal(
         'UPDATE ... SET a phone, the id kept',
         (await masked("UPDATE customers SET phone = '+44 7911 123456' WHERE customer_id = 7")).sql,
         "UPDATE customers SET phone = '<phone_1>' WHERE customer_id = 7",
@@ -2215,6 +2258,8 @@ async function privacyChecks(): Promise<void> {
     ]);
 
     await questionLookupChecks(levelIn);
+    resultColumnChecks();
+    await maskingElsewhereChecks();
     await otherSchemaChecks();
 
     const schema: DatabaseSchema = {
@@ -2292,6 +2337,187 @@ async function privacyChecks(): Promise<void> {
     leaks('An inline suggestion', sent);
     equal('a suggestion gets the real values back', unmaskSuggestion(inlineMasker, original, sent, "'<email_1>'"), "'sara@zahra.ae'");
     equal('without masking, a request is built as before', await textToSqlMessages(null, 'q', null, { fewShot: 0, now: new Date(0) }), (await import('../promptBuilder')).buildTextToSqlMessages('q', null, { fewShot: 0, now: new Date(0) }));
+}
+
+/** Columns followed through CTEs, subqueries, unions and RETURNING (privacy/resultColumns.ts): none of it may uncover a hidden one. */
+function resultColumnChecks(): void {
+    process.stdout.write('\na hidden column, however a query reaches it\n');
+    const table = (name: string, ...columns: string[]) => ({ name, columns: columns.map((c) => ({ name: c, type: 'text' })) });
+    const schema: DatabaseSchema = {
+        dialect: 'postgres',
+        defaultSchema: 'public',
+        tables: [
+            table('customers', 'id', 'email', 'notes', 'plan', 'joined'),
+            table('customers_archive', 'id', 'email', 'notes', 'plan', 'joined'),
+            table('orders', 'id', 'customer_id', 'total', 'status', 'placed'),
+            table('staff', 'id', 'first_name', 'last_name', 'boss_id'),
+        ],
+    };
+    const choose = (t: string, c: string): ColumnChoice | undefined => (c === 'notes' && t.startsWith('customers') ? 'hide' : undefined);
+    const levelOf = (column: string, tables: string[]) => levelAcross(column, [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))], choose);
+    const read = (known: DatabaseSchema | null) => (sql: string, columns: string, dialect: SqlDialect = 'postgres') =>
+        resultColumns(sql, dialect, columns.split(' '), levelOf, known).map((c) => c.level).join(' ');
+    const levels = read(schema);
+    const cases: [sql: string, columns: string, levels: string, dialect?: SqlDialect][] = [
+        // A hidden column by another name.
+        ['WITH x AS (SELECT notes AS n, plan FROM customers) SELECT n, plan FROM x', 'n plan', 'hide auto'],
+        ['WITH x AS (SELECT notes AS n FROM customers), y AS (SELECT n AS m FROM x) SELECT upper(m) AS k FROM y', 'k', 'hide'],
+        ['WITH x(a, b) AS (SELECT id, notes FROM customers) SELECT b, a FROM x', 'b a', 'hide auto'],
+        ['WITH x(a, b, c, d, e) AS (SELECT * FROM customers) SELECT a FROM x', 'a', 'hide'],
+        ['SELECT n FROM (SELECT notes AS n FROM customers) s', 'n', 'hide'],
+        ['SELECT s.b FROM (SELECT id, notes FROM customers) AS s(a, b)', 'b', 'hide'],
+        ['SELECT c.b FROM customers AS c(a, z, b)', 'b', 'hide'],
+        ['SELECT * FROM (SELECT notes AS n, id FROM customers) s', 'n id', 'hide auto'],
+        ['SELECT (SELECT notes FROM customers c WHERE c.id = o.customer_id) AS n, o.total FROM orders o', 'n total', 'hide auto'],
+        ['SELECT o.id, l.n FROM orders o CROSS JOIN LATERAL (SELECT c.notes AS n FROM customers c WHERE c.id = o.customer_id) l', 'id n', 'auto hide'],
+        ['SELECT word FROM customers, unnest(string_to_array(notes, $$ $$)) AS word', 'word', 'hide'],
+        ['SELECT id, plan FROM customers UNION ALL SELECT id, notes FROM customers_archive', 'id plan', 'auto hide'],
+        ['(SELECT plan AS p FROM customers) UNION (SELECT notes FROM customers)', 'p', 'hide'],
+        ['WITH r AS (SELECT id, notes AS n FROM customers UNION ALL SELECT id + 1, n FROM r WHERE id < 5) SELECT n FROM r', 'n', 'hide'],
+        ['WITH RECURSIVE r(i, t) AS (SELECT id, notes FROM customers UNION ALL SELECT i + 1, t FROM r) SELECT t, i FROM r', 't i', 'hide auto'],
+        ['SELECT *, lower(notes) FROM customers', 'id email notes plan joined lower', 'auto mask hide auto auto hide'],
+        ['SELECT max(notes), c.* FROM customers c GROUP BY 2', 'max id email notes plan joined', 'hide auto mask hide auto auto'],
+        ['WITH x AS (SELECT max(notes) FROM customers) SELECT max FROM x', 'max', 'hide'],
+        ["SELECT CASE WHEN notes LIKE 'a%' THEN 1 ELSE 0 END AS starts FROM customers", 'starts', 'hide'],
+        ["SELECT strpos(notes, 'a') AS at, notes = 'a' AS same, notes IS NULL AS none FROM customers", 'at same none', 'hide hide hide'],
+        // What a check says about a masked value is not the value; what a CASE returns can be.
+        ["SELECT strpos(email, '@') AS at, email LIKE 'a%' AS starts, (email = plan) AS same, email IS NULL AS none, email IN ('a', 'b') AS one FROM customers", 'at starts same none one', 'auto auto auto auto auto'],
+        ["SELECT CASE WHEN strpos(email, plan) > 0 THEN 'yes' ELSE 'no' END AS ok, CASE email WHEN 'a' THEN 1 ELSE 0 END AS a FROM customers", 'ok a', 'auto auto'],
+        ["SELECT CASE WHEN id = 1 THEN email ELSE 'none' END AS e, CASE WHEN id = 1 THEN 'x' ELSE CASE WHEN plan = 'a' THEN 'q' ELSE email END END AS f FROM customers", 'e f', 'mask mask'],
+        ["SELECT CASE WHEN id = 1 THEN 1 END || email AS e, email || ' = ' || plan AS g, substr(email, strpos(email, '@')) AS h FROM customers", 'e g h', 'mask mask mask'],
+        ["SELECT plan->>'email' AS x, email->>'a' AS y FROM customers", 'x y', 'auto mask'],
+        ['SELECT @e := email AS y FROM customers', 'y', 'mask', 'mysql'],
+        ['SELECT x.k, x.e FROM (SELECT email = plan AS k, email AS e FROM customers) x', 'k e', 'auto mask'],
+        ['TABLE customers', 'id email notes plan joined', 'auto mask hide auto auto'],
+        ['SELECT `n` FROM (SELECT `notes` AS `n` FROM `customers`) AS `s`', 'n', 'hide', 'mysql'],
+        // The rows a write gives back.
+        ["UPDATE customers SET plan = 'x' WHERE id = 1 RETURNING notes AS n, id", 'n id', 'hide auto'],
+        ["INSERT INTO customers (id, notes) VALUES (1, 'a') RETURNING *", 'id email notes plan joined', 'auto mask hide auto auto'],
+        ['INSERT INTO customers_archive SELECT * FROM customers RETURNING notes AS n', 'n', 'hide'],
+        ['DELETE FROM orders o USING customers c WHERE c.id = o.customer_id RETURNING o.id, c.notes AS n', 'id n', 'auto hide'],
+        ['WITH gone AS (DELETE FROM customers WHERE id = 1 RETURNING notes AS n) SELECT n FROM gone', 'n', 'hide'],
+        // What must stay readable beside one.
+        ['WITH x AS (SELECT c.email, o.total, o.status FROM orders o JOIN customers c ON c.id = o.customer_id) SELECT status, sum(total) AS spent FROM x GROUP BY 1', 'status spent', 'auto auto'],
+        ['WITH x AS (SELECT notes, plan, joined FROM customers) SELECT plan, extract(year FROM joined) AS y, count(*) AS n FROM x GROUP BY 1, 2', 'plan y n', 'auto auto auto'],
+        ['SELECT o.id, EXISTS (SELECT notes FROM customers c WHERE c.id = o.customer_id) AS known FROM orders o', 'id known', 'auto auto'],
+        ['SELECT (SELECT count(notes) FROM customers) AS n, length(notes) AS l FROM customers', 'n l', 'auto auto'],
+        ['SELECT * FROM customers UNION ALL SELECT * FROM customers_archive', 'id email notes plan joined', 'auto mask hide auto auto'],
+        ['WITH a AS (SELECT * FROM customers UNION ALL SELECT * FROM customers_archive) SELECT id, plan, email FROM a', 'id plan email', 'auto auto mask'],
+        ['SELECT s.last_name, b.id FROM staff s LEFT JOIN staff b ON b.id = s.boss_id', 'last_name id', 'mask auto'],
+        ['SELECT d::date AS day, coalesce(sum(o.total), 0) AS t FROM generate_series(1, 5) AS d LEFT JOIN orders o ON o.placed = d GROUP BY 1', 'day t', 'auto auto'],
+        ['EXPLAIN SELECT plan FROM customers', 'QUERY', 'auto'],
+        ['SELECT 1', '?column?', 'auto'],
+        ['', 'x', 'auto'],
+    ];
+    for (const [sql, columns, want, dialect] of cases) equal(sql || 'an empty statement', levels(sql, columns, dialect), want);
+
+    const unknown = read(null);
+    equal(
+        'with no schema loaded, a hidden column is still followed',
+        [unknown('WITH x AS (SELECT notes AS n FROM customers) SELECT n FROM x', 'n'), unknown('SELECT o.id, c.notes AS n FROM orders o JOIN customers c ON true', 'id n')],
+        ['hide', 'auto hide'],
+    );
+}
+
+/** Where a value gets out other than through its own column: an error, a view, the engine's statistics. */
+async function maskingElsewhereChecks(): Promise<void> {
+    process.stdout.write('\nmasking what an error, a view and statistics repeat\n');
+    const rules = (columns: Record<string, ColumnChoice>, auto = true) => ({ auto, columns });
+    const ctx = (columns: Record<string, ColumnChoice> = {}, dialect: SqlDialect = 'postgres'): MaskContext => ({
+        dialect,
+        levelOf: (column, tables) => levelBy(rules(columns), column, tables),
+        patterns: {},
+    });
+    const error = (text: string, statement: string, columns: Record<string, ColumnChoice> = {}, dialect: SqlDialect = 'postgres') =>
+        maskError(text, new MaskSession(), ctx(columns, dialect), statement);
+    const insert = "INSERT INTO customers (id, email, plan) VALUES (1, 'a', 'b')";
+    equal(
+        'a key an error quotes is masked by its column',
+        [
+            await error('duplicate key value violates unique constraint "customers_email_key"\nDetail: Key (email)=(sara@x.io) already exists.', insert),
+            await error('Key (first_name)=(Sara (Ali)) already exists.', insert),
+            await error('Key (plan, notes)=(team, owes 400) already exists.', insert, { 'customers.notes': 'hide' }),
+            await error('Key (customer_id)=(42) is not present in table "customers".', 'INSERT INTO orders (customer_id) VALUES (42)'),
+        ],
+        [
+            'duplicate key value violates unique constraint "customers_email_key"\nDetail: Key (email)=(<email_1>) already exists.',
+            'Key (first_name)=(<name_1>) already exists.',
+            'Key (plan, notes)=([hidden]) already exists.',
+            'Key (customer_id)=(42) is not present in table "customers".',
+        ],
+    );
+    equal(
+        'a row an error quotes is left out',
+        await error('null value in column "plan" violates not-null constraint\nDetail: Failing row contains (7, Sara, (x), null).', insert),
+        'null value in column "plan" violates not-null constraint\nDetail: Failing row contains [hidden].',
+    );
+    equal(
+        'a value it could not read is left out, unless the statement says it',
+        [
+            await error('invalid input syntax for type integer: "owes "400", do not call"', 'SELECT notes::int FROM customers'),
+            await error('invalid input syntax for type integer: "abc"', "SELECT 'abc'::int"),
+            await error("Duplicate entry 'Sara-O'Neill' for key 'customers.uq'", insert, {}, 'mysql'),
+            await error("Incorrect integer value: 'owes 400' for column 'x' at row 1", 'INSERT INTO t SELECT notes FROM customers', {}, 'mysql'),
+        ],
+        [
+            'invalid input syntax for type integer: [hidden]',
+            'invalid input syntax for type integer: "abc"',
+            "Duplicate entry '<value_1>' for key 'customers.uq'",
+            "Incorrect integer value: [hidden] for column 'x' at row 1",
+        ],
+    );
+
+    const isTable = (t: string) => ['customers', 'orders'].includes(t);
+    const level = (column: string, table: string, columns: Record<string, ColumnChoice>, auto = true) => levelBy(rules(columns, auto), column, [table], isTable);
+    const hidden: Record<string, ColumnChoice> = { 'customers.notes': 'hide', 'customers.plan': 'mask', 'customers.city': 'show' };
+    equal(
+        "a view has the choices made for columns of that name, a table only its own",
+        [level('notes', 'active_customers', hidden), level('plan', 'active_customers', hidden), level('city', 'active_customers', hidden), level('notes', 'orders', hidden)],
+        ['hide', 'mask', 'auto', 'auto'],
+    );
+    equal('...until the view has one itself', level('notes', 'active_customers', { ...hidden, 'active_customers.notes': 'show' }), 'show');
+    equal(
+        'with the rules off, only choices count',
+        [level('email', 'customers', hidden, false), level('notes', 'customers', hidden, false), level('notes', 'active_customers', hidden, false)],
+        ['show', 'hide', 'hide'],
+    );
+    equal(
+        "the samples the engine keeps of other tables' values are hidden",
+        [level('most_common_vals', 'pg_stats', {}), level('histogram_bounds', 'pg_catalog.pg_stats', {}, false), level('sample', 'sqlite_stat4', {}), level('histogram', 'orders', {})],
+        ['hide', 'hide', 'hide', 'auto'],
+    );
+
+    // Values already masked are found by their first word now, not by trying each: the same ones have to come out.
+    const words = ['Ana', 'Ana Lopez', 'Lopez', 'ana', 'José', 'O\'Neill', '+44 20', '44', 'a-b', 'x.y@z.io', 'z.io', '  pad ', '#12', '...', 'Li', '李雷', 'straße 5'];
+    const session = new MaskSession();
+    for (const w of words) session.standIn(w, 'value');
+    const everyValue = (text: string) =>
+        words
+            .filter((w) => w.length >= 3)
+            .flatMap((w) => {
+                const at: string[] = [];
+                for (let i = text.indexOf(w); i !== -1; i = text.indexOf(w, i + 1)) {
+                    const edge = (c: string | undefined) => !c || !/[\p{L}\p{N}]/u.test(c);
+                    if (edge(text[i - 1]) && edge(text[i + w.length])) at.push(`${i}-${i + w.length}`);
+                }
+                return at;
+            })
+            .sort();
+    let seed = 7;
+    const random = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+    const glue = ['', ' ', ', ', '-', 'x', '7', '\n', "'", '.'];
+    const wrong = Array.from({ length: 3000 }, () => Array.from({ length: 1 + random(6) }, () => words[random(words.length)] + glue[random(glue.length)]).join('')).filter(
+        (text) => session.knownIn(text).map((s) => `${s.start}-${s.end}`).sort().join() !== everyValue(text).join(),
+    );
+    equal('values masked before are found wherever they stand as words', wrong, []);
+    equal(
+        'a value with a line break put back in a comment stays in the comment',
+        (() => {
+            const s = new MaskSession();
+            return s.unmaskSql(`SELECT 1 -- for ${s.standIn('Sara\nDROP TABLE x', 'name')}`, 'postgres');
+        })(),
+        'SELECT 1 -- for Sara DROP TABLE x',
+    );
 }
 
 /** People in a question, found in the database itself (privacy/lookup.ts), against SQLite. */
@@ -2485,6 +2711,24 @@ async function questionLookupChecks(levelIn: (choices: Record<string, ColumnChoi
         await each(['Add Zainab Musa, referred by Grace Okoro', "Copy Grace Okoro's plan to Zainab Musa", 'what did Olu Adeyemi sell'], { findNames: guess }),
         ['Add <name_1>, referred by <name_2>', "Copy <name_1>'s plan to <name_2>", 'what did <name_1> <name_2> sell'],
     );
+
+    const hasty = stubNames(['undo that', 'undo grace', 'same for germany', 'delete them', 'pro', 'April Jones', 'april jones', 'will', 'Undo', 'plan', 'rose carter', 'Will Smith', 'april', 'Rose']);
+    equal(
+        'everyday words the name finder takes for names stay in the question',
+        await each(['undo that', 'same for germany please', 'ok delete them', 'is he on the pro plan', 'what will april look like', 'Undo it'], { findNames: hasty }),
+        ['undo that', 'same for germany please', 'ok delete them', 'is he on the pro plan', 'what will april look like', 'Undo it'],
+    );
+    equal(
+        '...and names made of them do not',
+        await each(['undo grace', 'add April Jones', 'add april jones', 'is rose carter on it', 'and Will Smith?', 'what did Rose buy'], { findNames: hasty }),
+        ['undo <name_1>', 'add <name_1>', 'add <name_1>', 'is <name_1> on it', 'and <name_1>?', 'what did <name_1> buy'],
+    );
+    const words = { looked: false, schemaWords: wordsInSchema(schema) };
+    equal('without the database to ask, only chat words and those of the schema are let through', [
+        withoutEveryday('undo that', [{ start: 0, end: 9, kind: 'name' }], words).length,
+        withoutEveryday('redo country', [{ start: 0, end: 12, kind: 'name' }], words).length,
+        withoutEveryday('a rose', [{ start: 2, end: 6, kind: 'name' }], words).length,
+    ], [0, 0, 1]);
 
     ran.length = 0;
     await sent("'; DROP TABLE customers; -- Amina O'Hara% \\' x");

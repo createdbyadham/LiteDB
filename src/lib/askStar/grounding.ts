@@ -47,8 +47,11 @@ const UNITS = [100, 60, 3600, 86_400, 1000];
 
 const decimalsOf = (n: number) => String(n).split('.')[1]?.length ?? 0;
 
-function inResult(e: Evidence): number[] {
+/** `numbers`: cells that are one. `text`: numbers a text states. `digits`: any others in it, as in 2026-02 or SKU-92, good for nothing but being repeated. */
+function inResult(e: Evidence): { numbers: number[]; text: number[]; digits: number[] } {
     const out: number[] = [];
+    const text: number[] = [];
+    const digits: number[] = [];
     for (const v of e.rows.flat()) {
         if (typeof v === 'number') out.push(Math.abs(v));
         else if (typeof v === 'bigint') out.push(Math.abs(Number(v)));
@@ -56,10 +59,13 @@ function inResult(e: Evidence): number[] {
             const whole = Number(v);
             // Postgres and MySQL send a decimal as text.
             if (v.trim() && Number.isFinite(whole)) out.push(Math.abs(whole));
-            else out.push(...statedNumbers(v), ...(v.match(/\d+/g) ?? []).map(Number));
+            else {
+                text.push(...statedNumbers(v));
+                digits.push(...(v.match(/\d+/g) ?? []).map(Number));
+            }
         }
     }
-    return out;
+    return { numbers: out, text, digits };
 }
 
 /** Sums down the columns of a result that is all there. */
@@ -81,6 +87,8 @@ export function unsupportedNumbers(answer: string, evidence: Evidence[], given: 
     if (!said.length) return [];
 
     const known = [...given.flatMap(statedNumbers)];
+    /** Right as they are, and nothing is worked out from them. */
+    const repeated: number[] = [];
     const derived: number[] = [];
     const pairs = (list: number[]) => {
         const few = [...new Set(list)];
@@ -95,9 +103,10 @@ export function unsupportedNumbers(answer: string, evidence: Evidence[], given: 
     };
     const singles: number[] = [];
     for (const e of evidence) {
-        const own = inResult(e);
+        const { numbers: own, text, digits } = inResult(e);
         const sums = columnSums(e);
-        known.push(...own, ...sums, e.rows.length, e.total ?? 0, ...statedNumbers(e.sql ?? ''));
+        repeated.push(...digits);
+        known.push(...own, ...text, ...sums, e.rows.length, e.total ?? 0, ...statedNumbers(e.sql ?? ''));
         pairs([...own, ...sums]);
         // One row each from several queries: what was billed, and what was paid.
         if (e.rows.length === 1) singles.push(...own);
@@ -109,7 +118,7 @@ export function unsupportedNumbers(answer: string, evidence: Evidence[], given: 
         const is = (k: number) => Math.abs(k - n) <= near;
         // In another unit a whole number has to come out whole, or every 60 seconds would support something.
         const converted = (k: number) => UNITS.some((u) => [k / u, u === 100 || u === 1000 ? k * u : NaN].some((x) => Math.abs(x - n) <= (decimalsOf(n) ? near : 0.005)));
-        if (known.some((k) => is(k) || converted(k)) || derived.some((k) => is(k) || converted(k))) return false;
+        if (repeated.some(is) || known.some((k) => is(k) || converted(k)) || derived.some((k) => is(k) || converted(k))) return false;
         // "About 1,500" for 1,497.
         const zeros = /^(\d+?)(0+)$/.exec(String(n));
         return !(zeros && known.some((k) => Math.round(k / 10 ** zeros[2].length) * 10 ** zeros[2].length === n));

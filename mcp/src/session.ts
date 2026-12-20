@@ -13,10 +13,13 @@
 // same fingerprint would leak a client and two opens of different ones would
 // run SQL against two databases in one process.
 
+import { regionOf } from '../../src/lib/privacy/detect';
 import { askApp } from './appApproval';
 import { installFileAudit } from './auditFile';
 import { loadConfig, type ServerConfig } from './config';
 import { openDatabase, type Database } from './db';
+import { AgentMasks } from './masking';
+import { nodeNameFinder } from './nameFinder';
 import type { ToolContext } from './tools/query';
 import { prepareUndo } from './undo';
 
@@ -28,13 +31,14 @@ export type NodeToolContext = ToolContext & { config: ServerConfig };
  * watches, when the handoff says it shows them, and Undo files beside the
  * audit log.
  */
-export function nodeToolContext(db: Database, config: ServerConfig, client: string | null = null): NodeToolContext {
+export function nodeToolContext(db: Database, config: ServerConfig, client: string | null = null, masks?: AgentMasks): NodeToolContext {
     return {
         db,
         config,
         client,
         approve: config.approvalsDir ? (approval) => askApp({ db, config, client }, approval) : undefined,
         undo: (statements) => prepareUndo(db, statements, config.connectionId, config.auditPath),
+        mask: masks?.for(db, config.connectionId, config.masking),
     };
 }
 
@@ -45,6 +49,8 @@ export class LiveSession {
     private fingerprint = '';
     private chain: Promise<void> = Promise.resolve();
     private inFlight = 0;
+    /** One agent per process, so one set of placeholders. */
+    private masks: AgentMasks | null = null;
 
     /**
      * Run one tool call, then hand the connection back once no call is using
@@ -117,7 +123,8 @@ export class LiveSession {
         }
 
         installFileAudit(config.auditPath);
-        return nodeToolContext(db, config, this.client());
+        this.masks ??= new AgentMasks(nodeNameFinder(config.modelCachePath), { defaultCountry: regionOf(Intl.DateTimeFormat().resolvedOptions().locale) });
+        return nodeToolContext(db, config, this.client(), this.masks);
     }
 
     async close(): Promise<void> {

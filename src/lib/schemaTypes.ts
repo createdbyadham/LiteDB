@@ -25,6 +25,8 @@ export interface TableSchema {
     name: string;
     /** The table as SQL names it, quoted, when `name` in quotes would not find it: `"crm"."clients"` for crm.clients. */
     sqlName?: string;
+    /** A view, which shows columns of other tables. */
+    view?: true;
     columns: ColumnSchema[];
 }
 

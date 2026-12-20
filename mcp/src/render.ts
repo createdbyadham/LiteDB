@@ -16,7 +16,8 @@ const MAX_CELL = 200;
 
 function truncate(text: string): string {
     const oneLine = text.replace(/\s*\n\s*/g, ' ');
-    return oneLine.length > MAX_CELL ? `${oneLine.slice(0, MAX_CELL)}…` : oneLine;
+    // Never half a placeholder: `<email_1` is nothing an agent can write back.
+    return oneLine.length > MAX_CELL ? `${oneLine.slice(0, MAX_CELL).replace(/<[a-z]*(_\d*)?$/, '')}…` : oneLine;
 }
 
 /**
@@ -28,7 +29,7 @@ function truncate(text: string): string {
  * characters of truncated digits in every row of a similarity search, which
  * is both unreadable and an expensive way to say nothing.
  */
-function summariseVector(text: string): string | null {
+export function summariseVector(text: string): string | null {
     if (text.length < 64 || !text.startsWith('[') || !text.endsWith(']')) return null;
     const parts = text.slice(1, -1).split(',');
     if (parts.length <= 8) return null;
@@ -60,6 +61,8 @@ function renderValue(value: unknown): string {
 export interface RenderOptions {
     /** Rows to show. Anything beyond is dropped, and said to be dropped. */
     maxRows: number;
+    /** Rows there are, when `rows` was cut already. */
+    total?: number;
 }
 
 /**
@@ -91,10 +94,11 @@ export function renderTable(
         ...cells.map(line),
     ];
 
-    if (rows.length > shown.length) {
+    const total = options.total ?? rows.length;
+    if (total > shown.length) {
         out.push(
             '',
-            `… ${rows.length - shown.length} more row(s) not shown. Add a LIMIT, or ` +
+            `… ${total - shown.length} more row(s) not shown. Add a LIMIT, or ` +
                 'raise LITEDB_MAX_ROWS, to see them.',
         );
     }

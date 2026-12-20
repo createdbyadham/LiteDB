@@ -4,13 +4,13 @@
 
 import { activeConnection } from '../queryGate';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
-import { columnChoice } from './choices';
-import { levelAcross, type ColumnLevel } from './columns';
+import { columnChoices } from './choices';
+import { levelBy, type ColumnLevel } from './columns';
 import { regionOf } from './detect';
-import { lookUpValues, type LookupReader } from './lookup';
+import { lookUpValues, wordsInSchema, type LookupReader } from './lookup';
 import { findNames, nameFinder } from './names';
 import { MaskSession, type MaskContext } from './session';
-import { tablesNamed } from './tables';
+import { isKnownTable, tablesNamed } from './tables';
 
 export { MaskSession } from './session';
 export { nameFinder, NAME_MODEL } from './names';
@@ -21,7 +21,7 @@ import type { MaskReport } from './policy';
 export function levelFor(column: string, tables: string[], schema?: DatabaseSchema | null): ColumnLevel {
     const id = activeConnection()?.id;
     const keys = [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))];
-    return levelAcross(column, keys, (table, name) => (id ? columnChoice(id, table, name) : undefined));
+    return levelBy({ auto: true, columns: id ? columnChoices(id) : {} }, column, keys, (table) => !schema || isKnownTable(table, schema));
 }
 
 /**
@@ -43,6 +43,7 @@ export function maskContext(dialect: SqlDialect, options: { names: boolean; sche
         dialect,
         levelOf,
         findNames: options.names ? findNames : undefined,
+        schemaWords: schema ? wordsInSchema(schema) : undefined,
         lookUp: schema && read ? (text) => lookUpValues(text, { schema, levelOf, read }) : undefined,
         patterns: { defaultCountry: regionOf(locale) },
     };

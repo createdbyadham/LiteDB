@@ -78,6 +78,8 @@ export interface ApprovalRequest {
     expiresAt: string;
     /** The host's name for itself, e.g. claude-code. */
     client: string | null;
+    /** A change from Ask Star the person chose to run. Never read from a file: only this window can say so. */
+    from?: 'star';
     connection: string;
     connectionId: string;
     dialect: SqlDialect;
@@ -279,8 +281,38 @@ function updateQuery(statement: StatementClassification, take: number): DiffQuer
 }
 
 /** `INSERT INTO t (a, b) VALUES …` or `… SELECT …`: the rows it would add, from its source. */
+/**
+ * The rows of a MySQL `VALUES (…), (…)` as a SELECT. VALUES is a table there
+ * only as `VALUES ROW(…)`, which MariaDB and MySQL before 8.0.19 refuse.
+ */
+function mysqlRows(sql: string, tokens: SqlToken[], valuesAt: number, take: number): string | null {
+    const rows: string[] = [];
+    let i = valuesAt + 1;
+    while (rows.length < take) {
+        if (isWord(tokens[i], 'ROW')) i++;
+        if (!tokens[i] || !isPunct(tokens[i], '(')) break;
+        const cells: string[] = [];
+        let from = i + 1;
+        let j = i + 1;
+        for (; j < tokens.length && !(tokens[j].depth === 0 && isPunct(tokens[j], ')')); j++) {
+            if (tokens[j].depth !== 1 || !isPunct(tokens[j], ',')) continue;
+            if (j === from) return null;
+            cells.push(sql.slice(tokens[from].start, tokens[j - 1].end));
+            from = j + 1;
+        }
+        if (j >= tokens.length || j === from) return null;
+        cells.push(sql.slice(tokens[from].start, tokens[j - 1].end));
+        rows.push(`SELECT ${cells.map((cell, n) => (rows.length ? cell : `${cell} AS column${n + 1}`)).join(', ')}`);
+        i = j + 1;
+        if (!tokens[i] || !isPunct(tokens[i], ',')) break;
+        i++;
+    }
+    return rows.length ? rows.join(' UNION ALL ') : null;
+}
+
 function insertQuery(statement: StatementClassification, take: number): DiffQuery | null {
     const { sql } = statement;
+    const mysql = statement.dialect === 'mysql';
     const tokens = tokenize(sql, statement.dialect);
     const intoAt = tokens.findIndex((t) => isWord(t, 'INTO'));
     if (intoAt < 0) return null;
@@ -289,7 +321,7 @@ function insertQuery(statement: StatementClassification, take: number): DiffQuer
     for (let i = intoAt + 1; i < tokens.length; i++) {
         const t = tokens[i];
         if (t.depth !== 0) continue;
-        if (isWord(t, 'VALUES', 'SELECT', 'WITH')) {
+        if (isWord(t, 'VALUES', 'SELECT', 'WITH') || (mysql && i > intoAt + 1 && isWord(t, 'VALUE'))) {
             sourceAt = i;
             break;
         }
@@ -307,12 +339,14 @@ function insertQuery(statement: StatementClassification, take: number): DiffQuer
     if (sourceAt < 0) return null;
     let end = tokens.length;
     for (let i = sourceAt + 1; i < tokens.length; i++) {
-        if (isWord(tokens[i], 'RETURNING') || (isWord(tokens[i], 'ON') && isWord(tokens[i + 1], 'CONFLICT'))) {
+        if (isWord(tokens[i], 'RETURNING') || (isWord(tokens[i], 'ON') && isWord(tokens[i + 1], 'CONFLICT', 'DUPLICATE'))) {
             end = i;
             break;
         }
     }
-    const source = sql.slice(tokens[sourceAt].start, tokens[end - 1].end);
+    const listed = mysql && isWord(tokens[sourceAt], 'VALUES', 'VALUE');
+    const source = listed ? mysqlRows(sql, tokens, sourceAt, take) : sql.slice(tokens[sourceAt].start, tokens[end - 1].end);
+    if (!source) return null;
     return {
         mode: 'insert',
         sql: `SELECT * FROM (${source}) AS __litedb_source LIMIT ${take}`,
@@ -378,6 +412,21 @@ export function shapeDiff(query: DiffQuery, result: { columns: string[]; rows: u
     const columns =
         query.insertColumns && query.insertColumns.length === result.columns.length ? query.insertColumns : result.columns;
     return { mode: query.mode, columns, rows: rows.map((row) => row.map(formatCell)), truncated };
+}
+
+/** What a row is called, the most telling first. */
+const CALLED = [/^(full|display|legal|company|product|item)?_?(name|title|label)$/i, /^(user_?name|login|handle)$/i, /^e_?mail(_address)?$/i, /(^|_)(name|title)$/i, /^(subject|sku|code|number)$/i];
+
+/** The columns that say which row it is to a person, for a card with room for few: its name, or first and last name. */
+export function calledBy(columns: string[]): number[] {
+    const first = columns.findIndex((c) => /^(first|given)_?name$/i.test(c));
+    const last = columns.findIndex((c) => /^(last|family)_?name$|^surname$/i.test(c));
+    if (first >= 0 && last >= 0) return [first, last];
+    for (const like of CALLED) {
+        const at = columns.findIndex((c) => like.test(c));
+        if (at >= 0) return [at];
+    }
+    return [];
 }
 
 /** Index of `column` in `columns`: exact first, then ignoring case (SQLite, and Postgres folding). */

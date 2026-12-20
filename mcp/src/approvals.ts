@@ -40,6 +40,8 @@ export interface PendingApproval {
     token: string;
     /** Exactly what was previewed, and exactly what will run. */
     sql: string;
+    /** Each statement as the agent wrote it, where personal values are placeholders: for telling the agent what ran. */
+    written?: string[];
     /** The connection the preview was taken against. */
     connectionId: string;
     /**
@@ -70,6 +72,7 @@ export function create(
     connectionId: string,
     target: string,
     now = Date.now(),
+    written?: string[],
 ): PendingApproval {
     sweep(now);
     // Oldest first, so a flood of proposals evicts stale ones rather than
@@ -83,6 +86,7 @@ export function create(
     const approval: PendingApproval = {
         token: globalThis.crypto.randomUUID(),
         sql,
+        written,
         connectionId,
         target,
         decision,

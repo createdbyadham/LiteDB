@@ -27,16 +27,56 @@ function toContent(result: ToolResult) {
     };
 }
 
-/** Turn a thrown error into a tool result rather than a protocol error. */
-async function guard(work: () => Promise<ToolResult>) {
+/**
+ * Run a tool in a context of its own. A thrown error becomes a tool result
+ * rather than a protocol error, and with masking on it is masked like
+ * everything else, and what was masked is explained at the end.
+ */
+async function call(session: ToolSession, work: (ctx: ToolContext) => Promise<ToolResult>) {
     try {
-        return toContent(await work());
+        return toContent(
+            await session.run(async (ctx) => {
+                const { mask } = ctx;
+                if (!mask) return work(ctx);
+                const result = await work(ctx).catch(async (error: unknown): Promise<ToolResult> => {
+                    const message = error instanceof Error ? error.message : String(error);
+                    return { text: await mask.message(message, ''), isError: true };
+                });
+                const note = mask.note();
+                return note ? { ...result, text: `${result.text}\n\n${note}` } : result;
+            }),
+        );
     } catch (error) {
         return toContent({
             text: error instanceof Error ? error.message : String(error),
             isError: true,
         });
     }
+}
+
+/**
+ * The log of the database on screen. Entries about other databases stay out:
+ * their SQL holds their data, under other choices about what is private.
+ */
+async function readLog(ctx: ToolContext, limit: number): Promise<ToolResult> {
+    const { connectionId, label } = ctx.config;
+    const all = await readAudit(Infinity);
+    const entries = all.filter((e) => e.connection === connectionId || e.connection === label).slice(0, limit);
+    if (entries.length === 0) {
+        return { text: `Nothing logged yet for this database. The log lives at ${auditLogLocation()}.` };
+    }
+    const lines: string[] = [];
+    for (const e of entries) {
+        let rows = '';
+        if (e.actualRows !== null) rows = ` · ${pluralRows(e.actualRows)}`;
+        else if (e.estimatedRows !== null) rows = ` · ~${pluralRows(e.estimatedRows)} predicted`;
+        const sql = ctx.mask ? await ctx.mask.statement(e.sql) : e.sql;
+        const error = e.error && ctx.mask ? await ctx.mask.message(e.error, e.sql) : e.error;
+        lines.push(
+            `${e.at} · ${e.provenance} · ${e.decision}/${e.outcome}${rows}` + `\n    ${sql}` + (error ? `\n    error: ${error}` : ''),
+        );
+    }
+    return { text: [`${entries.length} entry/entries:`, '', ...lines].join('\n') };
 }
 
 /** Where the database comes from, as the model should understand it. */
@@ -81,7 +121,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
             inputSchema: {},
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
-        async () => guard(() => session.run((ctx) => listTables(ctx))),
+        async () => call(session, listTables),
     );
 
     server.registerTool(
@@ -106,9 +146,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
         async ({ table, include_sample_values }) =>
-            guard(() =>
-                session.run((ctx) => describeTable(ctx, table, include_sample_values ?? true)),
-            ),
+            call(session, (ctx) => describeTable(ctx, table, include_sample_values ?? true)),
     );
 
     // -------------------------------------------------------------- query ---
@@ -130,7 +168,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
             // write half is execute_approved, annotated accordingly.
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
-        async ({ sql }) => guard(() => session.run((ctx) => runQuery(ctx, sql))),
+        async ({ sql }) => call(session, (ctx) => runQuery(ctx, sql)),
     );
 
     server.registerTool(
@@ -153,8 +191,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
                 openWorldHint: false,
             },
         },
-        async ({ token }) =>
-            guard(() => session.run((ctx) => runApproved(ctx, token))),
+        async ({ token }) => call(session, (ctx) => runApproved(ctx, token)),
     );
 
     // A separate tool rather than a mode of `query`, so `query` stays what
@@ -181,7 +218,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
                 openWorldHint: false,
             },
         },
-        async ({ sql }) => guard(() => session.run((ctx) => runQuery(ctx, sql, { direct: true }))),
+        async ({ sql }) => call(session, (ctx) => runQuery(ctx, sql, { direct: true })),
     );
 
     // ------------------------------------------------------------ vectors ---
@@ -196,7 +233,7 @@ export function registerTools(server: McpServer, session: ToolSession): void {
             inputSchema: {},
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
-        async () => guard(() => session.run((ctx) => listVectorColumns(ctx))),
+        async () => call(session, listVectorColumns),
     );
 
     server.registerTool(
@@ -229,17 +266,15 @@ export function registerTools(server: McpServer, session: ToolSession): void {
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
         async ({ table, column, text, row_id, limit, metric }) =>
-            guard(() =>
-                session.run((ctx) =>
-                    semanticSearch(ctx, {
-                        table,
-                        column,
-                        text,
-                        rowId: row_id,
-                        limit: limit ?? 10,
-                        metric: (metric as DistanceMetric) ?? '<=>',
-                    }),
-                ),
+            call(session, (ctx) =>
+                semanticSearch(ctx, {
+                    table,
+                    column,
+                    text,
+                    rowId: row_id,
+                    limit: limit ?? 10,
+                    metric: (metric as DistanceMetric) ?? '<=>',
+                }),
             ),
     );
 
@@ -250,34 +285,15 @@ export function registerTools(server: McpServer, session: ToolSession): void {
         {
             title: 'Read the audit log',
             description:
-                'The most recent statements recorded against this database, newest first ' +
-                ', from this server and from the LiteDB desktop app, which share the ' +
+                'The most recent statements recorded against this database, newest first, ' +
+                'from this server and from the LiteDB desktop app, which share the ' +
                 'file. Shows what was proposed, what was approved, and what ran.',
             inputSchema: {
                 limit: z.number().int().min(1).max(200).optional().describe('Default 20.'),
             },
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
-        async ({ limit }) =>
-            guard(async () => {
-                await session.context();
-                const entries = await readAudit(limit ?? 20);
-                if (entries.length === 0) {
-                    return { text: `Nothing logged yet. The log lives at ${auditLogLocation()}.` };
-                }
-                const lines = entries.map((e) => {
-                    let rows = '';
-                    if (e.actualRows !== null) rows = ` · ${pluralRows(e.actualRows)}`;
-                    else if (e.estimatedRows !== null)
-                        rows = ` · ~${pluralRows(e.estimatedRows)} predicted`;
-                    return (
-                        `${e.at} · ${e.provenance} · ${e.decision}/${e.outcome}${rows}` +
-                        `\n    ${e.sql}` +
-                        (e.error ? `\n    error: ${e.error}` : '')
-                    );
-                });
-                return { text: [`${entries.length} entry/entries:`, '', ...lines].join('\n') };
-            }),
+        async ({ limit }) => call(session, (ctx) => readLog(ctx, limit ?? 20)),
     );
 
     // ----------------------------------------------------------- resource ---

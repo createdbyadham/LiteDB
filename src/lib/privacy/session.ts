@@ -13,7 +13,7 @@
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import { columnKind, concealed, type ColumnLevel } from './columns';
-import type { LookupResult, Person } from './lookup';
+import { withoutEveryday, type LookupResult, type Person } from './lookup';
 import {
     findPatterns,
     mayHoldNames,
@@ -42,8 +42,18 @@ interface Entry {
 /** `<email_1>`, `<Name_2>`, `< phone_3 >`: models change the case and spacing now and then. */
 const STAND_IN = /<\s*([a-z]+)_(\d+)\s*>/gi;
 
+/**
+ * A statement that has `[hidden]` for a value: a model that was shown a row
+ * and writes all of it back would put the word where the value was.
+ */
+export function usesHidden(sql: string, dialect: SqlDialect): boolean {
+    return sql.includes(HIDDEN) && tokenize(sql, dialect).some((t) => t.kind === 'string' && t.value.includes(HIDDEN));
+}
+
 export class MaskSession {
     private byPlain = new Map<string, Entry>();
+    /** Values of three characters and more by their first word, to find them in a text without trying each. */
+    private byFirstWord = new Map<string, Entry[]>();
     private byStandIn = new Map<string, Entry>();
     private counters = new Map<SensitiveKind, number>();
     /** False when the last question could not be compared with every private column in time. */
@@ -71,6 +81,12 @@ export class MaskSession {
         this.counters.set(kind, n);
         const entry: Entry = { standIn: `<${kind}_${n}>`, kind, plain, ...extra };
         this.byPlain.set(plain, entry);
+        const word = plain.length >= 3 ? (/[\p{L}\p{N}]+/u.exec(plain)?.[0] ?? '') : null;
+        if (word !== null) {
+            const same = this.byFirstWord.get(word);
+            if (same) same.push(entry);
+            else this.byFirstWord.set(word, [entry]);
+        }
         this.byStandIn.set(entry.standIn, entry);
         return entry.standIn;
     }
@@ -90,8 +106,12 @@ export class MaskSession {
     /** Values already masked that appear in `text`, as spans. Short ones are left: "3" is not a value worth chasing. */
     knownIn(text: string): Detection[] {
         const spans: Detection[] = [];
-        for (const e of this.byPlain.values()) {
-            if (e.plain.length < 3) continue;
+        if (!this.byFirstWord.size) return spans;
+        // A value has to start at the start of a word, so the words of the text say which can be in it: an agent's
+        // session holds every value it has been shown, tens of thousands of them.
+        const words = new Set(text.match(/[\p{L}\p{N}]+/gu));
+        const candidates = [...(this.byFirstWord.get('') ?? []), ...[...words].flatMap((w) => this.byFirstWord.get(w) ?? [])];
+        for (const e of candidates) {
             let at = text.indexOf(e.plain);
             while (at !== -1) {
                 const before = text[at - 1];
@@ -148,7 +168,7 @@ export class MaskSession {
             } else if (token) {
                 value = entry.numeric ? entry.plain : `'${escapeIn(entry.plain, "'", dialect === 'mysql')}'`;
             } else {
-                value = entry.plain.replace(/\*\//g, '* /');
+                value = entry.plain.replace(/\*\//g, '* /').replace(/[\r\n]+/g, ' '); // a comment, and it stays one
             }
             out = out.slice(0, start) + value + out.slice(end);
         }
@@ -224,8 +244,13 @@ export interface MaskContext {
     findNames?: (texts: string[], options?: { question?: boolean }) => Promise<Detection[][]>;
     /** Private values of the open database named in a question (lookup.ts). Left out, they are not looked for. */
     lookUp?: (text: string) => Promise<LookupResult>;
-    patterns?: PatternOptions;
+    /** The words table and column names are made of, lower case: none of them is a name in a question. */
+    schemaWords?: ReadonlySet<string>;
+    /** Null: values are not looked at, only the columns the user chose are masked. */
+    patterns?: PatternOptions | null;
 }
+
+const patternsIn = (text: string, ctx: MaskContext): Detection[] => (ctx.patterns === null ? [] : findPatterns(text, ctx.patterns));
 
 /** Patterns, names and values already masked in `text`, resolved together. */
 async function detectIn(texts: string[], session: MaskSession, ctx: MaskContext, withNames: boolean[]): Promise<Detection[][]> {
@@ -234,7 +259,7 @@ async function detectIn(texts: string[], session: MaskSession, ctx: MaskContext,
     let next = 0;
     return texts.map((text, i) => {
         const names = askNames[i] !== null ? (named[next++] ?? []).map((d) => widenToWords(text, d)) : [];
-        return mergeDetections([...findPatterns(text, ctx.patterns), ...names, ...session.knownIn(text)]);
+        return mergeDetections([...patternsIn(text, ctx), ...names, ...session.knownIn(text)]);
     });
 }
 
@@ -243,6 +268,39 @@ export async function maskProse(text: string, session: MaskSession, ctx: MaskCon
     if (!text) return text;
     const [spans] = await detectIn([text], session, ctx, [true]);
     return session.replace(text, spans);
+}
+
+/** Where an error quotes the value it could not read: `SELECT notes::int` fails with the note in it. */
+const QUOTED_VALUE = [
+    /(invalid input (?:syntax|value) for [^:\n]*: )"([\s\S]*?)"(?=\n|$)/g,
+    /(value out of range: )"([^"]*)"/g,
+    /(value )"([^"]*)"(?= is out of range)/g,
+    /(Token )"([^"]*)"(?= is invalid)/g,
+    /(ncorrect [\w ]*value: )'([\s\S]*?)'(?= for |$)/g,
+];
+
+/**
+ * A database's error about `statement`. What it says around a value is prose,
+ * but Postgres also quotes rows: `Key (email)=(sara@acme.com) already exists`,
+ * and all of one after `Failing row contains`. A quoted value the statement
+ * does not have came out of a table, and nothing says which column.
+ */
+export async function maskError(text: string, session: MaskSession, ctx: MaskContext, statement = ''): Promise<string> {
+    const tables = statementTables(tokenize(statement, ctx.dialect));
+    let known = text
+        .replace(/Failing row contains \([\s\S]*\)/, `Failing row contains ${HIDDEN}`)
+        .replace(/(Duplicate entry )'([\s\S]*)'( for key )/, (_, before: string, value: string, after: string) => `${before}'${session.standIn(value, 'value')}'${after}`)
+        .replace(/Key \(([^()]*)\)=\(([\s\S]*?)\)(?= (?:already|is not|is still|conflicts))/g, (whole, names: string, value: string) => {
+            const columns = names.split(', ').map((n) => n.replace(/^"|"$/g, ''));
+            const levels = columns.map((c) => ctx.levelOf(c, tables));
+            if (!levels.some(concealed)) return whole;
+            if (columns.length > 1 || levels[0] === 'hide') return `Key (${names})=(${HIDDEN})`;
+            return `Key (${names})=(${session.standIn(value, columnKind(columns[0], tables[0]) ?? 'value')})`;
+        });
+    for (const quoted of QUOTED_VALUE) {
+        known = known.replace(quoted, (whole, before: string, value: string) => (statement.includes(value) ? whole : `${before}${HIDDEN}`));
+    }
+    return maskProse(known, session, ctx);
 }
 
 /**
@@ -257,8 +315,10 @@ export async function maskQuestion(text: string, session: MaskSession, ctx: Mask
     const looked = ctx.lookUp ? await ctx.lookUp(text) : { spans: [], people: [], complete: true };
     session.valuesChecked = looked.complete;
     const [named] = ctx.findNames ? await ctx.findNames([text], { question: true }) : [[]];
-    const guessed = [...named.map((d) => withoutPossessive(text, widenToWords(text, d))), ...session.knownIn(text)];
-    const masked = session.replace(text, mergeDetections([...findPatterns(text, ctx.patterns), ...looked.spans, ...outside(text, guessed, looked.spans)]));
+    const left = outside(text, named.map((d) => withoutPossessive(text, widenToWords(text, d))), looked.spans);
+    const guessed = withoutEveryday(text, left, { looked: !!ctx.lookUp && looked.complete, schemaWords: ctx.schemaWords });
+    const known = outside(text, session.knownIn(text), looked.spans);
+    const masked = session.replace(text, mergeDetections([...patternsIn(text, ctx), ...looked.spans, ...guessed, ...known]));
     for (const person of looked.people) session.notePerson(person);
     return masked;
 }
@@ -304,12 +364,18 @@ export async function maskSql(sql: string, session: MaskSession, ctx: MaskContex
     const tokens = tokenize(sql, ctx.dialect);
     const tables = statementTables(tokens);
     const insertColumns = insertTargets(tokens);
+    const columnOf = (index: number): string | null => {
+        const target = insertColumns.get(index);
+        if (!target) return columnBefore(tokens, index);
+        // Inside a subquery a value belongs to what it is compared with: `(SELECT email FROM t WHERE id = 1)`.
+        return target.inSubquery ? columnBefore(tokens, index) ?? target.column : target.column;
+    };
     const literals: Literal[] = [];
     tokens.forEach((token, index) => {
         if (token.kind === 'number') {
             literals.push({
                 token, index, contentStart: token.start, contentEnd: token.end, raw: token.value, plain: token.value, quote: null,
-                column: insertColumns.get(index) ?? columnBefore(tokens, index),
+                column: columnOf(index),
             });
             return;
         }
@@ -326,7 +392,7 @@ export async function maskSql(sql: string, session: MaskSession, ctx: MaskContex
             if (backslash) plain = plain.replace(/\\(.)/g, '$1');
             literals.push({
                 token, index, contentStart: token.start + 1, contentEnd: token.start + 1 + inner.length, raw: inner, plain, quote,
-                column: insertColumns.get(index) ?? columnBefore(tokens, index),
+                column: columnOf(index),
             });
         } else if (raw[0] === '$') {
             const tag = /^\$[^$]*\$/.exec(raw)?.[0];
@@ -475,8 +541,8 @@ function columnAt(tokens: SqlToken[], j: number): string | null {
 }
 
 /** For INSERT INTO t (a, b) VALUES (...), (...): the column each value token goes into, by token index. */
-function insertTargets(tokens: SqlToken[]): Map<number, string> {
-    const out = new Map<number, string>();
+function insertTargets(tokens: SqlToken[]): Map<number, { column: string; inSubquery: boolean }> {
+    const out = new Map<number, { column: string; inSubquery: boolean }>();
     for (let i = 0; i < tokens.length; i++) {
         if (tokens[i].value !== 'INSERT') continue;
         let j = i + 1;
@@ -493,10 +559,15 @@ function insertTargets(tokens: SqlToken[]): Map<number, string> {
         j += 2;
         while (j < tokens.length && tokens[j].value === '(' && tokens[j].depth === depth) {
             let position = 0;
+            let subquery: number | null = null;
             j++;
             while (j < tokens.length && !(tokens[j].value === ')' && tokens[j].depth === depth)) {
+                if (subquery !== null && tokens[j].depth < subquery) subquery = null;
+                if (subquery === null && tokens[j].kind === 'word' && tokens[j].value === 'SELECT') subquery = tokens[j].depth;
                 if (tokens[j].value === ',' && tokens[j].depth === depth + 1) position++;
-                else if ((tokens[j].kind === 'string' || tokens[j].kind === 'number') && columns[position]) out.set(j, columns[position]);
+                else if ((tokens[j].kind === 'string' || tokens[j].kind === 'number') && columns[position]) {
+                    out.set(j, { column: columns[position], inSubquery: subquery !== null });
+                }
                 j++;
             }
             j++;
@@ -610,7 +681,7 @@ export async function maskSchemaSamples(schema: DatabaseSchema, ctx: MaskContext
     let next = 0;
     for (const v of values) {
         const names = mayHoldNames(v) ? (named[next++] ?? []) : [];
-        if (names.length || findPatterns(v, ctx.patterns).length) flagged.add(v);
+        if (names.length || patternsIn(v, ctx).length) flagged.add(v);
     }
     const drop = new Set(
         columns

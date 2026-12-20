@@ -34,6 +34,8 @@ export interface AuditScope {
     config: Pick<ToolConfig, 'connectionId' | 'dialect' | 'policy'>;
     /** The MCP host's own name for itself (clientInfo.name), once the handshake has said. */
     client?: string | null;
+    /** Where this call's entries go instead: Ask Star's changes, which have a model and a question to name. */
+    record?: (entry: DecisionRecord) => Promise<void>;
 }
 
 export interface DecisionRecord {
@@ -51,7 +53,7 @@ export interface DecisionRecord {
 }
 
 /** One record covers everything a call ran: its link goes on the last change. */
-function undoFields(entry: DecisionRecord, statement: StatementClassification): { undo?: string; noUndo?: string } {
+export function undoFields(entry: Pick<DecisionRecord, 'undo' | 'statements'>, statement: StatementClassification): { undo?: string; noUndo?: string } {
     if (!entry.undo || statement.kind === 'read' || statement.kind === 'session') return {};
     const { link, reason } = entry.undo;
     if (!link) return reason ? { noUndo: reason } : {};
@@ -67,6 +69,7 @@ function undoFields(entry: DecisionRecord, statement: StatementClassification): 
  * `user` option would only create a way to mislabel the log.
  */
 export async function record(scope: AuditScope, entry: DecisionRecord): Promise<void> {
+    if (scope.record) return scope.record(entry);
     const at = new Date().toISOString();
 
     for (const statement of entry.statements) {

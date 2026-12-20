@@ -3,9 +3,11 @@
 // data. Import transformers.js from here, so the setup has run before a model
 // loads.
 
-import { env } from '@huggingface/transformers';
+import { AutoModelForTokenClassification, AutoTokenizer, env, pipeline } from '@huggingface/transformers';
 
-export * from '@huggingface/transformers';
+// By name: esbuild cannot share an `export *` of a package between the chunks
+// of litedb-mcp that load a model.
+export { AutoModelForTokenClassification, AutoTokenizer, env, pipeline };
 
 // The package loads its ONNX runtime from cdn.jsdelivr.net. The webview CSP
 // does not allow that host, so the app serves the runtime's .mjs and .wasm
@@ -25,8 +27,10 @@ export * from '@huggingface/transformers';
 const vite = (import.meta as ImportMeta & { env?: { PROD?: boolean } }).env;
 const onnxWasm = env.backends.onnx.wasm;
 if (vite && onnxWasm) {
-  const page = (globalThis as unknown as { location: { href: string } }).location.href;
-  onnxWasm.wasmPaths = new URL(vite.PROD ? './onnx/' : '/onnx/', page).href;
+  // In a worker the location is the worker's own script, in assets/.
+  const here = (globalThis as unknown as { location: { href: string } }).location.href;
+  const built = 'document' in globalThis ? './onnx/' : '../onnx/';
+  onnxWasm.wasmPaths = new URL(vite.PROD ? built : '/onnx/', here).href;
 }
 
 // Models are fetched from the Hugging Face CDN rather than looked for on

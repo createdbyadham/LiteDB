@@ -115,6 +115,31 @@ one since, nothing is saved and the grid shows their value. Every change goes in
    **History**, **Saved** scripts and the **Audit** log, where every change
    has its **Undo**.
 
+## Ask Star
+
+**Ask Star** in the header opens a chat beside your tables. Ask in plain words.
+Star runs read-only queries, up to 8 for a question and 50 rows each, and
+answers. Open the queries under an answer to see each one with its rows, and
+check it.
+
+- **Charts.** A number for each month, or for each of up to 12 names, also
+  comes as a chart. With several numbers, choose which one to see. It is drawn
+  on your computer from the rows the query returned.
+- **Changes.** Ask for a change and Star writes the statement. **Review and
+  run** shows how many rows it changes and which, and runs it when you agree.
+  **Undo** is then under the statement, and the change is in the audit log,
+  like any other. Star never runs one on its own, and a read-only connection
+  has no such button.
+- **What leaves your computer.** With a hosted provider, Star asks once for
+  each connection before it sends data. Names, emails, phone numbers, keys and
+  ID numbers go as stand-ins such as `<email_1>`, and the answer you read has
+  the real values. **What Star sent** shows the last request as the provider
+  got it. That catches most personal data, not all of it: names in scripts
+  other than Latin and postcodes are often missed. A column's menu in the
+  table view sets it to **Always mask**, **Hide** or **Never mask**.
+- Star is off on a connection tagged production. The conversation stays in
+  memory and is gone when the connection closes.
+
 ## Schema diagram
 
 **Schema** draws the database as an entity relationship diagram:

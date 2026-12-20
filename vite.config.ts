@@ -72,6 +72,9 @@ export default defineConfig(async () => ({
   },
   // 4. to make use of `TAURI_DEBUG` and other env variables
   envPrefix: ["VITE_", "TAURI_"],
+  // The name finder's worker (src/lib/privacy/names.worker.ts) loads
+  // transformers.js, which is split into chunks: only an ES module worker can be.
+  worker: { format: 'es' },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

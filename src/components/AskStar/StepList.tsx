@@ -2,7 +2,7 @@
 // checked. The rows are the real ones: masking only changes what leaves the
 // computer, never what the panel shows.
 
-import { AlertCircle, Ban, SquarePen } from 'lucide-react';
+import { AlertCircle, PencilLine, SquarePen } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OmittedBlob } from '@/lib/db/blob';
 import type { AskStep } from '@/lib/askStar/loop';
@@ -66,7 +66,7 @@ function Status({ step }: { step: AskStep }) {
     if (step.status === 'write') {
         return (
             <span className="flex items-center gap-1 text-key">
-                <Ban className="h-3 w-3" /> Not run: Ask Star only reads
+                <PencilLine className="h-3 w-3" /> A change, for you to review above
             </span>
         );
     }

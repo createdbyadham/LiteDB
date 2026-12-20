@@ -13,6 +13,7 @@ export default {
 			colors: {
 				border: 'hsl(var(--border))',
 				key: 'hsl(var(--key))',
+				chart: 'hsl(var(--chart))',
 				warning: 'hsl(var(--warning))',
 				positive: 'hsl(var(--positive))',
 				input: 'hsl(var(--input))',
@@ -106,6 +107,11 @@ export default {
 				'scan': {
 					'0%': { transform: 'translateX(-100%)' },
 					'100%': { transform: 'translateX(250%)' }
+				},
+				// A chart in an answer, drawn from its first point on.
+				'draw': {
+					'0%': { clipPath: 'inset(-8px 100% -8px 0)' },
+					'100%': { clipPath: 'inset(-8px -8px -8px 0)' }
 				}
 			},
 			animation: {
@@ -118,7 +124,8 @@ export default {
 				'wave': 'wave 2s ease-in-out infinite',
 				'shimmer': 'shimmer 2.2s linear infinite',
 				'star-arm': 'star-arm 1.2s linear infinite',
-				'scan': 'scan 1.4s ease-in-out infinite'
+				'scan': 'scan 1.4s ease-in-out infinite',
+				'draw': 'draw 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both'
 			}
 		}
 	},

@@ -59,10 +59,12 @@ export interface PromptOptions {
 export function systemPrompt(schema: DatabaseSchema | null, o: PromptOptions): string {
     const rules = [
         'Run a query whenever the answer depends on the data. Never guess a number or a value.',
-        'Only read queries run: SELECT, or WITH ... SELECT. You cannot change data. When the user asks for a change, write the statement in your answer in a ```sql block and say they can open it in the editor to review and run it.',
+        'Only read queries run: SELECT, or WITH ... SELECT. You cannot change data yourself. When the user asks for a change, write the statement in your answer in a ```sql block and say they can review and run it there. Statements in one block run together, all of them or none.',
+        'What became of your earlier changes comes with the next message. One that can be undone has an Undo button under its statement in this chat: when the user asks to undo it, tell them to press that, and write no statement for it. When it has none, write the statement that reverses it.',
         `One statement per query, and at most ${MAX_QUERIES} queries per question.`,
         `A query returns at most ${MAX_ROWS} rows, with the total count when there are more. Let the database do the work: COUNT, SUM, GROUP BY and WHERE rather than reading rows to count them yourself.`,
         'The user sees each query you ran and its rows under your answer, so never repeat the SQL in the answer.',
+        'LiteDB draws a chart under your answer when your last query returned a date or a name and a number on each row, at least three rows. When the user asks for a chart, run a query like that and answer as usual.',
         'Answer briefly, in plain words: a sentence or two with the numbers you found, then a short list only when it helps.',
         'A row may stand for something that did not happen or no longer counts. Look at status, void, deleted, test and archive columns and tables, and at what their codes mean, before counting a row as what the user asked about.',
         'Know what a column holds before you add it up: amounts may be in cents or in more than one currency, and a refund may already be negative.',

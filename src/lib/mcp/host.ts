@@ -20,6 +20,7 @@ import {
 import { buildRequest, type AppAnswer } from '../../../mcp/src/approvalRequest';
 import type { PendingApproval } from '../../../mcp/src/approvals';
 import type { Database } from '../../../mcp/src/catalog';
+import { AgentMasks } from '../../../mcp/src/masking';
 import { DEFAULT_APPROVAL_WAIT_MS, type ToolConfig } from '../../../mcp/src/toolConfig';
 import type { ToolContext } from '../../../mcp/src/tools/query';
 import { registerTools, serverInstructions, type ToolSession } from '../../../mcp/src/tools/register';
@@ -27,11 +28,14 @@ import { captureUndo } from '../../../mcp/src/undoCapture';
 import { announceWhenInitialized } from '@/lib/agentActivity';
 import { approveInAppEnabled, askInWindow } from '@/lib/agentApprovals';
 import { directWritesFor } from '@/lib/agentDirectWrites';
+import { agentMaskingFor } from '@/lib/agentMasking';
 import { inTauri } from '@/lib/db/native';
 import { mcpPolicyFromApp } from '@/lib/mcpHandoff';
+import { regionOf } from '@/lib/privacy/detect';
+import { findNames, nameFinder } from '@/lib/privacy/names';
 import { activeConnection, policyFor } from '@/lib/queryGate';
 import { saveUndoRecord } from '@/lib/db/undoCapture';
-import { AppFileDatabase, AppMySqlDatabase, AppPostgresDatabase, AppSqliteDatabase } from './appDatabase';
+import { databaseForModel } from './appDatabase';
 
 type McpEvent =
     | { kind: 'open'; session: number }
@@ -141,14 +145,7 @@ class Target {
                 : `${active.postgres?.username ?? ''}@${active.id}`;
         const fingerprint = [active.dialect, active.id, target, policy].join('\0');
         if (!this.db || this.fingerprint !== fingerprint) {
-            const writable = policy !== 'read-only';
-            const next = active.dataFile
-                ? new AppFileDatabase(active.id)
-                : active.dialect === 'sqlite'
-                  ? new AppSqliteDatabase(target, writable)
-                  : active.dialect === 'mysql'
-                    ? new AppMySqlDatabase(active.id, writable)
-                    : new AppPostgresDatabase(active.id, writable);
+            const next = databaseForModel({ ...active, path: active.sqlitePath }, policy !== 'read-only');
             const previous = this.db;
             this.db = next;
             this.fingerprint = fingerprint;
@@ -160,6 +157,8 @@ class Target {
                 dialect: active.dialect,
                 target,
                 connectionId: active.id,
+                label: active.label,
+                masking: agentMaskingFor(active.id, active.production),
                 policy,
                 maxRows: MAX_ROWS,
                 embeddingModelId: EMBEDDING_MODEL,
@@ -176,6 +175,9 @@ const target = new Target();
 
 /** One agent's view: the shared target, stamped with that agent's name. */
 class AppToolSession implements ToolSession {
+    /** The placeholders this agent has been given, and nobody else. */
+    private readonly masks = new AgentMasks({ find: findNames, status: nameFinder.status }, { defaultCountry: regionOf(navigator.language) });
+
     constructor(private readonly client: () => string | null) {}
 
     run<T>(work: (ctx: ToolContext) => Promise<T>): Promise<T> {
@@ -202,6 +204,7 @@ class AppToolSession implements ToolSession {
                       )
                 : undefined,
             undo: (statements) => captureUndo(db, statements, config.connectionId, saveUndoRecord),
+            mask: this.masks.for(db, config.connectionId, config.masking),
         };
     }
 }

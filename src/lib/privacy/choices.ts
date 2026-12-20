@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 import { COLUMN_CHOICES, type ColumnChoice } from './columns';
 
 const STORAGE_KEY = 'columnPrivacy';
-const EVENT = 'columnPrivacyChanged';
+export const COLUMN_CHOICES_CHANGED = 'columnPrivacyChanged';
 
 type Store = Record<string, Record<string, ColumnChoice>>;
 
@@ -30,6 +30,11 @@ export function columnChoice(connectionId: string, table: string, column: string
     return choice && COLUMN_CHOICES.includes(choice) ? choice : undefined;
 }
 
+/** Every choice on a connection, by `table.column` in lower case: as MaskRules wants them. */
+export function columnChoices(connectionId: string): Record<string, ColumnChoice> {
+    return read()[connectionId] ?? {};
+}
+
 export function setColumnChoice(connectionId: string, table: string, column: string, choice: ColumnChoice | null): void {
     const store = { ...read() };
     const forConnection = { ...(store[connectionId] ?? {}) };
@@ -43,12 +48,12 @@ export function setColumnChoice(connectionId: string, table: string, column: str
     } catch (error) {
         console.error('Failed to save the column privacy choice:', error);
     }
-    window.dispatchEvent(new CustomEvent(EVENT));
+    window.dispatchEvent(new CustomEvent(COLUMN_CHOICES_CHANGED));
 }
 
 function subscribe(listener: () => void): () => void {
-    window.addEventListener(EVENT, listener);
-    return () => window.removeEventListener(EVENT, listener);
+    window.addEventListener(COLUMN_CHOICES_CHANGED, listener);
+    return () => window.removeEventListener(COLUMN_CHOICES_CHANGED, listener);
 }
 
 export function useColumnChoice(connectionId: string, table: string, column: string): ColumnChoice | undefined {

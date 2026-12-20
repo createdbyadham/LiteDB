@@ -77,7 +77,7 @@ function formatCount(value: number): string {
 function ImpactLine({ preview }: { preview: ImpactEstimate }) {
     const { exactRows, estimatedRows, tableRows, tableRowsCapped, error, statement } = preview;
     // The table is named in the reason above the SQL, so the line leaves it out.
-    const line = affectedLine({ rows: exactRows, tableRows, tableRowsCapped, unbounded: statement.unbounded }, formatCount);
+    const line = affectedLine({ rows: exactRows, tableRows, tableRowsCapped, unbounded: statement.unbounded, verb: statement.verb }, formatCount);
     if (line) {
         return <span className={line.everyRow ? 'text-destructive font-medium' : ''}>{line.text}</span>;
     }

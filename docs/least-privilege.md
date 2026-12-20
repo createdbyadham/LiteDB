@@ -232,6 +232,10 @@ They stop different mistakes.
   whatever sent it. Inside what it may do, it cannot tell a careful UPDATE from
   a careless one, shows you nothing, and keeps nothing to undo.
 
+The same goes for columns. [Masking](mcp.md#personal-data) changes what an
+agent is shown, and a column grant decides what it can read. Use a grant for a
+column it must never see, and masking for the ones it has to work with.
+
 On a production database, have both. The production tag belongs to a saved
 connection, so tag the agent's connection too: it then opens in Read-only, for
 you and for the agent, and small changes without asking stay off. Sign it in

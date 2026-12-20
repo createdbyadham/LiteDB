@@ -13,6 +13,12 @@ import { COLUMN_CHOICES, columnKind, type ColumnChoice } from '@/lib/privacy/col
 
 const CHOSEN: Record<ColumnChoice, string> = { mask: 'Always', hide: 'Hidden', show: 'Never' };
 
+const CHOICE_NOTE: Record<ColumnChoice, string> = {
+  mask: 'Star and agents get a stand-in for every value here.',
+  hide: 'Star and agents see that the column exists, never its values.',
+  show: 'Star and agents get the values as they are.',
+};
+
 /** What Automatic does with a column, from its name. */
 function automatic(kind: ReturnType<typeof columnKind>): string {
   if (kind === 'password') return 'Automatic hides every value here: the name says it holds secrets. Star never sees them, not even as stand-ins.';
@@ -21,8 +27,8 @@ function automatic(kind: ReturnType<typeof columnKind>): string {
 }
 
 /**
- * Whether a column's values are masked before an AI request: by what the
- * column is called and what a value looks like (the default), always,
+ * Whether a column's values are masked before Star or an agent gets them: by
+ * what the column is called and what a value looks like (the default), always,
  * hidden altogether, or never. Saved per connection.
  */
 export function MaskChoiceMenu({ connectionId, table, column }: { connectionId: string; table: string; column: string }) {
@@ -46,7 +52,7 @@ export function MaskChoiceMenu({ connectionId, table, column }: { connectionId: 
         </DropdownMenuRadioGroup>
         <DropdownMenuSeparator />
         <p className="px-2 py-1.5 text-[11px] leading-snug text-muted-foreground">
-          {choice === 'hide' ? 'Hidden: Star sees that the column exists, never its values.' : automatic(kind)}
+          {choice ? CHOICE_NOTE[choice] : `${automatic(kind)} Agents get the same where Settings → Agents masks for them.`}
         </p>
       </DropdownMenuSubContent>
     </DropdownMenuSub>

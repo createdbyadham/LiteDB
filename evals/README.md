@@ -610,6 +610,15 @@ one SQLite database, both models are from one family, and only the facts asked
 for are graded, so a wrong supporting detail ("across 930 invoices", when it
 was 930 lines) does not fail an answer.
 
+**After that**, on 2026-12-20, two rules of the prompt were reworded: how Star
+writes a change, now that it can be reviewed and run from the chat, and that
+LiteDB draws charts itself. The open questions were asked again with
+`qwen4-35b-a3b`: 70/72 (97.2%), against 71/72 before. The difference has an
+interval of -8 to +4 points, so it shows nothing either way. The same day a
+rule about Undo was added, and the results of counts and comparisons on private
+columns stopped being masked: 71/72. The sealed questions had been read by then
+and were not asked again.
+
 **What changed between the two runs**, all in the app itself:
 
 - A number in the answer that no query returned, and that cannot be worked out

@@ -5,6 +5,7 @@
 // connection it has open. Kept free of Node so the app can serve the same
 // tools.
 
+import type { Masking } from '../../src/lib/privacy/columns';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { SafetyPolicy } from '../../src/lib/sqlPolicy';
 import type { DirectWrites } from './directWrites';
@@ -19,6 +20,8 @@ export interface ToolConfig {
     target: string;
     /** Stable identity, shared with the desktop app. Never holds credentials. */
     connectionId: string;
+    /** What the app calls it, `sqlite:shop.db`, which is how its own entries in the audit log name it. */
+    label?: string;
     policy: SafetyPolicy;
     /** Hard cap on rows returned by one tool call. */
     maxRows: number;
@@ -34,6 +37,8 @@ export interface ToolConfig {
      * absent: every write waits for approval.
      */
     directWrites?: DirectWrites | null;
+    /** Personal data to mask before an agent sees it (masking.ts). Null or absent: values go as they are. */
+    masking?: Masking | null;
     /**
      * A CSV, Excel or JSON file the app opened as a read-only copy: no mode
      * makes it writable, so a refusal says so instead of suggesting one.

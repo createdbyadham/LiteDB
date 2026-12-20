@@ -96,6 +96,9 @@ and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
   edits, imports and new tables: what a change touches is saved before it runs,
   and Undo puts it back without overwriting anything changed since.
   [What Undo covers](docs/write-safety.md#undo).
+- **Personal data masked from agents**, per connection: an agent reads
+  `<email_1>`, can use it in its SQL, and you see the real value when you
+  approve. [What it covers](docs/mcp.md#personal-data).
 - **Audit log** of every statement a model writes and every change you make by
   hand, with who or what wrote it and who approved it.
 - **Production tag**: the connection starts read-only for you and for agents,
@@ -116,7 +119,9 @@ and on [Glama](https://glama.ai/mcp/servers/createdbyadham/LiteDB).
 - **Text to SQL** (`Ctrl/Cmd+K`), **Explain** and **Fix with AI**, with OpenAI,
   Anthropic, Gemini, any OpenAI-compatible endpoint, or Ollama on your machine.
 - **Ask Star** about your data in plain words. Star runs read-only queries,
-  shows every one with its rows, and answers. Names, emails and other personal
+  shows every one with its rows, and answers, with a chart where one helps. Ask
+  for a change and you review the rows before you run it, with Undo after.
+  Names, emails and other personal
   values are swapped for stand-ins on your computer before a model sees them.
   That catches most personal data, not all of it, and Star is off on a
   connection tagged production.

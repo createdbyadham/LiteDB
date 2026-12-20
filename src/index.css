@@ -39,6 +39,7 @@
     --ring: 240 5% 60%;
 
     --key: 32 92% 40%;
+    --chart: 212 75% 51%;
     --warning: 22 88% 44%;
     --positive: 151 60% 33%;
 
@@ -105,6 +106,7 @@
 
     /* Signature: the amber key. Primary/foreign keys and selection only. */
     --key: 38 92% 58%;
+    --chart: 211 84% 56%;
     --warning: 24 85% 60%;
     --positive: 151 50% 53%;        /* #4cc38a */
 

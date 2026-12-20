@@ -114,6 +114,7 @@ For PostgreSQL or MySQL (`mysql://` or `mariadb://`), swap the env block:
 | `LITEDB_SQLITE_PATH` | unset | Path to a SQLite file. Mutually exclusive with the next. Wins over the app. |
 | `LITEDB_DATABASE_URL` | unset | `postgres://…`, `mysql://…` or `mariadb://…` connection string. Wins over the app. |
 | `LITEDB_POLICY` | app dropdown, or `read-only` for env | `read-only`, `guarded`, or `unrestricted`. |
+| `LITEDB_MASK` | the app's setting, or `off` for env | `on` masks personal data: see [below](#masking-personal-data). |
 | `LITEDB_MAX_ROWS` | `200` | Cap on rows returned by one tool call. |
 | `LITEDB_AUDIT_PATH` | the desktop app's log | Where statements are recorded. |
 | `LITEDB_EMBEDDING_MODEL` | `minilm` | `minilm` (384d), `bge-base` (768d), `bge-large` (1024d). |
@@ -277,6 +278,31 @@ up to 5,000 rows. **Undo** in the app puts it back, cascades, triggers and whole
 scripts included, and leaves alone any row that changed again since. What it
 does not cover, the approval says beforehand and the audit entry afterwards.
 [The whole list](https://github.com/createdbyadham/litedb/blob/main/docs/write-safety.md#undo).
+
+### Masking personal data
+
+With `LITEDB_MASK=on`, names, emails, phone numbers, keys and ID numbers reach
+the agent as placeholders such as `<email_1>`, in rows, sample values, errors
+and previews. The same value is always the same placeholder for as long as the
+server runs. The agent writes `WHERE email = '<email_1>'`, and the server puts
+the real value in before it runs the statement.
+
+When it follows the LiteDB app, the app decides: Settings → Agents → **Mask
+personal data from agents** for that connection, on from the start where it is
+tagged production, and every column set to **Always mask** or **Hide** there.
+`LITEDB_MASK=on` adds to that and never takes away. The app will not hand a
+connection with something to mask to a version before 0.4.0, which would pass
+the values on.
+
+Columns are recognised by their names and values by their shape. Names in free
+text are found by a 15 MB model that runs in this process and needs
+`npm install @huggingface/transformers@4`, the same optional package as
+`semantic_search`. Without it, answers with text in them say that names were not
+looked for.
+
+It is not access control. An agent can test a value with `WHERE`, and the audit
+log holds the real SQL. For a column it must not read, use an
+[account that cannot](https://github.com/createdbyadham/LiteDB/blob/main/docs/least-privilege.md#columns-it-may-not-read).
 
 ### What it does not do
 

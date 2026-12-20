@@ -1,4 +1,5 @@
-// An agent wants to change the database: the card that decides.
+// An agent wants to change the database: the card that decides. Ask Star's
+// changes come here too, when the user chooses Review and run.
 //
 // litedb-mcp holds the write and waits (see src/lib/agentApproval.ts). This
 // shows what it would do, the statement, the exact row count, the rows it
@@ -7,6 +8,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { AgentIcon } from '@/components/AgentIcon';
+import { StarGlyph } from '@/components/AskStar/StarGlyph';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -18,7 +20,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { agentName } from '@/components/Mascot/narrate';
-import { columnIndex, type ApprovalDiff, type ApprovalRequest, type ApprovalStatement } from '@/lib/agentApproval';
+import { calledBy, columnIndex, type ApprovalDiff, type ApprovalRequest, type ApprovalStatement } from '@/lib/agentApproval';
 import { answerApproval, onApprovalsChange, pendingApprovals } from '@/lib/agentApprovals';
 import { useConnections } from '@/lib/db/connections';
 import { affectedLine } from '@/lib/impactPreview';
@@ -36,8 +38,8 @@ function connectionName(request: ApprovalRequest, names: Map<string, string>): s
 }
 
 function ImpactLine({ statement }: { statement: ApprovalStatement }) {
-  const { affectedRows, estimatedRows, tableRows, tableRowsCapped, table, unbounded } = statement;
-  const line = affectedLine({ rows: affectedRows, tableRows, tableRowsCapped, unbounded, table });
+  const { affectedRows, estimatedRows, tableRows, tableRowsCapped, table, unbounded, verb } = statement;
+  const line = affectedLine({ rows: affectedRows, tableRows, tableRowsCapped, unbounded, verb, table });
   if (line) return <span className={line.everyRow ? 'font-medium text-destructive' : ''}>{line.text}</span>;
   const where = table ? ` in ${table}` : '';
   if (unbounded) return <span className="font-medium text-destructive">Affects every row{where}</span>;
@@ -58,7 +60,7 @@ function DiffTable({ diff, affected }: { diff: ApprovalDiff; affected: number | 
     ? `, the first ${count(diff.rows.length)}${affected !== null ? ` of ${count(affected)}` : ''}`
     : '';
 
-  // An UPDATE shows the first column, to say which row, and every column it sets.
+  // An UPDATE shows the first column and what the row is called, to say which row, and every column it sets.
   const changed = new Map<number, string[]>();
   for (const change of diff.changes ?? []) {
     const index = columnIndex(diff.columns, change.column);
@@ -66,7 +68,7 @@ function DiffTable({ diff, affected }: { diff: ApprovalDiff; affected: number | 
   }
   const visible =
     diff.mode === 'update'
-      ? [...new Set([0, ...changed.keys()])].filter((i) => i < diff.columns.length).sort((a, b) => a - b)
+      ? [...new Set([0, ...calledBy(diff.columns), ...changed.keys()])].filter((i) => i < diff.columns.length).sort((a, b) => a - b)
       : diff.columns.map((_, i) => i);
 
   return (
@@ -158,7 +160,8 @@ export function AgentApprovalDialog() {
   if (!request) return null;
 
   const names = new Map(connections.map((c) => [c.id, c.name]));
-  const agent = agentName(request.client);
+  const star = request.from === 'star';
+  const agent = star ? 'Star' : agentName(request.client);
   const target = connectionName(request, names);
   const confirmed = !request.requireTypedConfirmation || typed.trim() === request.confirmPhrase.trim();
   const writes = request.statements.filter((s) => s.kind !== 'read');
@@ -181,11 +184,11 @@ export function AgentApprovalDialog() {
       <DialogContent data-mascot-perch="approval" className="z-[61] sm:max-w-[640px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <AgentIcon client={request.client} className="h-4 w-4 text-key" />
-            {agent} wants to change {target}
+            {star ? <StarGlyph size={16} className="text-key" /> : <AgentIcon client={request.client} className="h-4 w-4 text-key" />}
+            {star ? `Run Star's change on ${target}?` : `${agent} wants to change ${target}`}
           </DialogTitle>
           <DialogDescription>
-            {request.reason} Nothing runs until you approve it here.
+            {request.reason} {star ? 'Nothing has run yet.' : 'Nothing runs until you approve it here.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -208,7 +211,7 @@ export function AgentApprovalDialog() {
         {request.requireTypedConfirmation && (
           <div className="space-y-1.5">
             <p className="text-xs text-muted-foreground">
-              This destroys data with nothing limiting it. Type <span className="font-mono font-medium text-foreground">{request.confirmPhrase}</span> to approve.
+              This destroys data with nothing limiting it. Type <span className="font-mono font-medium text-foreground">{request.confirmPhrase}</span> to {star ? 'run it' : 'approve'}.
             </p>
             <Input value={typed} onChange={(e) => setTyped(e.target.value)} className="h-8 font-mono text-sm" autoFocus />
           </div>
@@ -217,18 +220,18 @@ export function AgentApprovalDialog() {
         <DialogFooter className="items-center gap-2 sm:justify-between">
           <span className="text-xs text-muted-foreground">
             {requests.length > 1 ? `${requests.length - 1} more waiting · ` : ''}
-            {agent} is waiting · expires in <Countdown key={request.token} until={request.expiresAt} />
+            {star ? 'Expires' : `${agent} is waiting · expires`} in <Countdown key={request.token} until={request.expiresAt} />
           </span>
           <div className="flex gap-2">
             <Button variant="outline" onClick={() => void answer('declined')} disabled={sending}>
-              Decline
+              {star ? 'Cancel' : 'Decline'}
             </Button>
             <Button
               variant={request.destructive ? 'destructive' : 'default'}
               onClick={() => void answer('approved')}
               disabled={sending || !confirmed}
             >
-              Approve
+              {star ? 'Run' : 'Approve'}
             </Button>
           </div>
         </DialogFooter>

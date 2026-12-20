@@ -79,6 +79,22 @@ const BESIDE_A_NAME = words(`
     dakota indiana montana nevada texas florida washington london paris berlin rome milan madrid lisbon vienna florence
     venice sydney melbourne adelaide york boston austin dallas houston denver phoenix chicago lincoln jackson madison
     dubai doha cairo lagos nairobi delhi tokyo seoul
+    sweden norway denmark finland iceland hungary romania bulgaria croatia serbia slovakia slovenia ukraine czechia estonia
+    latvia lithuania argentina colombia ecuador uruguay morocco tunisia algeria libya iraq iran syria yemen oman qatar kuwait
+    bahrain emirates uae uk usa vietnam thailand indonesia malaysia singapore philippines taiwan nepal bangladesh
+`);
+
+/**
+ * How people talk to a chat, and how they ask for reports. The name model has
+ * learned from documents: "undo that" and "in usd" look like names to it.
+ */
+const NOT_A_NAME = words(`
+    undo undone undoing redo revert reverted reverting rollback retry retrying rerun pls plz please thx thanks thank ty cheers ok
+    okay kk yes yep yeah yup yea nah nope nvm nevermind mind lol lmao wtf omg hmm hm huh oops wow cool nice awesome perfect hey
+    hi hello bye ahead continue cancel wait star litedb sql csv json excel xlsx pdf chart charts graph plot histogram avg
+    ytd mtd qtd yoy mrr arr arpu aov ltv cac gmv churn churned kpi kpis vat usd eur gbp aed euro euros dollar dollars pounds
+    cents desc asc sku skus uuid uuids url urls null nulls query queries rename renamed archive archived upgrade upgraded
+    downgrade downgraded summarize summarise bestseller bestsellers export exported import imported
 `);
 
 /**
@@ -134,6 +150,14 @@ const MAYBE_A_NAME = words(`
     various versus very via view violet visit visits walker wall want wants ward warehouse waters way week weekly weeks
     weight well wells went west whether while white whoever whole wide will win winter wise within without wolf wood woods
     word work worked works worse worth write written wrong year yearly years yesterday yet young zero
+    american british chinese dutch european german indian italian japanese spanish swedish
+`);
+
+/** Everyday words that are first names too: with another word after them, as in "rose carter", they are kept as one. */
+const FIRST_NAMES = words(`
+    adelaide april art august austin bill carolina chad chase dawn florence georgia hunter israel jackson jordan june king lee
+    lincoln london madison mark mason may olive paris pearl prince rich rob rose ruby sage summer sunny sydney taylor violet
+    virginia will
 `);
 
 /** An everyday word in any of its forms: showing, shows and showed are show. */
@@ -189,6 +213,47 @@ export function wordsOf(text: string): Word[] {
         if (out.length >= MAX_WORDS) break;
     }
     return out;
+}
+
+/** `customer_orders` is customer and orders, `createdAt` is created and at. */
+export function wordsInSchema(schema: DatabaseSchema): Set<string> {
+    const names = schema.tables.flatMap((t) => [t.name, ...t.columns.map((c) => c.name)]);
+    return new Set(names.flatMap((n) => n.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u)).filter((w) => w.length > 2));
+}
+
+/**
+ * The name model's guesses about a question, without the ones that are only
+ * everyday words: it sees a name in "undo", "same for germany" and "delete
+ * them". `looked`: the database was asked about every word, so a lower case
+ * "rose" that is left is no customer. `schemaWords` are sent with the schema anyway.
+ */
+export function withoutEveryday(text: string, spans: Detection[], o: { looked: boolean; schemaWords?: ReadonlySet<string> }): Detection[] {
+    if (!spans.length) return spans;
+    const all = wordsOf(text);
+    const plain = (w: Word) => {
+        if (NOT_A_NAME.has(w.key)) return true;
+        if (w.capital && !w.startsSentence) return o.looked && BESIDE_A_NAME.has(w.key);
+        return BESIDE_A_NAME.has(w.key) || !!o.schemaWords?.has(w.key) || (o.looked && everyday(w.key));
+    };
+    // "april" and "jones", guessed apart, are one name.
+    const whole: Detection[] = [];
+    for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+        const last = whole[whole.length - 1];
+        if (last && last.kind === 'name' && span.kind === 'name' && /^ ?$/.test(text.slice(last.end, span.start))) whole[whole.length - 1] = { ...last, end: Math.max(last.end, span.end) };
+        else whole.push(span);
+    }
+    return whole.flatMap((span) => {
+        if (span.kind !== 'name') return [span];
+        const inside = all.filter((w) => w.start < span.end && w.end > span.start);
+        if (!inside.length) return [span];
+        const named = inside.some((w, i) => FIRST_NAMES.has(w.key) && inside[i + 1]?.joined && !NOT_A_NAME.has(inside[i + 1].key) && !BESIDE_A_NAME.has(inside[i + 1].key));
+        if (!named && inside.every(plain)) return [];
+        // "undo bruno" is one guess: the name is the rest of it. Other words stay, "Will Smith" is whole.
+        let [first, last] = [0, inside.length - 1];
+        while (NOT_A_NAME.has(inside[first].key)) first++;
+        while (NOT_A_NAME.has(inside[last].key)) last--;
+        return [{ ...span, start: first ? inside[first].start : span.start, end: last < inside.length - 1 ? inside[last].end : span.end }];
+    });
 }
 
 interface Column {

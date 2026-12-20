@@ -35,9 +35,10 @@ import type { StatementClassification } from '../../../src/lib/sqlClassifier';
 import { evaluateScript, type GateDecision } from '../../../src/lib/sqlPolicy';
 import type { AppAnswer } from '../approvalRequest';
 import * as approvals from '../approvals';
-import { record } from '../audit';
+import { record, type DecisionRecord } from '../audit';
 import { TooManyChangesError, type Database, type QueryResult } from '../catalog';
 import { countedRows, directVerdict, type DirectWrites } from '../directWrites';
+import type { AgentMask } from '../masking';
 import { formatCount, pluralRows, renderTable } from '../render';
 import type { ToolConfig } from '../toolConfig';
 import type { UndoNote } from '../../../src/lib/undoWrite';
@@ -60,6 +61,10 @@ export interface ToolContext {
     approve?: (approval: approvals.PendingApproval) => Promise<AppAnswer>;
     /** Save what a write is about to change, for Undo. Absent: no Undo. */
     undo?: (statements: StatementClassification[]) => Promise<CaptureResult>;
+    /** Personal data is masked in what this call returns. Absent: values go as they are. */
+    mask?: AgentMask;
+    /** Where the audit entries go, when not to the log as an agent's (audit.ts). */
+    record?: (entry: DecisionRecord) => Promise<void>;
 }
 
 export interface ToolResult {
@@ -72,11 +77,22 @@ function previewRunner(db: Database): PreviewRunner {
     return async (sql: string) => (await db.read(sql)).rows;
 }
 
-function describeStatement(statement: StatementClassification, index: number): string {
+/** What each write would change, counted without running it. */
+async function measureWrites(db: Database, statements: StatementClassification[]): Promise<ImpactEstimate[]> {
+    const runner = previewRunner(db);
+    const estimates: ImpactEstimate[] = [];
+    for (const statement of statements) {
+        if (statement.kind === 'read') continue;
+        estimates.push(await previewStatement(statement, db.dialect, runner));
+    }
+    return estimates;
+}
+
+function describeStatement(statement: StatementClassification, index: number, written: string): string {
     const parts: string[] = [statement.kind];
     if (statement.table) parts.push(`table: ${statement.table}`);
     if (statement.unbounded) parts.push('unbounded (no WHERE clause)');
-    return `  ${index + 1}. ${statement.sql}\n     ${parts.join(' · ')}, ${statement.reason}`;
+    return `  ${index + 1}. ${written}\n     ${parts.join(' · ')}, ${statement.reason}`;
 }
 
 function describeImpact(estimate: ImpactEstimate): string {
@@ -118,6 +134,17 @@ function describeImpact(estimate: ImpactEstimate): string {
     return lines.join('\n');
 }
 
+/** An estimate as the agent may see it: a plan and an error repeat the values the statement has. */
+async function impactFor(ctx: ToolContext, estimate: ImpactEstimate): Promise<ImpactEstimate> {
+    if (!ctx.mask) return estimate;
+    const masked = (text: string) => (ctx.mask as AgentMask).message(text, estimate.statement.sql);
+    return {
+        ...estimate,
+        error: estimate.error && (await masked(estimate.error)),
+        plan: estimate.plan && (await masked(estimate.plan)),
+    };
+}
+
 function footer(decision: GateDecision): string {
     return `Policy in force: ${decision.appliedPolicy} · assessed as: ${decision.kind}`;
 }
@@ -156,27 +183,31 @@ async function runApprovedStatements(
     return db.writeAll(statements.map((statement) => statement.sql));
 }
 
-function renderResults(
+async function renderResults(
+    ctx: ToolContext,
     statements: StatementClassification[],
+    written: string[],
     results: QueryResult[],
-    maxRows: number,
-): string {
-    return results
-        .map((result, i) => {
-            const prefix = results.length > 1 ? `Statement ${i + 1}: ${statements[i].sql}\n` : '';
-            if (result.columns.length === 0) {
-                return `${prefix}${pluralRows(result.rowsAffected)} changed.`;
-            }
-            const returned = result.truncated
-                ? `The first ${pluralRows(result.rows.length)}`
-                : pluralRows(result.rows.length);
-            return `${prefix}${returned} returned.\n\n${renderTable(
-                result.columns,
-                result.rows,
-                { maxRows },
-            )}`;
-        })
-        .join('\n\n');
+): Promise<string> {
+    const { maxRows } = ctx.config;
+    const parts: string[] = [];
+    for (const [i, result] of results.entries()) {
+        const prefix = results.length > 1 ? `Statement ${i + 1}: ${written[i]}\n` : '';
+        if (result.columns.length === 0) {
+            parts.push(`${prefix}${pluralRows(result.rowsAffected)} changed.`);
+            continue;
+        }
+        const total = result.rows.length;
+        const returned = result.truncated ? `The first ${pluralRows(total)}` : pluralRows(total);
+        const rows = ctx.mask ? await ctx.mask.rows(statements[i].sql, result, maxRows) : result.rows;
+        parts.push(`${prefix}${returned} returned.\n\n${renderTable(result.columns, rows, { maxRows, total })}`);
+    }
+    return parts.join('\n\n');
+}
+
+/** A database's error about what ran, as the agent may see it. */
+async function errorFor(ctx: ToolContext, message: string, statements: StatementClassification[]): Promise<string> {
+    return ctx.mask ? ctx.mask.message(message, statements.map((s) => s.sql).join(';\n')) : message;
 }
 
 /** Rows the writes in a run changed. RETURNING reports them as rows, not rowsAffected. */
@@ -213,6 +244,7 @@ async function flushNote(db: Database): Promise<string> {
 async function runDirect(
     ctx: ToolContext,
     decision: GateDecision,
+    written: string[],
     limit: DirectWrites,
     counted: number,
 ): Promise<ToolResult | null> {
@@ -239,7 +271,7 @@ async function runDirect(
             text:
                 `Executed without approval: this connection lets agents change up to ` +
                 `${pluralRows(limit.maxRows)} in one call.\n\n` +
-                renderResults(statements, results, ctx.config.maxRows) +
+                (await renderResults(ctx, statements, written, results)) +
                 note,
         };
     } catch (error) {
@@ -255,7 +287,7 @@ async function runDirect(
             directLimit: limit.maxRows,
         });
         if (error instanceof TooManyChangesError) return null;
-        return { text: `Execution failed: ${message}`, isError: true };
+        return { text: `Execution failed: ${await errorFor(ctx, message, statements)}`, isError: true };
     }
 }
 
@@ -299,24 +331,30 @@ export interface QueryOptions {
     direct?: boolean;
 }
 
-export async function runQuery(ctx: ToolContext, sql: string, options: QueryOptions = {}): Promise<ToolResult> {
+export async function runQuery(ctx: ToolContext, sent: string, options: QueryOptions = {}): Promise<ToolResult> {
+    // Placeholders an agent was given for personal values get their values back here, before anything reads the SQL.
+    const inbound = ctx.mask?.sqlFromAgent(sent) ?? { sql: sent };
+    const sql = 'sql' in inbound ? inbound.sql : sent;
     // Provenance is always 'ai'. That is not a default, it is what MCP means,
     // and it is what holds generated SQL to the policy floor no matter how
     // permissively the server was started.
     const decision = evaluateScript(sql, ctx.config.policy, 'ai', ctx.config.readOnlyCopy ?? false, ctx.db.dialect);
 
-    if (decision.action === 'block') {
+    const refused = 'refused' in inbound ? inbound.refused : decision.action === 'block' ? decision.reason : null;
+    if (refused !== null) {
         await record(ctx, {
             statements: decision.statements,
             decision: 'blocked',
             outcome: 'not-run',
-            error: decision.reason,
+            error: refused,
         });
         return {
-            text: ['REFUSED: nothing ran.', '', decision.reason, '', footer(decision)].join('\n'),
+            text: ['REFUSED: nothing ran.', '', refused, '', footer(decision)].join('\n'),
             isError: true,
         };
     }
+
+    const written = ctx.mask ? await ctx.mask.asWritten(sent, decision.statements) : decision.statements.map((s) => s.sql);
 
     if (decision.action === 'allow') {
         // Only reads reach here: `unrestricted` is floored to `guarded` for
@@ -332,7 +370,7 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
                 durationMs: Date.now() - started,
                 actualRows: results.reduce((sum, r) => sum + r.rows.length, 0),
             });
-            return { text: renderResults(decision.statements, results, ctx.config.maxRows) };
+            return { text: await renderResults(ctx, decision.statements, written, results) };
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             await record(ctx, {
@@ -342,17 +380,12 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
                 error: message,
                 durationMs: Date.now() - started,
             });
-            return { text: `Query failed: ${message}`, isError: true };
+            return { text: `Query failed: ${await errorFor(ctx, message, decision.statements)}`, isError: true };
         }
     }
 
     // confirm, measure the impact, hand back a token, run nothing.
-    const runner = previewRunner(ctx.db);
-    const estimates: ImpactEstimate[] = [];
-    for (const statement of decision.statements) {
-        if (statement.kind === 'read') continue;
-        estimates.push(await previewStatement(statement, ctx.db.dialect, runner));
-    }
+    const estimates = await measureWrites(ctx.db, decision.statements);
 
     // Asked to write now: run it if it is small enough and the person at
     // LiteDB allowed that for this connection, else say why it waits.
@@ -361,7 +394,7 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
         const limit = ctx.config.directWrites;
         const verdict = limit ? directVerdict(decision, estimates, limit) : null;
         if (limit && verdict?.run) {
-            const ran = await runDirect(ctx, decision, limit, verdict.rows);
+            const ran = await runDirect(ctx, decision, written, limit, verdict.rows);
             if (ran) return ran;
             notDirect = `it changed more than ${pluralRows(limit.maxRows)} when it ran, so it was rolled back`;
         } else {
@@ -377,6 +410,8 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
         estimates,
         ctx.config.connectionId,
         ctx.config.target,
+        undefined,
+        written,
     );
 
     // Logged now, before anything is approved. A write the agent proposed and
@@ -388,12 +423,12 @@ export async function runQuery(ctx: ToolContext, sql: string, options: QueryOpti
         estimatedRows: totalEstimate(estimates),
     });
 
-    const body = decision.statements.map((statement, i) => {
+    const body: string[] = [];
+    for (const [i, statement] of decision.statements.entries()) {
         const estimate = estimates.find((e) => e.statement === statement);
-        return estimate
-            ? `${describeStatement(statement, i)}\n${describeImpact(estimate)}`
-            : describeStatement(statement, i);
-    });
+        const described = describeStatement(statement, i, written[i]);
+        body.push(estimate ? `${described}\n${describeImpact(await impactFor(ctx, estimate))}` : described);
+    }
 
     const typedWarning = decision.requireTypedConfirmation
         ? '\nThis destroys data with no predicate bounding it. Check the row count ' +
@@ -459,7 +494,26 @@ const DECLINED_TEXT = [
         'or work around it; ask them what they want instead.',
 ].join('\n');
 
-export async function runApproved(ctx: ToolContext, token: string): Promise<ToolResult> {
+/** What became of an approved write. */
+export type ApprovedRun =
+    | { status: 'unknown'; message: string }
+    | { status: 'waiting'; approval: approvals.PendingApproval }
+    | { status: 'declined' }
+    | {
+          status: 'done';
+          approval: approvals.PendingApproval;
+          results: QueryResult[];
+          /** What the preview said, and what the database says it changed. */
+          estimated: number | null;
+          actualRows: number;
+          /** Something to add, such as a write the app cannot see yet. Empty when there is nothing. */
+          note: string;
+      }
+    /** `stale`: more rows than were approved, so it was rolled back. */
+    | { status: 'failed'; approval: approvals.PendingApproval; message: string; stale: boolean };
+
+/** Ask where there is someone to ask, then run what `token` holds, log it and save its Undo. */
+export async function executeApproval(ctx: ToolContext, token: string): Promise<ApprovedRun> {
     // With LiteDB open, the window decides: the host may have asked, or may
     // run tools without asking (Cursor's auto-run), and either way nothing
     // runs until someone clicks Approve in the app.
@@ -468,10 +522,10 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
         try {
             held = approvals.peek(token, ctx.config.connectionId, ctx.config.target);
         } catch (error) {
-            return { text: error instanceof Error ? error.message : String(error), isError: true };
+            return { status: 'unknown', message: error instanceof Error ? error.message : String(error) };
         }
         const answer = await ctx.approve(held);
-        if (answer === 'waiting') return { text: waitingText(held) };
+        if (answer === 'waiting') return { status: 'waiting', approval: held };
         if (answer === 'declined') {
             try {
                 approvals.claim(token, ctx.config.connectionId, ctx.config.target);
@@ -484,7 +538,7 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
                 outcome: 'not-run',
                 estimatedRows: totalEstimate(held.estimates),
             });
-            return { text: DECLINED_TEXT, isError: true };
+            return { status: 'declined' };
         }
     }
 
@@ -492,7 +546,7 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
     try {
         approval = approvals.claim(token, ctx.config.connectionId, ctx.config.target);
     } catch (error) {
-        return { text: error instanceof Error ? error.message : String(error), isError: true };
+        return { status: 'unknown', message: error instanceof Error ? error.message : String(error) };
     }
 
     const { decision, estimates } = approval;
@@ -512,7 +566,7 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
             (sqls) => (held ? ctx.db.writeAll(sqls, held) : runApprovedStatements(ctx.db, decision.statements)),
             held,
         );
-        const actualRows = results.reduce((sum, r) => sum + r.rowsAffected, 0);
+        const actualRows = changedRows(decision.statements, results);
         const note = await flushNote(ctx.db);
 
         await record(ctx, {
@@ -524,23 +578,7 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
             actualRows,
             undo,
         });
-
-        // Saying so when the two disagree is the point of keeping both. A log
-        // holding only the estimate cannot tell you the preview was wrong.
-        const surprise =
-            estimated !== null && actualRows !== estimated
-                ? `\n\nNote: the preview said ${pluralRows(estimated)} and the database ` +
-                  `reported ${pluralRows(actualRows)}. Either the data changed between ` +
-                  "the preview and now, or the number shown was the planner's estimate " +
-                  'rather than an exact count.'
-                : '';
-
-        return {
-            text:
-                `Executed.\n\n${renderResults(decision.statements, results, ctx.config.maxRows)}` +
-                surprise +
-                note,
-        };
+        return { status: 'done', approval, results, estimated, actualRows, note };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await record(ctx, {
@@ -551,14 +589,64 @@ export async function runApproved(ctx: ToolContext, token: string): Promise<Tool
             estimatedRows: estimated,
             durationMs: Date.now() - started,
         });
-        if (error instanceof TooManyChangesError) {
+        return { status: 'failed', approval, message, stale: error instanceof TooManyChangesError };
+    }
+}
+
+/**
+ * A generated change the person at the window chose to run: previewed, asked
+ * about and run as an agent's is, in one go. `ctx.approve` is what asks.
+ */
+export async function reviewAndRun(
+    ctx: ToolContext & Required<Pick<ToolContext, 'approve'>>,
+    sql: string,
+): Promise<ApprovedRun | { status: 'refused'; message: string }> {
+    const { config, db } = ctx;
+    const decision = evaluateScript(sql, config.policy, 'ai', config.readOnlyCopy ?? false, db.dialect);
+    if (decision.action === 'block') {
+        await record(ctx, { statements: decision.statements, decision: 'blocked', outcome: 'not-run', error: decision.reason });
+        return { status: 'refused', message: decision.reason };
+    }
+    // A read needs no approval, and nothing here would show its rows.
+    if (decision.action === 'allow') return { status: 'refused', message: 'This statement only reads. Open it in the editor to see its rows.' };
+    const estimates = await measureWrites(db, decision.statements);
+    const approval = approvals.create(sql, decision, estimates, config.connectionId, config.target);
+    return executeApproval(ctx, approval.token);
+}
+
+export async function runApproved(ctx: ToolContext, token: string): Promise<ToolResult> {
+    const run = await executeApproval(ctx, token);
+    switch (run.status) {
+        case 'unknown':
+            return { text: run.message, isError: true };
+        case 'waiting':
+            return { text: waitingText(run.approval) };
+        case 'declined':
+            return { text: DECLINED_TEXT, isError: true };
+        case 'failed': {
+            const { statements } = run.approval.decision;
             return {
-                text:
-                    `Not run: the data changed after it was approved. ${message} ` +
-                    'Call query again to preview it as it is now and ask for approval again.',
+                text: run.stale
+                    ? `Not run: the data changed after it was approved. ${run.message} ` +
+                      'Call query again to preview it as it is now and ask for approval again.'
+                    : `Execution failed: ${await errorFor(ctx, run.message, statements)}`,
                 isError: true,
             };
         }
-        return { text: `Execution failed: ${message}`, isError: true };
+        case 'done': {
+            const { approval, results, estimated, actualRows, note } = run;
+            const { statements } = approval.decision;
+            // Saying so when the two disagree is the point of keeping both. A log
+            // holding only the estimate cannot tell you the preview was wrong.
+            const surprise =
+                estimated !== null && actualRows !== estimated
+                    ? `\n\nNote: the preview said ${pluralRows(estimated)} and the database ` +
+                      `reported ${pluralRows(actualRows)}. Either the data changed between ` +
+                      "the preview and now, or the number shown was the planner's estimate " +
+                      'rather than an exact count.'
+                    : '';
+            const written = approval.written ?? statements.map((s) => s.sql);
+            return { text: `Executed.\n\n${await renderResults(ctx, statements, written, results)}${surprise}${note}` };
+        }
     }
 }

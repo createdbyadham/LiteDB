@@ -8,6 +8,7 @@
 //      the write is the same predicate that counts what it will hit, so
 //      `DELETE FROM t WHERE p` becomes `SELECT COUNT(*) FROM t WHERE p`. This
 //      is exact, not an estimate, and it is the common case.
+//      An INSERT adds the rows it lists, or the rows its SELECT returns.
 //   2. The planner's estimate, for everything else, via EXPLAIN.
 //
 // The safety rule that governs this whole file: **nothing here may change the
@@ -20,6 +21,7 @@ import { canPreviewExactly } from './sqlPolicy';
 import { canValidate } from './sqlValidator';
 import { guardReadOnly } from './sqlGuard';
 import type { SqlDialect } from './schemaTypes';
+import { tokenize } from './sqlTokenizer';
 import { ROW_PROBE_LIMIT } from './schemaSamples';
 
 /** Rows come back as arrays from SQLite and as objects from Postgres. */
@@ -64,6 +66,45 @@ export function buildCountQuery(statement: StatementClassification): string | nu
     if (!canPreviewExactly(statement)) return null;
     return `SELECT COUNT(*) FROM ${statement.table} WHERE ${statement.predicate}`;
 }
+
+/**
+ * Rows an `INSERT ... VALUES` adds: one per top-level tuple, and one for
+ * `DEFAULT VALUES`. Null for an INSERT fed by a SELECT, whose size is not
+ * written in the statement.
+ */
+export function insertedRows(sql: string, dialect?: SqlDialect): number | null {
+    const tokens = tokenize(sql, dialect);
+    const top = tokens.filter((t) => t.depth === 0);
+    if (top.some((t) => t.kind === 'word' && t.value === 'SELECT')) return null;
+    const at = top.findIndex((t) => t.kind === 'word' && t.value === 'VALUES');
+    if (at === -1) return null;
+    if (top[at - 1]?.kind === 'word' && top[at - 1].value === 'DEFAULT') return 1;
+    let rows = 0;
+    for (const token of top.slice(at + 1)) {
+        if (token.kind === 'punct' && token.value === '(') rows += 1;
+        else if (token.kind === 'punct' && (token.value === ')' || token.value === ',')) continue;
+        else break;
+    }
+    return rows > 0 ? rows : null;
+}
+
+/** Words that make an INSERT add fewer rows than it lists, or change some that are there. */
+const NOT_ALL_ADDED = new Set(['CONFLICT', 'DUPLICATE', 'IGNORE', 'REPLACE', 'OVERRIDING']);
+
+/** Counts the rows of an `INSERT ... SELECT` by its SELECT; null for any other INSERT. */
+function buildInsertCountQuery({ sql, dialect }: StatementClassification): string | null {
+    const top = tokenize(sql, dialect).filter((t) => t.depth === 0);
+    const word = (...values: string[]) => top.findIndex((t) => t.kind === 'word' && values.includes(t.value));
+    const [from, into, end] = [word('SELECT', 'WITH'), word('INTO'), word('RETURNING')];
+    if (from < 0 || into < 0 || from < into || word('VALUES') >= 0) return null;
+    const source = sql.slice(top[from].start, end > from ? top[end].start : undefined).replace(/[\s;]+$/, '');
+    // On its own line: a comment at its end must not swallow the bracket.
+    return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows`;
+}
+
+/** The INSERT adds exactly the rows it gives: no upsert, no skipped duplicates. */
+const addsAll = ({ sql, dialect }: StatementClassification): boolean =>
+    !tokenize(sql, dialect).some((t) => t.depth === 0 && t.kind === 'word' && NOT_ALL_ADDED.has(t.value));
 
 /**
  * Bounded table-size probe for the denominator.
@@ -238,6 +279,10 @@ export async function previewStatement(
     try {
         const countSql = buildCountQuery(statement);
         if (countSql) estimate.exactRows = toCount(firstCell(await safeRun(countSql)));
+        else if (statement.verb === 'INSERT' && addsAll(statement)) {
+            const sourceSql = buildInsertCountQuery(statement);
+            estimate.exactRows = sourceSql ? toCount(firstCell(await safeRun(sourceSql))) : insertedRows(statement.sql, dialect);
+        }
 
         const tableSql = buildTableCountQuery(statement);
         if (tableSql && (countSql || statement.unbounded)) {
@@ -322,6 +367,8 @@ export interface ImpactCounts {
     tableRows: number | null;
     tableRowsCapped: boolean;
     unbounded: boolean;
+    /** The statement's verb: an INSERT adds rows, the others change some of those there. */
+    verb?: string;
     /** The table, for "in orders". Left out where the card names it already. */
     table?: string | null;
 }
@@ -344,7 +391,7 @@ export interface AffectedLine {
  * the rest of the editor does.
  */
 export function affectedLine(
-    { rows, tableRows, tableRowsCapped: capped, unbounded, table }: ImpactCounts,
+    { rows, tableRows, tableRowsCapped: capped, unbounded, verb, table }: ImpactCounts,
     format: (n: number) => string = formatRows,
 ): AffectedLine | null {
     const where = table ? ` in ${table}` : '';
@@ -355,6 +402,7 @@ export function affectedLine(
         if (!unbounded || tableRows === null) return null;
         return { text: `Affects every row${tableRows > 0 ? ` of ${size(tableRows)}` : ''}${where}`, everyRow: true };
     }
+    if (verb === 'INSERT') return { text: `Adds ${format(rows)} ${rows === 1 ? 'row' : 'rows'}${table ? ` to ${table}` : ''}`, everyRow: false };
     const total = tableTotal(rows, tableRows, capped);
     const counted = total === null ? `${format(rows)} ${rows === 1 ? 'row' : 'rows'}` : `${format(rows)} of ${size(total)}`;
     const everyRow = unbounded || (total !== null && !capped && rows >= total);

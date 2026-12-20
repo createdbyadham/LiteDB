@@ -71,6 +71,51 @@ embedding API. And the server writes to the same audit log the desktop app
 reads: run something over MCP, open LiteDB, and it is there in the Audit tab
 next to your own statements.
 
+## Personal data
+
+An agent reads rows, and its host sends them to a model. **Mask personal data
+from agents** in Settings → Agents, set per connection, changes what it reads:
+
+```
+> query({ sql: "SELECT id, name, email, plan FROM customers LIMIT 2" })
+
+id  name      email      plan
+--  --------  ---------  ----
+1   <name_1>  <email_1>  free
+2   <name_2>  <email_2>  pro
+```
+
+The same value is always the same placeholder while the agent is connected, so
+it can match, count and group. It writes `WHERE email = '<email_1>'` and LiteDB
+puts the real value in before the statement runs. Your approval shows the real
+values. Rows, sample values, errors, previews and audit entries all go through
+the same masking. Counts, comparisons and other checks on a masked column come
+back as they are, so an agent can tell you that every email matches its name
+without seeing either. When you need the values themselves, it gives you the
+query to run in LiteDB.
+
+- **Off to start with, on for production.** A connection tagged production has
+  it on from the start. Both can be changed.
+- **Your choices always apply.** A column set to **Always mask** or **Hide** in
+  the table view is kept from agents even with the switch off. A hidden one
+  reads `[hidden]`, also when a query renames it, wraps it in a function or
+  passes it through a `WITH`.
+- **What decides.** What a column is called, what a value looks like (emails,
+  cards, IBANs and keys are checked, phone numbers by numbering plan), and a
+  15 MB model on your computer for names in free text, unless you turn that off
+  in Settings → AI provider. It misses some names and now and then masks an
+  order number.
+
+**It is not access control.** An agent can still ask
+`WHERE email LIKE 'a%'` and learn from how many rows come back, and a view that
+gives a hidden column another name needs its own choice. To keep a column out of
+reach, give the agent an account that cannot read it:
+[Least privilege for agents](least-privilege.md#columns-it-may-not-read).
+
+In `litedb-mcp`, masking needs 0.4.0 or later. It follows the app's setting, and
+`LITEDB_MASK=on` turns it on without the app. An older version refuses a
+connection that has something to mask.
+
 ## Claude Desktop extension
 
 `npm run mcp:mcpb` builds `mcp/dist-mcpb/litedb.mcpb`, the `litedb-mcp` package

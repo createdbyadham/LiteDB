@@ -13,6 +13,7 @@ export async function aiSchemaOf(client: DbClient, tables: TableInfo[]): Promise
             name: t.name,
             // Shown as crm.clients, which in quotes is a table with a dot in its name.
             ...(t.table && t.name !== t.table ? { sqlName: client.qualified(t.name) } : {}),
+            ...(t.type === 'view' ? { view: true as const } : {}),
             columns: columns.map((c) => ({
                 name: c.name,
                 type: c.type,

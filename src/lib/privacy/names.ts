@@ -9,26 +9,14 @@
 // among them, so names written in Arabic are not caught in free text. Column
 // rules still mask a name column in any script.
 //
-// It runs on the main thread: phase 1 asks it about a question, a few string
-// literals and an error message, tens of milliseconds each, cached by value.
+// In the app it runs in a worker (names.worker.ts): a page of rows with notes
+// in them is seconds of work, and the window has to keep moving. Where there
+// are no workers, under Node, it runs in place. Either way the model is only
+// loaded when a name is first looked for.
 
-import { AutoModelForTokenClassification, AutoTokenizer } from '../transformersEnv';
-import type { Detection, SensitiveKind } from './detect';
+import type { Detection } from './detect';
 
-export const NAME_MODEL = { id: 'Mozilla/smart-pii-redactor-v1-onnx', dtype: 'q4', megabytes: 15 } as const;
-
-/** The labels it masks. It also labels companies, products, places, dates and public names, which it keeps. */
-const MASKED: Record<string, SensitiveKind> = {
-    PERSON: 'name',
-    STREET_ADDRESS: 'address',
-    DOB: 'birthdate',
-    ID_IN_CONTEXT: 'id',
-    SECRET_IN_CONTEXT: 'password',
-    USERNAME: 'username',
-};
-
-/** It reads at most 256 tokens at a time; this many characters stays well inside that. */
-const WINDOW = 600;
+export const NAME_MODEL = { id: 'Mozilla/smart-pii-redactor-v1-onnx', megabytes: 15 } as const;
 
 export type NameFinderState =
     | { state: 'idle' }
@@ -36,18 +24,137 @@ export type NameFinderState =
     | { state: 'ready' }
     | { state: 'failed'; error: string };
 
-type Tokenizer = Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>>;
-type Model = Awaited<ReturnType<typeof AutoModelForTokenClassification.from_pretrained>>;
+export type ToNameWorker = { type: 'load' } | { type: 'find'; id: number; texts: string[]; question: boolean };
+export type FromNameWorker =
+    | { type: 'progress'; progress: number }
+    | { type: 'loaded'; batch: number }
+    | { type: 'failed'; error: string }
+    | { type: 'found'; id: number; spans: Detection[][] }
+    | { type: 'found'; id: number; error: string };
+
+/** Where the model runs: a worker, or this thread. */
+interface Runner {
+    /** Resolves with how many texts it reads at once. */
+    load(onProgress: (percent: number) => void): Promise<number>;
+    find(texts: string[], question: boolean): Promise<Detection[][]>;
+}
 
 let status: NameFinderState = { state: 'idle' };
-let loading: Promise<{ tokenizer: Tokenizer; model: Model; idToToken: Map<number, string> } | null> | null = null;
 const listeners = new Set<() => void>();
 const cache = new Map<string, Detection[]>();
-const CACHE_LIMIT = 2000;
+const CACHE_LIMIT = 5000;
+/** Texts per request: a question asked during a long check waits for one batch, not for all of them. */
+let batchSize = 8;
 
 function setStatus(next: NameFinderState) {
     status = next;
     for (const listener of listeners) listener();
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** As much of a Worker as this uses: the eval harness compiles this file without the DOM's types. */
+interface WorkerLike {
+    postMessage(message: ToNameWorker): void;
+    terminate(): void;
+    onmessage: ((event: { data: FromNameWorker }) => void) | null;
+    onerror: ((event: { message?: string }) => void) | null;
+}
+const hasWorkers = () => 'Worker' in globalThis;
+
+/** The worker's script never ran, as in a webview without module workers: the model runs on this thread instead. */
+let workerBroken = false;
+
+function workerRunner(): Runner {
+    const { Worker } = globalThis as unknown as { Worker: new (url: URL, options: { type: 'module'; name: string }) => WorkerLike };
+    // Written out whole: Vite finds the worker's file by this exact shape.
+    const worker = new Worker(new URL('./names.worker.ts', import.meta.url), { type: 'module', name: 'name-finder' });
+    let started = false;
+    let loaded = false;
+    const waiting = new Map<number, { resolve: (spans: Detection[][]) => void; reject: (error: Error) => void }>();
+    let loading: { resolve: (batch: number) => void; reject: (error: Error) => void; onProgress: (percent: number) => void } | null = null;
+    let next = 0;
+    worker.onmessage = ({ data: m }) => {
+        started = true;
+        if (m.type === 'progress') loading?.onProgress(m.progress);
+        else if (m.type === 'loaded') {
+            loaded = true;
+            loading?.resolve(m.batch);
+        } else if (m.type === 'failed') loading?.reject(new Error(m.error));
+        else {
+            const call = waiting.get(m.id);
+            waiting.delete(m.id);
+            if ('spans' in m) call?.resolve(m.spans);
+            else call?.reject(new Error(m.error));
+        }
+    };
+    // The script did not load, or it crashed: nothing it still owes will come, and the next load starts a new one.
+    worker.onerror = (event) => {
+        const error = new Error(event.message || 'The name finder stopped.');
+        if (!started) workerBroken = true;
+        loading?.reject(error);
+        for (const call of waiting.values()) call.reject(error);
+        waiting.clear();
+        worker.terminate();
+        runner = null;
+        if (!loaded) return; // load() says what happened, and tries again in place.
+        ready = null;
+        setStatus({ state: 'failed', error: error.message });
+    };
+    const post = (message: ToNameWorker) => worker.postMessage(message);
+    return {
+        load: (onProgress) =>
+            new Promise((resolve, reject) => {
+                loading = { resolve, reject, onProgress };
+                post({ type: 'load' });
+            }),
+        find: (texts, question) =>
+            new Promise((resolve, reject) => {
+                const id = next++;
+                waiting.set(id, { resolve, reject });
+                post({ type: 'find', id, texts, question });
+            }),
+    };
+}
+
+/** Imported here and not at the top: transformers.js is large, and optional where litedb-mcp runs. */
+function inPlaceRunner(): Runner {
+    const model = import('./nameModel');
+    return {
+        load: async (onProgress) => (await (await model).loadNameModel(onProgress)).batch,
+        find: async (texts, question) => (await model).namesIn(texts, question),
+    };
+}
+
+let runner: Runner | null = null;
+let ready: Promise<Runner | null> | null = null;
+
+function load(): Promise<Runner | null> {
+    if (ready) return ready;
+    setStatus({ state: 'loading' });
+    const start = async (): Promise<Runner> => {
+        const r = (runner ??= hasWorkers() && !workerBroken ? workerRunner() : inPlaceRunner());
+        batchSize = await r.load((progress) => setStatus({ state: 'loading', progress }));
+        return r;
+    };
+    ready = start()
+        .catch((error: unknown) => {
+            if (!workerBroken || runner) throw error;
+            return start();
+        })
+        .then(
+            (r) => {
+                setStatus({ state: 'ready' });
+                return r;
+            },
+            (error: unknown) => {
+                setStatus({ state: 'failed', error: errorText(error) });
+                // Tried again next time: the computer may be back online.
+                ready = null;
+                return null;
+            },
+        );
+    return ready;
 }
 
 export const nameFinder = {
@@ -56,160 +163,37 @@ export const nameFinder = {
         listeners.add(listener);
         return () => listeners.delete(listener);
     },
+    /** Load the model ahead of the first text, when something was just turned on that will need it. */
+    prepare: async (): Promise<void> => void (await load()),
 };
-
-function load() {
-    if (loading) return loading;
-    setStatus({ state: 'loading' });
-    loading = (async () => {
-        try {
-            const progress_callback = (p: { status?: string; progress?: number; file?: string }) => {
-                if (p.status === 'progress' && typeof p.progress === 'number' && p.file?.endsWith('.onnx')) {
-                    setStatus({ state: 'loading', progress: p.progress });
-                }
-            };
-            const tokenizer = await AutoTokenizer.from_pretrained(NAME_MODEL.id, { progress_callback });
-            const model = await AutoModelForTokenClassification.from_pretrained(NAME_MODEL.id, { dtype: NAME_MODEL.dtype, progress_callback });
-            const vocab = tokenizer.get_vocab() as Map<string, number> | Record<string, number>;
-            const entries = vocab instanceof Map ? [...vocab] : Object.entries(vocab);
-            const idToToken = new Map(entries.map(([token, id]) => [Number(id), token]));
-            setStatus({ state: 'ready' });
-            return { tokenizer, model, idToToken };
-        } catch (error) {
-            setStatus({ state: 'failed', error: error instanceof Error ? error.message : String(error) });
-            loading = null;
-            return null;
-        }
-    })();
-    return loading;
-}
-
-/** Lower-cased, accents removed, with a map back to positions in the original. */
-function normalized(text: string): { out: string; map: number[] } {
-    let out = '';
-    const map: number[] = [];
-    for (let i = 0; i < text.length; i++) {
-        const plain = text[i].normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-        for (const ch of plain) {
-            out += ch;
-            map.push(i);
-        }
-    }
-    map.push(text.length);
-    return { out, map };
-}
-
-/**
- * How sure the model has to be that a word of a question is part of a name.
- * Questions are short and often lower case, and its best guess for "How many
- * orders has Grace Okoro placed?" is a public figure, or nothing. Measured on
- * 20 names in 7 questions each: going by its best guess hid 88 of 140 names,
- * and 31 in lower case; this, with public names counted, hides 136 and 120,
- * and none of the 109 Text to SQL benchmark questions gets a false alarm.
- */
-const QUESTION_SCORE = 0.15;
-
-/** The chance a token is part of a person's name, famous or not. */
-function nameScore(data: Float32Array, at: number, labels: number, id2label: Record<number, string>): number {
-    let max = -Infinity;
-    for (let k = 0; k < labels; k++) max = Math.max(max, data[at + k]);
-    let sum = 0;
-    let name = 0;
-    for (let k = 0; k < labels; k++) {
-        const p = Math.exp(data[at + k] - max);
-        sum += p;
-        if (/-(PERSON|PUBLIC_NAME)$/.test(id2label[k] ?? '')) name += p;
-    }
-    return name / sum;
-}
-
-async function spansIn(text: string, loaded: NonNullable<Awaited<ReturnType<typeof load>>>, question: boolean): Promise<Detection[]> {
-    const { tokenizer, model, idToToken } = loaded;
-    const enc = tokenizer(text);
-    const ids = Array.from(enc.input_ids.data as ArrayLike<number | bigint>, Number);
-    const { logits } = (await model(enc)) as { logits: { dims: number[]; data: Float32Array } };
-    const [, seq, labels] = logits.dims;
-    const id2label = (model.config as unknown as { id2label: Record<number, string> }).id2label;
-    const { out, map } = normalized(text);
-    let cursor = 0;
-    const placed = ids.map((id, i) => {
-        let best = 0;
-        for (let k = 1; k < labels; k++) if (logits.data[i * labels + k] > logits.data[i * labels + best]) best = k;
-        let label = id2label[best] ?? 'O';
-        // Inside a name every token is I-: the model splits one name between several B- labels when unsure.
-        if (question && !(label.slice(2) in MASKED && label.slice(2) !== 'PERSON') && nameScore(logits.data, i * labels, labels, id2label) >= QUESTION_SCORE) label = 'I-PERSON';
-        const token = idToToken.get(id) ?? '';
-        if (i === 0 || i === seq - 1 || /^<\/?s>$|^<pad>$|^<unk>$/.test(token)) return { label: 'O', start: -1, end: -1 };
-        const clean = token.replace(/^▁/, '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-        const at = clean ? out.indexOf(clean, cursor) : -1;
-        if (at < 0) return { label: 'O', start: -1, end: -1 };
-        cursor = at + clean.length;
-        return { label, start: map[at], end: map[at + clean.length - 1] + 1 };
-    });
-    const spans: Detection[] = [];
-    let open: (Detection & { type: string }) | null = null;
-    for (const p of placed) {
-        const m = /^([BIES])-(.+)$/.exec(p.label);
-        if (!m || p.start < 0) {
-            if (open) spans.push(open);
-            open = null;
-            continue;
-        }
-        const [, tag, type] = m;
-        if (open && open.type === type && (tag === 'I' || tag === 'E')) open.end = Math.max(open.end, p.end);
-        else {
-            if (open) spans.push(open);
-            open = { type, kind: MASKED[type] ?? 'value', start: p.start, end: p.end };
-        }
-    }
-    if (open) spans.push(open);
-    return spans
-        .filter((s) => (s as Detection & { type: string }).type in MASKED)
-        .map(({ start, end, kind }) => ({ start, end, kind }));
-}
-
-/** Split long text at spaces so each piece fits the model's window. */
-function windows(text: string): { offset: number; text: string }[] {
-    if (text.length <= WINDOW) return [{ offset: 0, text }];
-    const out: { offset: number; text: string }[] = [];
-    let at = 0;
-    while (at < text.length) {
-        let end = Math.min(text.length, at + WINDOW);
-        if (end < text.length) {
-            const space = text.lastIndexOf(' ', end);
-            if (space > at + WINDOW / 2) end = space;
-        }
-        out.push({ offset: at, text: text.slice(at, end) });
-        at = end;
-    }
-    return out;
-}
 
 /**
  * Spans to mask in each text, in order. `question` is for what a user asks, where
- * a weak guess is enough (QUESTION_SCORE). Loads the model on first use; when it
- * cannot load (offline, Hugging Face blocked), every text gets no spans and
- * `nameFinder.status()` says why, so the caller can say names were not checked.
+ * a weak guess is enough (QUESTION_SCORE in nameModel.ts). Loads the model on first
+ * use; when it cannot load (offline, Hugging Face blocked), every text gets no spans
+ * and `nameFinder.status()` says why, so the caller can say names were not checked.
  */
 export async function findNames(texts: string[], { question = false }: { question?: boolean } = {}): Promise<Detection[][]> {
     if (!texts.length) return [];
-    const loaded = await load();
-    if (!loaded) return texts.map(() => []);
-    const results: Detection[][] = [];
-    for (const text of texts) {
-        const key = question ? `? ${text}` : text;
-        const cached = cache.get(key);
-        if (cached) {
-            results.push(cached);
-            continue;
-        }
-        const spans: Detection[] = [];
-        for (const w of windows(text)) {
-            for (const s of await spansIn(w.text, loaded, question)) spans.push({ ...s, start: s.start + w.offset, end: s.end + w.offset });
-        }
-        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
-        cache.set(key, spans);
-        results.push(spans);
+    const finder = await load();
+    if (!finder) return texts.map(() => []);
+    const key = (text: string) => (question ? `? ${text}` : text);
+    // Taken from the cache up front: a long list must not push out its own first answers.
+    const found = new Map<string, Detection[]>();
+    const missing: string[] = [];
+    for (const text of new Set(texts)) {
+        const cached = cache.get(key(text));
+        if (cached) found.set(text, cached);
+        else missing.push(text);
     }
-    return results;
+    for (let i = 0; i < missing.length; i += batchSize) {
+        const batch = missing.slice(i, i + batchSize);
+        const spans = await finder.find(batch, question);
+        batch.forEach((text, j) => {
+            found.set(text, spans[j]);
+            if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+            cache.set(key(text), spans[j]);
+        });
+    }
+    return texts.map((text) => found.get(text) ?? []);
 }

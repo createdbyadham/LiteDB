@@ -1,26 +1,32 @@
 // Star's answer as text: paragraphs, lists, **bold**, `code`, and a ```sql
-// block for a change Star suggests, with Open in editor under it. A small
+// block for a change Star suggests, which the user can review and run. A small
 // reader of the markdown models write, built from React elements: nothing
 // in an answer is ever put on the page as HTML.
 
-import { Fragment, type CSSProperties, type ReactNode } from 'react';
-import { SquarePen } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Fragment, useMemo, type CSSProperties, type ReactNode } from 'react';
+import { codeBlocks, type AnswerCode } from '@/lib/askStar/changes';
+import type { Chart } from '@/lib/askStar/chart';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import { cn } from '@/lib/utils';
-import { SqlCode } from './SqlCode';
+import { AnswerChart } from './AnswerChart';
+import { SuggestedSql, type ChangeControls } from './SuggestedSql';
 
-type Block = { type: 'code'; text: string } | { type: 'list'; ordered: boolean; items: string[] } | { type: 'para'; text: string };
+type Block = ({ type: 'code' } & AnswerCode) | { type: 'list'; ordered: boolean; items: string[] } | { type: 'para'; text: string };
 
 const LIST_ITEM = /^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/;
 
 function blocks(text: string): Block[] {
     const out: Block[] = [];
-    const parts = text.split(/```[^\n]*\n?/);
-    parts.forEach((part, i) => {
-        if (i % 2 === 1) {
-            if (part.trim()) out.push({ type: 'code', text: part.trim() });
-            return;
+    let at = 0;
+    const pieces: (string | AnswerCode)[] = [];
+    for (const code of codeBlocks(text)) {
+        pieces.push(text.slice(at, code.start), code);
+        at = code.end;
+    }
+    for (const part of [...pieces, text.slice(at)]) {
+        if (typeof part !== 'string') {
+            out.push({ type: 'code', ...part });
+            continue;
         }
         for (const chunk of part.split(/\n\s*\n/)) {
             const lines = chunk.split('\n').filter((l) => l.trim());
@@ -44,7 +50,7 @@ function blocks(text: string): Block[] {
             }
             flush();
         }
-    });
+    }
     return out;
 }
 
@@ -62,25 +68,34 @@ function inline(text: string): ReactNode {
  * A new answer comes in a block at a time, each a moment after the last, as
  * it would if it were being written; one read again later is just there.
  */
-export function AnswerText({ text, onOpenSql, dialect, fresh }: { text: string; onOpenSql: (sql: string) => void; dialect?: SqlDialect; fresh?: boolean }) {
+export function AnswerText({
+    text,
+    chart,
+    proposed,
+    changes,
+    onOpenSql,
+    dialect,
+    fresh,
+}: {
+    text: string;
+    /** What its queries found, drawn, when that says it better. */
+    chart?: Chart | null;
+    /** Changes Star left out of its words, shown after them. */
+    proposed: string[];
+    changes: ChangeControls;
+    onOpenSql: (sql: string) => void;
+    dialect?: SqlDialect;
+    fresh?: boolean;
+}) {
     const enter = (i: number): { className?: string; style?: CSSProperties } =>
         fresh ? { className: 'duration-500 animate-in fade-in slide-in-from-bottom-1 fill-mode-both', style: { animationDelay: `${i * 90}ms` } } : {};
+    const said = useMemo(() => blocks(text), [text]);
     return (
         <div className="space-y-2 text-sm leading-6 text-foreground [overflow-wrap:anywhere]">
-            {blocks(text).map((block, i) => {
+            {said.map((block, i) => {
                 const { className, style } = enter(i);
                 if (block.type === 'code') {
-                    return (
-                        <div key={i} className={cn('rounded-md border bg-muted/40', className)} style={style}>
-                            <SqlCode sql={block.text} dialect={dialect} className="px-3 py-2" />
-                            <div className="flex justify-end border-t px-1.5 py-1">
-                                <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => onOpenSql(block.text)}>
-                                    <SquarePen className="mr-1 h-3 w-3" />
-                                    Open in editor
-                                </Button>
-                            </div>
-                        </div>
-                    );
+                    return <SuggestedSql key={i} sql={block.text} isSql={block.sql} dialect={dialect} changes={changes} onOpenSql={onOpenSql} className={className} style={style} />;
                 }
                 if (block.type === 'list') {
                     const List = block.ordered ? 'ol' : 'ul';
@@ -98,6 +113,10 @@ export function AnswerText({ text, onOpenSql, dialect, fresh }: { text: string; 
                     </p>
                 );
             })}
+            {chart && <AnswerChart chart={chart} fresh={fresh} {...enter(said.length)} />}
+            {proposed.map((sql, i) => (
+                <SuggestedSql key={`p${i}`} sql={sql} dialect={dialect} changes={changes} onOpenSql={onOpenSql} {...enter(said.length + 1 + i)} />
+            ))}
         </div>
     );
 }

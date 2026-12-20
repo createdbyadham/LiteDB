@@ -70,6 +70,10 @@ The tools live in `mcp/src/tools/` and register on an MCP server through
   counted first, and held to the limit while they run by the `maxChanges`
   run option in `src-tauri/src/db/`.
 - `mcp/src/undoCapture.ts`: saves what an approved write touches, for Undo. The app uses the same capture for your own changes.
+- `mcp/src/masking.ts`: what an agent may see of a value, with the placeholders
+  it has been given and their way back into SQL. The rules are the app's own
+  (`src/lib/privacy/`); the choices come from `src/lib/agentMasking.ts` in the
+  app and through the handoff or `LITEDB_MASK` in the npm package.
 - `mcp/src/audit.ts`: writes to the same audit log, with the host's name.
 
 Shared code stays host-neutral: everything in `src/lib/` that the npm server
@@ -96,6 +100,15 @@ app imports is free of Node, and the self-tests run the shared parts in Node.
 - **Text to SQL** (`src/lib/aiService.ts`, `src/lib/promptBuilder.ts`):
   schema context, few-shot examples, and a repair loop that compiles the SQL
   against the live database before you see it. Measured by `evals/`.
+
+- **Ask Star** (`src/lib/askStar/`, `src/components/AskStar/`): `loop.ts` asks
+  the model, runs its read-only queries and checks the numbers in the answer;
+  `chart.ts` decides whether the rows make a chart; `changes.ts` and
+  `runChange.ts` take a change you chose to run through the same
+  `reviewAndRun` as an agent's write.
+- **Masking** (`src/lib/privacy/`): which columns and values are personal
+  (`columns.ts`, `detect.ts`, `names.ts` with its worker), where a result's
+  columns come from (`resultColumns.ts`), and the stand-ins (`session.ts`).
 
 The Text-to-SQL and write-safety modules are free of browser, Tauri and
 network imports, so the eval harness and the npm server run the code the app

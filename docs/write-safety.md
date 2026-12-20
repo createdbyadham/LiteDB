@@ -116,6 +116,9 @@ better one: how many rows, out of how many.
   predicate bounding them. Requiring it for every write would train the habit
   of typing the word without reading the sentence above it.
 
+A change Star writes in the chat gets the same card from **Review and run**,
+in every mode: the statement is a model's, and nobody has read it yet.
+
 ## The model checks its own SQL before you see it
 
 A generated statement is compiled against the live database before it reaches
@@ -160,7 +163,8 @@ bundle.
 ## Undo
 
 Every change goes through the same Undo, whoever made it: a statement you
-typed, Star's Text to SQL, an agent over MCP, an edit, insert or delete in the
+typed, Star's Text to SQL, a change Star suggested in the chat, an agent over
+MCP, an edit, insert or delete in the
 grid, an import, or a new table. **Undo** is on the message right after the
 change and on its entry in the Audit tab.
 

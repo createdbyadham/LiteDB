@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Check, Copy, Plug, TriangleAlert, Unplug } from 'lucide-react';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { Button } from './button';
 import { Input } from './input';
 import { Switch } from './switch';
+import { useAgentMasking } from '@/hooks/useAgentMasking';
 import { useDirectWrites } from '@/hooks/useDirectWrites';
+import { looksForNames } from '@/lib/agentMasking';
 import { clampDirectLimit, DEFAULT_DIRECT_LIMIT, MAX_DIRECT_LIMIT } from '@/lib/agentDirectWrites';
+import { nameFinder, NAME_MODEL } from '@/lib/privacy';
 import type { ActiveConnection } from '@/lib/queryGate';
 import { useToast } from '@/hooks/use-toast';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
@@ -166,6 +169,50 @@ function DirectWritesSetting({ connection }: { connection: ActiveConnection | nu
     );
 }
 
+/** "Mask personal data from agents", for the connection on screen. */
+function MaskingSetting({ connection }: { connection: ActiveConnection | null }) {
+    const [on, setOn] = useAgentMasking(connection);
+    const finder = useSyncExternalStore(nameFinder.subscribe, nameFinder.status);
+    return (
+        <label className="rounded-md border border-border/80 px-3 py-2.5 flex items-start gap-3 cursor-pointer">
+            <Switch
+                checked={on}
+                disabled={!connection}
+                onCheckedChange={(next) => {
+                    setOn(next);
+                    // Loaded now, so an agent's first call does not wait for the download.
+                    if (next && looksForNames()) void nameFinder.prepare();
+                }}
+                className="mt-0.5"
+                aria-label="Mask personal data from agents"
+            />
+            <span className="min-w-0 space-y-1">
+                <span className="block text-sm font-medium">Mask personal data from agents</span>
+                <span className="block text-xs text-muted-foreground leading-relaxed">
+                    On this connection, names, emails, phone numbers, keys and IDs reach an agent as
+                    placeholders such as <code className="font-mono">&lt;email_1&gt;</code>. It can use
+                    them in its SQL, and the real values are put in here. On from the start where a
+                    connection is tagged production. Columns you set to{' '}
+                    <span className="whitespace-nowrap">Always mask</span> or Hide are kept from agents
+                    either way. This is not access control: an agent can still test a value with WHERE.
+                </span>
+                {!connection && <span className="block text-xs text-muted-foreground">Connect to a database first.</span>}
+                {on && finder.state === 'loading' && (
+                    <span className="block text-xs text-muted-foreground">
+                        Loading the {NAME_MODEL.megabytes} MB model that finds names in free text
+                        {finder.progress ? `, ${Math.round(finder.progress)}%` : '…'}
+                    </span>
+                )}
+                {on && finder.state === 'failed' && (
+                    <span className="block text-xs text-warning">
+                        Names in free text are not masked: the model that finds them did not load. {finder.error}
+                    </span>
+                )}
+            </span>
+        </label>
+    );
+}
+
 export function AgentsPanel() {
     const { connection, policy } = useSafetyPolicy();
     const { toast } = useToast();
@@ -254,6 +301,8 @@ export function AgentsPanel() {
             </label>
 
             <DirectWritesSetting connection={connection} />
+
+            <MaskingSetting connection={connection} />
 
             <label className="rounded-md border border-border/80 px-3 py-2.5 flex items-start gap-3 cursor-pointer">
                 <Switch

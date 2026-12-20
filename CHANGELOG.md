@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Personal data can be masked from agents.** Settings → Agents → Mask personal data from agents, set per connection: names, emails, phone numbers, keys and ID numbers in what an agent reads become placeholders such as `<email_1>`, in rows, sample values, errors, previews and the audit entries it can ask for. The same value is always the same placeholder, so an agent can still tell that two orders belong to one customer. It writes `WHERE email = '<email_1>'`, and LiteDB puts the real value in before it runs. You see the real values in the approval. It is off to start with, and on from the start for a connection tagged production. A column you set to Always mask or Hide in the table view is kept from agents either way, also when a query renames it, wraps it in a function or passes it through a `WITH`. It is not access control: an agent can still test a value with `WHERE`, and a view that gives a hidden column another name needs its own choice. Roles that cannot read a column are covered in [Least privilege for agents](docs/least-privilege.md).
+- **`litedb-mcp` masks too**, from 0.4.0. It follows the choice made in LiteDB, and `LITEDB_MASK=on` turns masking on without the app. Names in free text need the optional `@huggingface/transformers` package; without it, column names and patterns still mask. An older `litedb-mcp` refuses a connection that has something to mask, and says which version it needs.
+- **Run a change Star suggests.** Ask Star for a change and the statement in its answer has Review and run. It opens the same approval as an agent's write: the exact row count, the rows before and after, and the table's name to type if it deletes everything. It runs in one transaction, is rolled back if it would change more rows than you approved, and is in the audit log with the question that led to it. Once it has run, Undo is under the statement. Star itself still only reads, and never runs a change on its own. Your next question tells Star whether you ran it, undid it, said no, or it failed. On a read-only connection there is nothing to run, only Open in editor.
+- **Charts in Star's answers.** When the query behind an answer returns a number for each month, or for each of up to 12 names, the answer has a chart: a line along time, or bars. A result with several numbers shows one at a time, with a switch, and opens on the one it is sorted by. Charts are drawn on your computer from the rows the query returned, so nothing more is sent for them.
+
+### Changed
+
+- The model that finds names in free text runs in the background, so the window no longer stutters while it reads.
+- **An approval says who a row is and how many an `INSERT` adds.** An `UPDATE` showed the row's key and the columns it sets, so "id 5" was all there was to go by. It now shows the row's name too, or its title or email. An `INSERT` said its rows could not be counted, right above the rows. It now says "Adds 3 rows to orders", and an agent is told the number as well.
+
+### Fixed
+
+- **A column set to Hide or Always mask could still reach the AI provider in two ways.** If Star's query gave it another name inside a `WITH` or a subquery, only values that look personal, such as an email address, were masked in the result. And a database error can quote a value, as `invalid input syntax for type integer: "..."` does, which was checked only for what it looked like. Columns are now followed through both, and a value an error quotes from a table is left out.
+- **The approval could not show the rows of an `INSERT` on MySQL 8.** It said "The rows could not be shown" with a syntax error in their place. MariaDB was not affected, except by `ON DUPLICATE KEY UPDATE`, which failed the same way on both.
+- **Everyday words in a question were taken for people's names.** The model that looks for names saw one in "undo that", "delete them" and "same for germany", so the AI provider got "<name_1> that" and Star could not tell what was meant. Words like these now stay as they are. A name in your database is still always masked, and so are names LiteDB does not know, also when they are made of everyday words, such as Rose Carter.
+- **A wrong total could pass Star's check of its own numbers.** Digits inside a date or a code counted as numbers to add up, so with 90 orders and a date in February, "92 orders in total" passed. They no longer do.
+- **The result of a check was masked as if it were the value.** `COUNT(email)`, `email LIKE '%@acme.com'` and a `CASE` that only looks at an email came back to Star as a stand-in. They now come back as they are. A hidden column stays hidden in a comparison or a `CASE` too.
+- The line under Star's answer, with its queries and what was sent, no longer breaks in the middle of its labels.
+- An approved write with `RETURNING` was logged as changing no rows.
+- A number inside a subquery of an `INSERT`, such as the 1 in `(SELECT email FROM customers WHERE id = 1)`, was masked as if it were the email.
+
 ## [2.13.2] - 2026-12-19
 
 ### Fixed

@@ -13,9 +13,10 @@ import { classifyStatement } from '../sqlClassifier';
 import { guardReadOnly } from '../sqlGuard';
 import { splitStatements } from '../sqlTokenizer';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
-import { maskProse, maskQuestion, maskRows, type SentCell } from '../privacy/session';
+import { HIDDEN, maskError, maskQuestion, maskRows, usesHidden, type SentCell } from '../privacy/session';
 import { resultColumns } from '../privacy/resultColumns';
 import type { Masker } from '../privacy/requests';
+import { changeNewsText, type ChangeNews } from './changes';
 import { checkAgain, unsupportedNumbers } from './grounding';
 import {
     MAX_QUERIES,
@@ -78,7 +79,7 @@ export interface AskStep {
     sql: string;
     /** As the model wrote it, stand-ins and all. */
     sentSql: string;
-    /** `write`: a change, shown with Open in editor and never run here. `refused`: not run, for the reason in `error`. */
+    /** `write`: a change, left for the user to review and never run here. `refused`: not run, for the reason in `error`. */
     status: 'ok' | 'error' | 'write' | 'refused';
     columns?: string[];
     rows?: unknown[][];
@@ -108,6 +109,8 @@ interface Round {
 /** A question and its answer, as the model saw them: masked. Earlier ones are sent back with each new question. */
 export interface Turn {
     question: string;
+    /** What the user did with Star's changes before asking this (changes.ts). */
+    news?: string;
     rounds: Round[];
     answer: string | null;
 }
@@ -126,6 +129,8 @@ export type AskProgress =
 export interface AskOptions {
     question: string;
     history: Turn[];
+    /** Changes of Star's the user decided on since the last question. */
+    news?: ChangeNews[];
     model: AskModel;
     db: AskDatabase;
     /** Null: values leave as they are (masking is off for this provider). */
@@ -165,11 +170,12 @@ function stopIfAborted(signal: AbortSignal | undefined): void {
 /** The conversation as messages for one protocol. Earlier questions go as question and answer only: their rows are spent. */
 export function render(history: Turn[], turn: Turn, protocol: Protocol, system: string): ModelMessage[] {
     const out: ModelMessage[] = [{ role: 'system', content: system }];
+    const asked = (t: Turn): ModelMessage => ({ role: 'user', content: t.news ? `${t.news}\n\n${t.question}` : t.question });
     for (const t of history) {
         if (t.answer === null) continue;
-        out.push({ role: 'user', content: t.question }, { role: 'assistant', content: t.answer });
+        out.push(asked(t), { role: 'assistant', content: t.answer });
     }
-    out.push({ role: 'user', content: turn.question });
+    out.push(asked(turn));
     for (const round of turn.rounds) {
         if (round.check) {
             out.push({ role: 'assistant', content: round.text }, { role: 'user', content: round.check });
@@ -219,10 +225,11 @@ export async function ask(o: AskOptions): Promise<AskResult> {
     const now = o.now ?? new Date();
     const hidden = o.hidden ?? [];
     const cellText = db.cellText ?? ((v: unknown) => JSON.stringify(v) ?? String(v));
-    const maskedProse = (text: string) => (masker ? maskProse(text, masker.session, masker.ctx) : Promise.resolve(text));
 
     if (masker) o.onProgress?.({ phase: 'masking' });
-    const turn: Turn = { question: masker ? await maskQuestion(o.question, masker.session, masker.ctx) : o.question, rounds: [], answer: null };
+    const question = masker ? await maskQuestion(o.question, masker.session, masker.ctx) : o.question;
+    const news = await changeNewsText(o.news ?? [], masker);
+    const turn: Turn = { question, ...(news ? { news } : {}), rounds: [], answer: null };
     const steps: AskStep[] = [];
     let protocol = o.protocol;
     let queries = 0;
@@ -243,10 +250,14 @@ export async function ask(o: AskOptions): Promise<AskResult> {
             return { step: { sql, sentSql, status: 'refused', error }, result: `Not run: ${error}` };
         }
         const statement = statements[0].sql;
+        if (masker && usesHidden(statement, db.dialect)) {
+            const error = `${HIDDEN} stands for a value the user keeps from you, so it cannot be compared with or written. Leave that column out.`;
+            return { step: { sql, sentSql, status: 'refused', error }, result: `Not run: ${error}` };
+        }
         if (!isRead(statement, db.dialect)) {
             return {
                 step: { sql, sentSql, status: 'write' },
-                result: 'Not run: this chat only reads. The statement is shown to the user with an Open in editor button, where they can review it and run it themselves.',
+                result: 'Not run: you only read. The statement is shown to the user under your answer, where they can review it, see the rows it changes and run it.',
             };
         }
         const started = Date.now();
@@ -275,7 +286,7 @@ export async function ask(o: AskOptions): Promise<AskResult> {
         } catch (error) {
             stopIfAborted(o.signal);
             const message = errorText(error);
-            return { step: { sql, sentSql, status: 'error', error: message, ms: Date.now() - started }, result: `Error: ${await maskedProse(message)}` };
+            return { step: { sql, sentSql, status: 'error', error: message, ms: Date.now() - started }, result: `Error: ${masker ? await maskError(message, masker.session, masker.ctx, statement) : message}` };
         }
     };
 
@@ -283,7 +294,7 @@ export async function ask(o: AskOptions): Promise<AskResult> {
     const unsupportedIn = (answer: string): number[] => {
         const evidence = steps.filter((s) => s.status === 'ok').map((s) => ({ rows: s.rows ?? [], total: s.total, sql: s.sql }));
         if (!evidence.length) return [];
-        return unsupportedNumbers(answer, evidence, [o.question, ...o.history.flatMap((t) => [t.question, t.answer ?? ''])]);
+        return unsupportedNumbers(answer, evidence, [o.question, turn.news ?? '', ...o.history.flatMap((t) => [t.question, t.news ?? '', t.answer ?? ''])]);
     };
 
     const finish = (answer: string, reply: string): AskResult => {

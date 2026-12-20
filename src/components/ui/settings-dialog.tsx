@@ -597,7 +597,6 @@ export function SettingsDialog() {
                   id="maskNames"
                   className="mt-0.5"
                   checked={settings.maskNames}
-                  disabled={settings.masking === 'off'}
                   onCheckedChange={(checked) => setSettings((prev) => ({ ...prev, maskNames: checked }))}
                 />
                 <div className="min-w-0 space-y-1">
@@ -606,8 +605,9 @@ export function SettingsDialog() {
                     A {NAME_MODEL.megabytes} MB model that runs on this computer
                     finds names and addresses that patterns miss. It downloads
                     from Hugging Face the first time it is needed. Off, only
-                    patterns and column names decide. Choose per column from a
-                    column&apos;s menu in the table view.
+                    patterns and column names decide. Covers agents too, where
+                    they are masked. Choose per column from a column&apos;s menu
+                    in the table view.
                   </p>
                 </div>
               </div>

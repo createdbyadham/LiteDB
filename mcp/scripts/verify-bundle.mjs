@@ -12,7 +12,8 @@
 // dynamic import is still dynamic. Only the artefact a user installs shows it,
 // which is why this runs as part of the build.
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,6 +47,19 @@ if (source) {
                     'has not installed it. The build needs --splitting, so the dynamic ' +
                     'import stays in its own chunk.',
             );
+        }
+    }
+
+    // Everything else it loads has to be a dependency npm installs with it. The
+    // rest is bundled: validator's modules, for one, do not resolve under Node.
+    const { dependencies } = JSON.parse(readFileSync(join(DIST, '..', 'package.json'), 'utf8'));
+    const files = readdirSync(DIST).filter((f) => f.endsWith('.js'));
+    for (const file of files) {
+        const text = readFileSync(join(DIST, file), 'utf8');
+        for (const [, name] of text.matchAll(/^import[^;'"]*["']([^."'][^"']*)["']/gm)) {
+            const pkg = name.split('/').slice(0, name.startsWith('@') ? 2 : 1).join('/');
+            if (name.startsWith('node:') || isBuiltin(name) || pkg in dependencies || OPTIONAL.includes(pkg)) continue;
+            problems.push(`dist/${file} imports "${name}", which is not in mcp/package.json's dependencies`);
         }
     }
 }

@@ -17,10 +17,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ConfigError, type ServerConfig } from './config';
+import { masksAnything } from './masking';
 import { LiveSession } from './session';
 import { registerTools, SERVER_INSTRUCTIONS } from './tools/register';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 /** stdout carries the protocol. Everything human-readable goes to stderr. */
 function log(message: string): void {
@@ -47,6 +48,11 @@ function policyBlurb(config: ServerConfig): string {
     }
 }
 
+function maskingBlurb({ masking }: ServerConfig): string {
+    if (!masking || !masksAnything(masking)) return 'off, values go to the agent as they are';
+    return masking.auto ? 'on, personal data reaches the agent as placeholders' : 'only the columns chosen in LiteDB';
+}
+
 async function main(): Promise<void> {
     const session = new LiveSession();
 
@@ -57,6 +63,7 @@ async function main(): Promise<void> {
         log(`  policy:   ${config.policy}`);
         log(`  audit:    ${config.auditPath}`);
         log(`  writes:   ${config.approvalsDir ? 'approved in the LiteDB window' : 'approved by the MCP host'}`);
+        log(`  masking:  ${maskingBlurb(config)}`);
         log(`  ${policyBlurb(config)}`);
     } catch (error) {
         if (error instanceof ConfigError && !error.retryable) {

@@ -14,7 +14,7 @@
 // changes more (`writeAll`'s `maxChanges`). A count that was wrong, or rows
 // that changed in between, cannot take a write past the limit.
 
-import type { ImpactEstimate } from '../../src/lib/impactPreview';
+import { insertedRows, type ImpactEstimate } from '../../src/lib/impactPreview';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import type { GateDecision } from '../../src/lib/sqlPolicy';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
@@ -29,27 +29,6 @@ export type DirectVerdict = { run: true; rows: number } | { run: false; why: str
 
 /** The writes whose size can be known before they run. */
 const COUNTABLE = new Set(['INSERT', 'UPDATE', 'DELETE']);
-
-/**
- * Rows an `INSERT ... VALUES` adds: one per top-level tuple, and one for
- * `DEFAULT VALUES`. Null for an INSERT fed by a SELECT, whose size is not
- * written in the statement.
- */
-export function insertedRows(sql: string, dialect?: SqlDialect): number | null {
-    const tokens = tokenize(sql, dialect);
-    const top = tokens.filter((t) => t.depth === 0);
-    if (top.some((t) => t.kind === 'word' && t.value === 'SELECT')) return null;
-    const at = top.findIndex((t) => t.kind === 'word' && t.value === 'VALUES');
-    if (at === -1) return null;
-    if (top[at - 1]?.kind === 'word' && top[at - 1].value === 'DEFAULT') return 1;
-    let rows = 0;
-    for (const token of top.slice(at + 1)) {
-        if (token.kind === 'punct' && token.value === '(') rows += 1;
-        else if (token.kind === 'punct' && (token.value === ')' || token.value === ',')) continue;
-        else break;
-    }
-    return rows > 0 ? rows : null;
-}
 
 /**
  * An upsert or REPLACE can change rows it does not list: REPLACE deletes every

@@ -14,6 +14,7 @@ interface Index {
     exact: Map<string, string>;
     /** Tables outside the connection's own schema, by their bare name. */
     elsewhere: Map<string, string[]>;
+    views: Set<string>;
 }
 
 const indexes = new WeakMap<DatabaseSchema, Index>();
@@ -21,9 +22,10 @@ const indexes = new WeakMap<DatabaseSchema, Index>();
 function indexOf(schema: DatabaseSchema): Index {
     const known = indexes.get(schema);
     if (known) return known;
-    const index: Index = { exact: new Map(), elsewhere: new Map() };
-    for (const { name } of schema.tables) {
+    const index: Index = { exact: new Map(), elsewhere: new Map(), views: new Set() };
+    for (const { name, view } of schema.tables) {
         const lower = name.toLowerCase();
+        if (view) index.views.add(lower);
         index.exact.set(lower, name);
         const dot = lower.indexOf('.');
         if (dot > 0) index.elsewhere.set(lower.slice(dot + 1), [...(index.elsewhere.get(lower.slice(dot + 1)) ?? []), name]);
@@ -47,4 +49,11 @@ export function tablesNamed(written: string, schema: DatabaseSchema | null | und
     }
     // Not in the connection's own schema: found through the search path.
     return index?.elsewhere.get(lower) ?? [written];
+}
+
+/** Whether the schema has `name`, one of the app's own names, and it is a table and not a view. */
+export function isKnownTable(name: string, schema: DatabaseSchema): boolean {
+    const index = indexOf(schema);
+    const lower = name.toLowerCase();
+    return index.exact.has(lower) && !index.views.has(lower);
 }

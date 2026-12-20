@@ -12,9 +12,11 @@ import { getOpenConnection, onConnectionsChange, type OpenConnection } from '../
 import { dbCancel } from '../db/native';
 import { mascot } from '../mascot';
 import { levelFor, reportFor, type MaskReport } from '../privacy';
-import { MaskSession, maskSchemaSamples } from '../privacy/session';
-import { activePolicy, recordDecision } from '../queryGate';
+import { MaskSession, maskSchemaSamples, usesHidden } from '../privacy/session';
+import { policyFor, recordDecision } from '../queryGate';
 import { classifyStatement } from '../sqlClassifier';
+import { UNDO_DONE } from '../undoEvents';
+import { changeKey, whyReadOnly, type ChangeNews, type ChangeState } from './changes';
 import { ask, type AskDatabase, type AskProgress, type AskStep, type ModelMessage, type Turn } from './loop';
 
 /** One question in the panel, and what became of it. */
@@ -38,6 +40,8 @@ export interface ChatEntry {
     masking?: MaskReport | null;
     /** Numbers in the answer that no query returned (grounding.ts). */
     unsupported?: number[];
+    /** What became of the changes in it the user chose to review, by changeKey. */
+    changes?: Record<string, ChangeState>;
 }
 
 export interface ChatView {
@@ -52,6 +56,8 @@ interface Conversation {
     session: MaskSession;
     /** Whether masking applied to the history so far; null before the first question. */
     masked: boolean | null;
+    /** Changes decided on since the last question, for the next one to tell the model about. */
+    news: ChangeNews[];
     abort: AbortController | null;
 }
 
@@ -69,7 +75,7 @@ function emit(): void {
 function conversation(id: string): Conversation {
     let c = conversations.get(id);
     if (!c) {
-        c = { view: EMPTY, history: [], session: new MaskSession(), masked: null, abort: null };
+        c = { view: EMPTY, history: [], session: new MaskSession(), masked: null, news: [], abort: null };
         conversations.set(id, c);
     }
     return c;
@@ -97,6 +103,22 @@ onConnectionsChange(() => {
         conversations.delete(id);
     }
     emit();
+});
+
+// Undo is also in the toast and the Audit panel: wherever it was pressed, the
+// change it took back says so here, and the model hears of it with the next question.
+globalThis.addEventListener?.(UNDO_DONE, (event) => {
+    const link = (event as CustomEvent<string>).detail;
+    const undone: ChangeState = { status: 'undone' };
+    for (const [id, c] of conversations) {
+        for (const entry of c.view.entries) {
+            for (const [key, state] of Object.entries(entry.changes ?? {})) {
+                if (state.status !== 'done' || !link || state.entry?.undo !== link) continue;
+                updateEntry(id, entry.id, (e) => ({ changes: { ...e.changes, [key]: undone } }));
+                c.news = [...c.news.filter((n) => changeKey(n.sql) !== key), { sql: key, state: undone }];
+            }
+        }
+    }
 });
 
 function subscribe(listener: () => void): () => void {
@@ -162,16 +184,21 @@ function hiddenColumns(schema: DatabaseSchema | null): string[] {
     return out.slice(0, 60);
 }
 
-/** Every query a model wrote goes in the audit log, run or not: it is the record of what the model was allowed to see. */
-function audit(step: AskStep, dialect: OpenConnection['dialect'], question: string): void {
+/**
+ * Every query a model wrote goes in the audit log, run or not: it is the
+ * record of what the model was allowed to see. A change is one it asked to
+ * make; the answer, when the user gives one, is an entry of its own.
+ */
+function audit(step: AskStep, conn: OpenConnection, question: string, readOnly: string | null): void {
     if (step.status === 'refused') return;
     void recordDecision({
-        statements: [classifyStatement(step.sql, dialect)],
-        decision: step.status === 'write' ? 'blocked' : 'allowed',
+        statements: [classifyStatement(step.sql, conn.dialect)],
+        decision: step.status !== 'write' ? 'allowed' : readOnly ? 'blocked' : 'pending',
         outcome: step.status === 'ok' ? 'ok' : step.status === 'error' ? 'error' : 'not-run',
         provenance: 'ai',
-        policy: activePolicy(),
-        error: step.status === 'write' ? 'Ask Star only reads. It showed the statement with Open in editor.' : (step.error ?? null),
+        policy: policyFor(conn.id),
+        error: step.status === 'write' ? readOnly : (step.error ?? null),
+        connection: { label: conn.label, dialect: conn.dialect },
         actualRows: step.status === 'ok' ? (step.total ?? step.rows?.length ?? null) : null,
         durationMs: step.ms ?? null,
         model: aiService.activeModel().model,
@@ -187,6 +214,7 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
     // Masking switched on or off since the last question: the history was sent the other way, so Star starts afresh.
     if (c.masked !== null && c.masked !== !!masker) {
         c.history = [];
+        c.news = [];
         c.session = new MaskSession();
         ({ masker, names } = aiService.chatMasker(c.session));
     }
@@ -197,6 +225,7 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
     const entry: ChatEntry = { id: crypto.randomUUID(), question, status: 'running', startedAt: Date.now(), steps: [] };
     update(conn.id, (view) => ({ entries: [...view.entries, entry], busy: true }));
     mascot.setMood('thinking');
+    const news = c.news;
 
     try {
         const raw = aiService.getSchema();
@@ -204,6 +233,7 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
         const result = await ask({
             question,
             history: c.history,
+            news,
             model: { turn: (messages, tools, signal) => aiService.chatTurn(messages, tools, signal) },
             db: databaseFor(conn, schema),
             masker,
@@ -211,13 +241,16 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
             hidden: masker ? hiddenColumns(raw) : [],
             signal: abort.signal,
             onStep: (step) => {
-                audit(step, conn.dialect, question);
+                const readOnly = step.status === 'write' ? whyReadOnly(conn.dataFile, policyFor(conn.id)) : null;
+                audit(step, conn, question, readOnly);
                 updateEntry(conn.id, entry.id, (e) => ({ steps: [...e.steps, step] }));
-                if (step.status === 'write') mascot.gesture('refuse');
+                if (readOnly) mascot.gesture('refuse');
             },
             onProgress: (progress) => updateEntry(conn.id, entry.id, { progress }),
         });
         c.history = [...c.history, result.turn].slice(-HISTORY_TURNS);
+        // The model knows about these now. One decided while it was answering waits for the next question.
+        c.news = c.news.filter((n) => !news.includes(n));
         updateEntry(conn.id, entry.id, {
             status: 'done',
             endedAt: Date.now(),
@@ -241,4 +274,39 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
             update(conn.id, (view) => ({ ...view, busy: false }));
         }
     }
+}
+
+/** Why a change is not one to put to the user: it has a word in it that stands for a value, instead of the value. */
+function standsForSomething(c: Conversation, sql: string, dialect: OpenConnection['dialect']): string | null {
+    if (!c.masked) return null;
+    const made = c.session.unknownIn(sql);
+    if (made.length) return `Star wrote ${made.join(', ')} where a value belongs, and it stands for none. Ask it to write the change again.`;
+    return usesHidden(sql, dialect) ? 'Star wrote [hidden] where a value belongs: that is all it sees of a hidden column. Ask it to leave that column out.' : null;
+}
+
+/** Review and run: one change from an answer, put to the user on the approval card. */
+export async function reviewChange(conn: OpenConnection, entryId: string, sql: string): Promise<void> {
+    const c = conversations.get(conn.id);
+    const entry = c?.view.entries.find((e) => e.id === entryId);
+    const key = changeKey(sql);
+    if (!c || !entry || entry.changes?.[key]?.status === 'asking' || entry.changes?.[key]?.status === 'done') return;
+    const set = (state: ChangeState) => updateEntry(conn.id, entryId, (e) => ({ changes: { ...e.changes, [key]: state } }));
+    const refused = standsForSomething(c, sql, conn.dialect);
+    if (refused) {
+        set({ status: 'failed', message: refused });
+        return;
+    }
+    set({ status: 'asking' });
+    let state: ChangeState;
+    try {
+        // Loaded when it is needed: it brings the agents' write pipeline with it.
+        const { runChange } = await import('./runChange');
+        state = await runChange(conn, sql, { model: aiService.activeModel().model, prompt: entry.question });
+    } catch (error) {
+        state = { status: 'failed', message: error instanceof Error ? error.message : String(error) };
+    }
+    set(state);
+    if (state.status === 'expired') return;
+    // The last word on a change is the one that counts: declined first and run after is run.
+    c.news = [...c.news.filter((n) => changeKey(n.sql) !== key), { sql, state }];
 }
