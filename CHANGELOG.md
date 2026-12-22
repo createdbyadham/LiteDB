@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-22
+
 ### Added
 
 - **Personal data can be masked from agents.** Settings → Agents → Mask personal data from agents, set per connection: names, emails, phone numbers, keys and ID numbers in what an agent reads become placeholders such as `<email_1>`, in rows, sample values, errors, previews and the audit entries it can ask for. The same value is always the same placeholder, so an agent can still tell that two orders belong to one customer. It writes `WHERE email = '<email_1>'`, and LiteDB puts the real value in before it runs. You see the real values in the approval. It is off to start with, and on from the start for a connection tagged production. A column you set to Always mask or Hide in the table view is kept from agents either way, also when a query renames it, wraps it in a function or passes it through a `WITH`. It is not access control: an agent can still test a value with `WHERE`, and a view that gives a hidden column another name needs its own choice. Roles that cannot read a column are covered in [Least privilege for agents](docs/least-privilege.md).
@@ -375,6 +377,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.14.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.14.0
 [2.13.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.2
 [2.13.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.1
 [2.13.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.0
