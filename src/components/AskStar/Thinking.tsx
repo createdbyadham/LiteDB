@@ -1,9 +1,8 @@
 // What Star is doing while it works on a question: the asterisk at work, a
 // line that says what it is doing, the seconds so far, and each query as it
 // runs and comes back. Where the loop knows what is happening (masking the
-// question, running a query) the line says so. While it waits on the model,
-// which says nothing until it answers, the line passes the time in Star's
-// own words.
+// question, running a query, writing) the line says so. While it waits on the
+// model's first word, the line passes the time in Star's own words.
 
 import { useEffect, useState } from 'react';
 import { AlertCircle, PencilLine, Check } from 'lucide-react';
@@ -49,6 +48,7 @@ function label(progress: AskProgress | undefined, seed: string, turn: number): s
         return after ? pick(READING, seed, turn + after * 2) : pick(PLANNING, seed, turn);
     }
     if (progress.phase === 'masking') return 'Masking personal values';
+    if (progress.phase === 'writing') return progress.checking ? 'Writing it again' : 'Writing';
     return progress.queries === 1 ? 'Running a query' : `Running query ${progress.queries}`;
 }
 
@@ -112,7 +112,7 @@ export function Thinking({ id, startedAt, progress, steps, dialect }: { id: stri
                 </span>
                 {seconds >= 1 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{seconds}s</span>}
             </div>
-            {note && <p className="pl-[23px] text-xs italic leading-5 text-muted-foreground [overflow-wrap:anywhere]">{note}</p>}
+            {note && progress?.phase !== 'writing' && <p className="pl-[23px] text-xs italic leading-5 text-muted-foreground [overflow-wrap:anywhere]">{note}</p>}
             {(steps.length > 0 || running) && (
                 <ol className="space-y-1 pl-[23px]">
                     {steps.map((step, i) => (

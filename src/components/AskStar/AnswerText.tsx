@@ -65,8 +65,10 @@ function inline(text: string): ReactNode {
 }
 
 /**
- * A new answer comes in a block at a time, each a moment after the last, as
- * it would if it were being written; one read again later is just there.
+ * An answer that arrives whole comes in a block at a time, each a moment after
+ * the last. One that was on screen while it was written stays as it is, and
+ * only the chart and the changes under it come in. One read again later is
+ * just there.
  */
 export function AnswerText({
     text,
@@ -76,24 +78,29 @@ export function AnswerText({
     onOpenSql,
     dialect,
     fresh,
+    written,
 }: {
     text: string;
     /** What its queries found, drawn, when that says it better. */
     chart?: Chart | null;
     /** Changes Star left out of its words, shown after them. */
     proposed: string[];
-    changes: ChangeControls;
+    /** Null while it is being written. */
+    changes: ChangeControls | null;
     onOpenSql: (sql: string) => void;
     dialect?: SqlDialect;
     fresh?: boolean;
+    /** Its words were on screen as they were written. */
+    written?: boolean;
 }) {
     const enter = (i: number): { className?: string; style?: CSSProperties } =>
         fresh ? { className: 'duration-500 animate-in fade-in slide-in-from-bottom-1 fill-mode-both', style: { animationDelay: `${i * 90}ms` } } : {};
     const said = useMemo(() => blocks(text), [text]);
+    const after = written ? 0 : said.length;
     return (
         <div className="space-y-2 text-sm leading-6 text-foreground [overflow-wrap:anywhere]">
             {said.map((block, i) => {
-                const { className, style } = enter(i);
+                const { className, style } = written ? {} : enter(i);
                 if (block.type === 'code') {
                     return <SuggestedSql key={i} sql={block.text} isSql={block.sql} dialect={dialect} changes={changes} onOpenSql={onOpenSql} className={className} style={style} />;
                 }
@@ -113,9 +120,9 @@ export function AnswerText({
                     </p>
                 );
             })}
-            {chart && <AnswerChart chart={chart} fresh={fresh} {...enter(said.length)} />}
+            {chart && <AnswerChart chart={chart} fresh={fresh} {...enter(after)} />}
             {proposed.map((sql, i) => (
-                <SuggestedSql key={`p${i}`} sql={sql} dialect={dialect} changes={changes} onOpenSql={onOpenSql} {...enter(said.length + 1 + i)} />
+                <SuggestedSql key={`p${i}`} sql={sql} dialect={dialect} changes={changes} onOpenSql={onOpenSql} {...enter(after + 1 + i)} />
             ))}
         </div>
     );

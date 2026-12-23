@@ -86,7 +86,8 @@ export function fixtureDatabase(fixture: FixtureDb, schema: FixtureDb['schema'])
 }
 
 /**
- * A provider as Ask Star's model, sending what the app's chatTurn sends.
+ * A provider as Ask Star's model, sending what the app's chatTurn sends. The
+ * app has the reply streamed, to show it as it is written; here it comes whole.
  * Each request body is kept in `sent`, for the leak check.
  */
 export function providerModel(client: OpenAI, config: ProviderConfig, sent: string[], used?: { prompt: number; completion: number; turns: number }): AskModel {

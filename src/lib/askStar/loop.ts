@@ -17,12 +17,14 @@ import { HIDDEN, maskError, maskQuestion, maskRows, usesHidden, type SentCell } 
 import { resultColumns } from '../privacy/resultColumns';
 import type { Masker } from '../privacy/requests';
 import { changeNewsText, type ChangeNews } from './changes';
-import { checkAgain, unsupportedNumbers } from './grounding';
+import { closesAfter, draftOf, withoutHalfBlock } from './draft';
+import { checkAgain, numberCheck, type NumberCheck } from './grounding';
 import {
     MAX_QUERIES,
     MAX_ROWS,
     TOOLS,
     countSql,
+    isJson,
     readTextReply,
     resultText,
     sqlArgument,
@@ -49,13 +51,16 @@ export interface ModelTurn {
     toolCalls: ToolCall[];
     /** The model reasoned, or ran out of room: an empty reply then means it spent its turn thinking. */
     thought?: boolean;
+    /** It ran out of room, so whatever it was writing last is half of it. */
+    cut?: boolean;
 }
 
 /** The provider refused the tools: the model in use has no tool calling. The loop goes on with ```sql blocks. */
 export class ToolsUnsupportedError extends Error {}
 
 export interface AskModel {
-    turn(messages: ModelMessage[], tools: ToolSpec[] | null, signal?: AbortSignal): Promise<ModelTurn>;
+    /** `onText`, for a model that streams: all of the reply's words so far, each time there are more. */
+    turn(messages: ModelMessage[], tools: ToolSpec[] | null, signal?: AbortSignal, onText?: (text: string) => void): Promise<ModelTurn>;
 }
 
 export interface ReadResult {
@@ -117,13 +122,15 @@ export interface Turn {
 
 /**
  * What Star is doing right now, for the panel to show while it works. A
- * query and Star's note before it carry the real values: they are for the
- * user, never for the model.
+ * query, Star's note before it and the answer so far carry the real values:
+ * they are for the user, never for the model.
  */
 export type AskProgress =
     | { phase: 'masking' }
-    /** `checking`: a number in the answer is in no result, and the model is looking again. */
-    | { phase: 'thinking'; queries: number; checking?: boolean }
+    /** `checking`: a number in the answer is in no result, and the model is looking again. `text`: that answer up to the number, when it is already on screen. */
+    | { phase: 'thinking'; queries: number; checking?: boolean; text?: string }
+    /** The reply as it is being written: the answer, or a sentence before a query. */
+    | { phase: 'writing'; queries: number; checking?: boolean; text: string }
     | { phase: 'querying'; sql: string; note: string; queries: number };
 
 export interface AskOptions {
@@ -139,6 +146,8 @@ export interface AskOptions {
     /** `table.column` the user or the rules hide, named in the prompt. */
     hidden?: string[];
     now?: Date;
+    /** This model closes its reasoning without opening it (draft.ts), or, when null, may: what it writes shows once it has. */
+    closesThinking?: boolean | null;
     signal?: AbortSignal;
     /** Each query as it finishes, for the panel to show progress. */
     onStep?: (step: AskStep) => void;
@@ -235,6 +244,9 @@ export async function ask(o: AskOptions): Promise<AskResult> {
     let queries = 0;
     let rechecked = false;
     let sent: ModelMessage[] = [];
+    /** The last of a reply that went on screen while it was being written. */
+    let shown = '';
+    let closesThinking = o.closesThinking === undefined ? false : o.closesThinking;
 
     /** Run one query the model asked for, and say what came back, masked. */
     const runOne = async (sentSql: string): Promise<{ step: AskStep; result: string }> => {
@@ -290,11 +302,19 @@ export async function ask(o: AskOptions): Promise<AskResult> {
         }
     };
 
-    /** Numbers in an answer that no query of this question returned. Nothing to compare with when none ran. */
-    const unsupportedIn = (answer: string): number[] => {
+    /** Finds the numbers in an answer that no query of this question returned. Nothing to compare with when none ran. */
+    const looseNumbers = (...given: string[]): NumberCheck => {
         const evidence = steps.filter((s) => s.status === 'ok').map((s) => ({ rows: s.rows ?? [], total: s.total, sql: s.sql }));
-        if (!evidence.length) return [];
-        return unsupportedNumbers(answer, evidence, [o.question, turn.news ?? '', ...o.history.flatMap((t) => [t.question, t.news ?? '', t.answer ?? ''])]);
+        if (!evidence.length) return () => [];
+        return numberCheck(evidence, [...given, o.question, turn.news ?? '', ...o.history.flatMap((t) => [t.question, t.news ?? '', t.answer ?? ''])]);
+    };
+    const unsupportedIn = (answer: string): number[] => [...new Set(looseNumbers()(answer).map((n) => n.value))];
+
+    /** Star's note before a query, less any sentence with a number that is in no result and not in that query: it is on screen, and nothing checks it again. */
+    const noteOf = (preface: string, sql: string): string => {
+        const loose = looseNumbers((sql.match(/\d+/g) ?? []).join('; '));
+        const sentences = loose(preface).length ? preface.split(/(?<=[.!?:])\s+|\n+/).filter((s) => !loose(s).length).join(' ') : preface;
+        return masker ? masker.session.unmaskText(sentences) : sentences;
     };
 
     const finish = (answer: string, reply: string): AskResult => {
@@ -310,11 +330,29 @@ export async function ask(o: AskOptions): Promise<AskResult> {
         const messages = render(o.history, turn, p, systemPrompt(db.schema, { protocol: p, masked: !!masker, parts: masker?.session.namesNote(), hidden, now }));
         if (last && !turn.rounds.at(-1)?.check) messages.push({ role: 'user', content: 'That was the last query for this question. Answer now, in plain words, with what you found.' });
         sent = messages;
-        o.onProgress?.({ phase: 'thinking', queries, ...(turn.rounds.at(-1)?.check ? { checking: true } : {}) });
+        const checking = turn.rounds.at(-1)?.check ? { checking: true } : {};
+        o.onProgress?.({ phase: 'thinking', queries, ...checking, ...(turn.rounds.at(-1)?.check && shown ? { text: shown } : {}) });
+        shown = '';
+
+        /** What a reply without tool calls asks to run, or null when it is the answer. */
+        const queryIn = (reply: string) => {
+            const r = readTextReply(reply);
+            // A query in a block: how the text protocol asks, and what some models with tools write anyway. A change
+            // for the user to review, with words around it, is an answer, not a query to try.
+            return r.type === 'query' && !last && (isRead(r.sql, db.dialect) || !r.preface) ? r : null;
+        };
+        const loose = looseNumbers();
+        const onText = (reply: string) => {
+            const draft = draftOf(reply, { closesThinking, isQuery: (r) => queryIn(r) !== null, looseNumber: (r) => loose(r)[0]?.at ?? -1 });
+            const text = unmaskAnswer(draft, masker, db.dialect);
+            if (!text || text === shown || o.signal?.aborted) return;
+            shown = text;
+            o.onProgress?.({ phase: 'writing', queries, ...checking, text });
+        };
 
         let reply: ModelTurn;
         try {
-            reply = await o.model.turn(messages, p === 'tools' ? TOOLS : null, o.signal);
+            reply = await o.model.turn(messages, p === 'tools' ? TOOLS : null, o.signal, o.onProgress && onText);
         } catch (error) {
             if (error instanceof ToolsUnsupportedError && p === 'tools') {
                 protocol = 'text';
@@ -324,17 +362,19 @@ export async function ask(o: AskOptions): Promise<AskResult> {
             throw error;
         }
         stopIfAborted(o.signal);
+        closesThinking = closesAfter(reply, closesThinking);
+        // One that ran out of room before it closed its reasoning is reasoning from end to end.
+        const whole = closesThinking && !reply.text.includes('</think>') ? '' : withoutThinking(reply.text);
+        const said = reply.cut ? withoutHalfBlock(whole) : whole;
 
-        let asked: { id: string; sql: string }[] = [];
-        let preface = withoutThinking(reply.text).trim();
+        let asked: { id: string; sql: string; cut?: boolean }[] = [];
+        let preface = said.trim();
         let answer = false;
         if (p === 'tools' && reply.toolCalls.length) {
-            asked = reply.toolCalls.map((c, i) => ({ id: c.id || `call_${round}_${i}`, sql: c.name === 'run_query' ? sqlArgument(c.arguments) : '' }));
+            asked = reply.toolCalls.map((c, i) => ({ id: c.id || `call_${round}_${i}`, sql: c.name === 'run_query' ? sqlArgument(c.arguments) : '', cut: reply.cut && !isJson(c.arguments) }));
         } else {
-            // A query in a block: how the text protocol asks, and what some models with tools write anyway. A change
-            // for the user to review, with words around it, is an answer, not a query to try.
-            const r = readTextReply(reply.text);
-            if (r.type === 'query' && !last && (isRead(r.sql, db.dialect) || !r.preface)) {
+            const r = queryIn(said);
+            if (r) {
                 asked = [{ id: `q${round}`, sql: r.sql }];
                 preface = r.preface;
             } else {
@@ -343,18 +383,21 @@ export async function ask(o: AskOptions): Promise<AskResult> {
         }
 
         if (answer) {
-            const text = withoutThinking(reply.text).trim();
+            const half = said !== whole;
+            const text = said.trim() + (half && said.trim() ? '\n\nThe statement that came next ran out of room, so it is left out. Ask for it in smaller parts.' : '');
             if (!text) {
                 throw new Error(
-                    reply.thought
-                        ? 'The model spent its whole reply reasoning and wrote no answer. Try again, or choose a model without thinking in Settings, AI provider.'
-                        : 'The model sent back an empty answer. Try again, or try another model in Settings, AI provider.',
+                    half
+                        ? 'The answer ran out of room in the middle of a statement, so it is not shown. Ask for it in smaller parts.'
+                        : reply.thought
+                          ? 'The model spent its whole reply reasoning and wrote no answer. Try again, or choose a model without thinking in Settings, AI provider.'
+                          : 'The model sent back an empty answer. Try again, or try another model in Settings, AI provider.',
                 );
             }
-            const loose = rechecked ? [] : unsupportedIn(text);
-            if (loose.length) {
+            const wrong = rechecked ? [] : unsupportedIn(text);
+            if (wrong.length) {
                 rechecked = true;
-                turn.rounds.push({ text, calls: [], check: checkAgain(loose, queries < MAX_QUERIES) });
+                turn.rounds.push({ text, calls: [], check: checkAgain(wrong, queries < MAX_QUERIES) });
                 continue;
             }
             return finish(text, reply.text);
@@ -367,9 +410,12 @@ export async function ask(o: AskOptions): Promise<AskResult> {
                 continue;
             }
             queries++;
+            if (call.cut) {
+                done.calls.push({ id: call.id, sql: '', result: 'Not run: the query ran out of room before its end. Write a shorter one.' });
+                continue;
+            }
             if (call.sql) {
-                const real = (text: string) => (masker ? masker.session.unmaskText(text) : text);
-                o.onProgress?.({ phase: 'querying', sql: masker ? masker.session.unmaskSql(call.sql, db.dialect) : call.sql, note: real(preface), queries });
+                o.onProgress?.({ phase: 'querying', sql: masker ? masker.session.unmaskSql(call.sql, db.dialect) : call.sql, note: noteOf(preface, call.sql), queries });
             }
             const { step, result } = call.sql
                 ? await runOne(call.sql)

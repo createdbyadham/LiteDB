@@ -11,9 +11,11 @@ import {
 import { activeConnection } from './queryGate';
 import { MaskSession, maskContext, maskingApplies, reportFor, type MaskReport, type MaskingMode } from './privacy';
 import { isLocalEndpoint } from './privacy/policy';
+import { closesAfter } from './askStar/draft';
 import { ToolsUnsupportedError, type ModelMessage, type ModelTurn } from './askStar/loop';
 import type { Protocol, ToolSpec } from './askStar/prompt';
-import { chatMessages, chatTools, refusedTools, turnOf } from './askStar/wire';
+import { chatMessages, chatTools, refusedStreaming, refusedTools, StreamedReply, turnOf } from './askStar/wire';
+import { aiFetch } from './aiFetch';
 import {
   explainErrorMessages,
   explainQueryMessages,
@@ -335,6 +337,8 @@ function clientFor(provider: AIProvider, config: AIProviderConfig) {
     baseURL,
     apiKey: apiKey,
     dangerouslyAllowBrowser: true,
+    // A model on this computer can take longer than the SDK's ten minutes, and giving up only has it start over. Stop ends one.
+    timeout: 24 * 60 * 60 * 1000,
     fetch: async (url, init) => {
       // Convert headers to Record<string, string>
       const headers: Record<string, string> = {};
@@ -351,30 +355,9 @@ function clientFor(provider: AIProvider, config: AIProviderConfig) {
       if (needsEndpoint(provider)) headers['Origin'] = 'http://localhost';
 
       try {
-        if (typeof tauriInvoke !== 'function') {
-          console.error('tauriInvoke is not a function:', tauriInvoke);
-          throw new Error('tauriInvoke is not defined');
-        }
-
-        const response = await tauriInvoke<{
-          status: number;
-          statusText: string;
-          headers: Record<string, string>;
-          body: string;
-        }>('proxy_request', {
-          url: url.toString(),
-          method: init?.method || 'GET',
-          headers,
-          body: init?.body ? String(init.body) : null,
-        });
-
-        return new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        });
+        return await aiFetch(url.toString(), { method: init?.method, headers, body: init?.body, signal: init?.signal });
       } catch (e) {
-        console.error('Proxy request failed:', e);
+        if (!init?.signal?.aborted) console.error('Proxy request failed:', e);
         throw e;
       }
     }
@@ -541,6 +524,7 @@ window.addEventListener('aiSettingsChanged', () => {
   noFillInMiddle.clear();
   reasoningModels.clear();
   noToolCalling.clear();
+  noStreaming.clear();
   reloadSettings();
 });
 
@@ -591,6 +575,65 @@ const ASK_TOKENS = 1500;
 
 /** Provider, endpoint and model that refused tool calls: Ask Star asks them with ```sql blocks from then on. */
 const noToolCalling = new Set<string>();
+
+/** The same for streaming: Ask Star waits for their whole reply from then on. */
+const noStreaming = new Set<string>();
+
+/**
+ * Whether each model closes its reasoning without opening it, as one does
+ * whose prompt template opens it for it. Until a whole reply has shown which,
+ * Ask Star shows none of what the model is writing. Kept across restarts, so
+ * that a model is waited for once; every reply after that can correct it.
+ */
+const CLOSES_KEY = 'askStarClosesThinking';
+
+function closesThinking(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(CLOSES_KEY) ?? '{}');
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function noteClosing(key: string, turn: ModelTurn): void {
+  const all = closesThinking();
+  const was = all[key] ?? null;
+  const closes = closesAfter(turn, was);
+  if (closes === was || closes === null) return;
+  try {
+    localStorage.setItem(CLOSES_KEY, JSON.stringify({ ...all, [key]: closes }));
+  } catch (error) {
+    console.error('Failed to save how a model marks its reasoning:', error);
+  }
+}
+
+/** One turn as it is written, or null when it has to be asked for whole. */
+async function streamedTurn(
+  client: OpenAI,
+  body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  key: string,
+  signal: AbortSignal | undefined,
+  onText: ((text: string) => void) | undefined,
+): Promise<ModelTurn | null> {
+  const reply = new StreamedReply();
+  try {
+    for await (const chunk of await client.chat.completions.create({ ...body, stream: true }, { signal })) {
+      const before = reply.text.length;
+      reply.add(chunk);
+      if (reply.text.length > before) onText?.(reply.text);
+    }
+  } catch (error) {
+    if (!refusedStreaming(error)) throw error;
+    noStreaming.add(key);
+    return null;
+  }
+  // Stopped, the SDK ends the reply where it was instead of throwing.
+  if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+  if (!reply.begun) noStreaming.add(key);
+  // A connection can close tidily in the middle of a reply, and an UPDATE cut there may be one without its WHERE.
+  return reply.finished ? reply.turn() : null;
+}
 
 function modelKey(): string {
   const settings = getSettings();
@@ -1185,8 +1228,19 @@ export const aiService = {
   chatProtocol(): Protocol {
     return noToolCalling.has(modelKey()) ? 'text' : 'tools';
   },
-  /** Ask Star: one turn of the model, offered the tools when given them. */
-  async chatTurn(messages: ModelMessage[], tools: ToolSpec[] | null, signal?: AbortSignal): Promise<ModelTurn> {
+  /**
+   * Ask Star: whether the model closes its reasoning without opening it, or
+   * null before its first whole reply. OpenAI, Claude and Gemini keep theirs
+   * out of the answer.
+   */
+  chatClosesThinking(): boolean | null {
+    return needsEndpoint(getSettings().activeProvider) ? (closesThinking()[modelKey()] ?? null) : false;
+  },
+  /**
+   * Ask Star: one turn of the model, offered the tools when given them.
+   * `onText` hears the reply's words as they are written, all of them so far.
+   */
+  async chatTurn(messages: ModelMessage[], tools: ToolSpec[] | null, signal?: AbortSignal, onText?: (text: string) => void): Promise<ModelTurn> {
     const settings = getSettings();
     const provider = settings.activeProvider;
     const model = settings.configs[provider].modelName || defaultModelFor(provider);
@@ -1199,9 +1253,17 @@ export const aiService = {
       ...samplingFor(provider, 0.1),
       ...(tools ? { tools: chatTools(tools) } : {}),
     } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
-    let response: OpenAI.Chat.Completions.ChatCompletion;
+    const noted = (turn: ModelTurn) => {
+      noteClosing(key, turn);
+      return turn;
+    };
     try {
-      response = await (await activeClient()).chat.completions.create(body, { signal });
+      const client = await activeClient();
+      if (!noStreaming.has(key)) {
+        const streamed = await streamedTurn(client, body, key, signal, onText);
+        if (streamed) return noted(streamed);
+      }
+      return noted(turnOf(await client.chat.completions.create(body, { signal })));
     } catch (error) {
       if (tools && refusedTools(error)) {
         noToolCalling.add(key);
@@ -1209,6 +1271,5 @@ export const aiService = {
       }
       throw error;
     }
-    return turnOf(response);
   },
 };

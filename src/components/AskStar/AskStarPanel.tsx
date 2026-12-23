@@ -5,7 +5,7 @@
 // connection it asks once, it is off on a connection tagged production, and
 // with masking on personal values leave as stand-ins (src/lib/askStar).
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { AlertCircle, ArrowRight, ArrowUp, ChevronRight, EyeOff, Laptop, MessageSquarePlus, RotateCcw, ShieldAlert, Square, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { aiService } from '@/lib/aiService';
@@ -112,14 +112,21 @@ function Toggle({ open, onClick, title, children }: { open: boolean; onClick: ()
 /** An answer counts as new for the moment after it arrives: it comes in a block at a time then, not when the panel opens again. */
 const FRESH_MS = 1500;
 
-function Entry({ entry, conn, readOnly, onOpenSql, onRetry }: { entry: ChatEntry; conn: OpenConnection; readOnly: string | null; onOpenSql: (sql: string) => void; onRetry?: () => void }) {
+const NONE: string[] = [];
+
+/** Memoized: while an answer is written the panel draws every frame, and the ones before it have not changed. */
+const Entry = memo(function Entry({ entry, conn, readOnly, onOpenSql, onRetry }: { entry: ChatEntry; conn: OpenConnection; readOnly: string | null; onOpenSql: (sql: string) => void; onRetry?: () => void }) {
     const { dialect } = conn;
     const [open, setOpen] = useState<'steps' | 'sent' | null>(null);
     const running = entry.status === 'running';
+    const { progress } = entry;
+    // The answer so far, or the one being checked. What was written before a stop or a failure stays too.
+    const draft = progress?.phase === 'writing' || (running && progress?.phase === 'thinking') ? (progress.text ?? '') : '';
+    const text = entry.answer ?? draft;
     const toggle = (what: 'steps' | 'sent') => setOpen((v) => (v === what ? null : what));
     const masked = entry.masking?.masked ?? 0;
     const took = entry.endedAt ? Math.max(1, Math.round((entry.endedAt - entry.startedAt) / 1000)) : null;
-    const proposed = useMemo(() => leftOut(entry.answer ?? '', entry.steps.filter((s) => s.status === 'write').map((s) => s.sql)), [entry.answer, entry.steps]);
+    const proposed = useMemo(() => (running ? NONE : leftOut(text, entry.steps.filter((s) => s.status === 'write').map((s) => s.sql))), [running, text, entry.steps]);
     const chart = useMemo(() => (entry.status === 'done' ? chartFor(entry.steps, entry.answer ?? '') : null), [entry.status, entry.steps, entry.answer]);
     const changes: ChangeControls = {
         readOnly,
@@ -131,10 +138,22 @@ function Entry({ entry, conn, readOnly, onOpenSql, onRetry }: { entry: ChatEntry
     return (
         <section className="space-y-2.5">
             <div className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-muted px-3 py-1.5 text-sm leading-6 [overflow-wrap:anywhere]">{entry.question}</div>
-            {running && <Thinking id={entry.id} startedAt={entry.startedAt} progress={entry.progress} steps={entry.steps} dialect={dialect} />}
-            {!running && (entry.answer || proposed.length > 0) && (
-                <AnswerText text={entry.answer ?? ''} chart={chart} proposed={proposed} changes={changes} onOpenSql={onOpenSql} dialect={dialect} fresh={fresh} />
+            {/* Above the line that says what Star is doing, so the words stay where they are when that line goes. */}
+            {(text || proposed.length > 0) && (
+                <div className={cn('transition-opacity duration-300', progress?.phase === 'thinking' && running && 'opacity-50')}>
+                    <AnswerText
+                        text={text}
+                        chart={chart}
+                        proposed={proposed}
+                        changes={running ? null : changes}
+                        onOpenSql={onOpenSql}
+                        dialect={dialect}
+                        fresh={fresh}
+                        written={entry.answer === undefined || entry.written}
+                    />
+                </div>
             )}
+            {running && <Thinking id={entry.id} startedAt={entry.startedAt} progress={progress} steps={entry.steps} dialect={dialect} />}
             {entry.status === 'failed' && (
                 <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-xs leading-5 text-destructive">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -175,7 +194,7 @@ function Entry({ entry, conn, readOnly, onOpenSql, onRetry }: { entry: ChatEntry
             {entry.status === 'done' && entry.masking && !checkedInFull(entry.masking) && <MaskedNote report={{ ...entry.masking, masked: 0 }} />}
         </section>
     );
-}
+});
 
 /** Under an answer with a number no query returned, after Star has looked again: worked out in its head, or wrong. */
 function UnsupportedNote({ numbers }: { numbers: number[] }) {
@@ -246,12 +265,25 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
         if (ready) input.current?.focus({ preventScroll: true });
     }, [ready, focusRequest]);
 
-    // Follow the newest answer as it grows.
+    // Follow the newest answer as it grows, unless you scrolled up to read something. A question you ask is followed again.
     const last = chat.entries[chat.entries.length - 1];
+    const follow = useRef({ on: true, top: 0 });
+    const onScroll = () => {
+        const el = scroller.current;
+        if (!el) return;
+        const below = el.scrollHeight - el.scrollTop - el.clientHeight;
+        // Up first: a slow scroll is still near the bottom when the next words come.
+        if (el.scrollTop < follow.current.top && below > 1) follow.current.on = false;
+        else if (below < 24) follow.current.on = true;
+        follow.current.top = el.scrollTop;
+    };
+    useEffect(() => {
+        follow.current.on = true;
+    }, [conn.id, chat.entries.length]);
     useEffect(() => {
         const el = scroller.current;
-        if (el) el.scrollTop = el.scrollHeight;
-    }, [chat.entries.length, last?.status, last?.steps.length, last?.progress]);
+        if (el && follow.current.on) el.scrollTop = el.scrollHeight;
+    }, [conn.id, chat.entries.length, last?.status, last?.steps.length, last?.progress]);
 
     const resize = () => {
         const el = input.current;
@@ -281,10 +313,10 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
             send(draft);
         }
     };
-    const openSql = (sql: string) => {
+    const openSql = useCallback((sql: string) => {
         emitAppCommand({ type: 'switchTab', tab: 'query' });
         emitAppCommand({ type: 'newQueryTab', sql });
-    };
+    }, []);
 
     return (
         <aside className="flex h-full w-[380px] shrink-0 flex-col border-l bg-background" aria-label="Ask Star">
@@ -313,7 +345,7 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
             </header>
 
             {/* Room at the bottom for Star, who sits on the edge below and would cover the last line. */}
-            <div ref={scroller} className={cn('min-h-0 flex-1 overflow-y-auto px-3 pt-4', prefs.visible ? 'pb-14' : 'pb-4')}>
+            <div ref={scroller} onScroll={onScroll} className={cn('min-h-0 flex-1 overflow-y-auto px-3 pt-4', prefs.visible ? 'pb-14' : 'pb-4')}>
                 {chat.entries.length ? (
                     <div className="space-y-7">
                         {chat.entries.map((entry, i) => (

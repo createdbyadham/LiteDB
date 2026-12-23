@@ -5,6 +5,8 @@
 // The leak checks here are the promise the privacy page makes: with masking
 // on, no personal value from the database or the question reaches the model.
 
+import OpenAI from 'openai';
+import { streamedResponse, type ProxyEvent } from '../aiFetch';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
 import type { Detection } from '../privacy/detect';
 import { columnLevel, stricter, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
@@ -13,7 +15,9 @@ import { HIDDEN, MaskSession, maskRows, type MaskContext } from '../privacy/sess
 import type { Masker } from '../privacy/requests';
 import { MAX_QUERIES, readTextReply, resultText } from './prompt';
 import { ask, ToolsUnsupportedError, type AskDatabase, type AskModel, type AskProgress, type AskStep, type ModelMessage, type ModelTurn, type ReadResult } from './loop';
-import { checkAgain, statedNumbers, unsupportedNumbers } from './grounding';
+import { checkAgain, numberCheck, statedNumbers, unsupportedNumbers } from './grounding';
+import { closesAfter, draftOf } from './draft';
+import { refusedStreaming, StreamedReply } from './wire';
 import { suggestQuestions } from './suggestions';
 import { chartFor, chartOf, lineTicks, ticksFor, titleOf, type Chart } from './chart';
 import type { AuditEntry } from '../auditLog';
@@ -97,14 +101,39 @@ const call = (sql: string, id = 'c1'): ModelTurn => ({ text: '', toolCalls: [{ i
 const say = (text: string): ModelTurn => ({ text, toolCalls: [] });
 const lastContent = (messages: ModelMessage[]) => messages[messages.length - 1].content;
 
+/** A model that writes each reply a character at a time, which cuts it everywhere the network could. */
+const written = (model: AskModel): AskModel => ({
+    async turn(messages, tools, signal, onText) {
+        const reply = await model.turn(messages, tools, signal);
+        for (let i = 1; i <= reply.text.length; i++) onText?.(reply.text.slice(0, i));
+        return reply;
+    },
+});
+/** What was on screen, in order, one entry for each time it changed. */
+const drafts = (progress: AskProgress[]) => progress.flatMap((p) => (p.phase === 'writing' ? [p.text] : []));
+
+type Delta = Record<string, unknown>;
+const chunk = (delta: Delta, finish: string | null = null) => ({ id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] }) as unknown as OpenAI.Chat.Completions.ChatCompletionChunk;
+const assembled = (...deltas: Delta[]) => {
+    const reply = new StreamedReply();
+    for (const d of deltas) reply.add(chunk(d));
+    return reply.turn();
+};
+const piece = (index: number | undefined, id: string | undefined, name: string | undefined, args: string) => ({ tool_calls: [{ index, id, type: 'function', function: { name, arguments: args } }] });
+
 export async function askStarChecks(check: Check, equal: Equal): Promise<void> {
     process.stdout.write('\nask star\n');
 
     // ---- numbers in an answer that no query returned ----
     equal('numbers are read however they are written', statedNumbers('£16,359.80, 1 234 and 12,5 % of 3 000'), [16359.8, 1234, 12.5, 3000]);
+    equal('a year before a count is not part of it', statedNumbers('In 2024 120 orders, in 2023 1 170'), [2024, 120, 2023, 1170]);
     equal('dates, times, quarters, ids, stand-ins and list markers are not numbers', statedNumbers('1. On 19 March 2024 at 10:30 and 2024-06-11, <name_2> (P-168, M432344) in Q2, see March 4th'), []);
     const shifts = [{ rows: [[159, 1170]], sql: 'SELECT COUNT(*), SUM(ends - starts) / 3600.0 FROM shifts' }];
     equal('a number copied wrong is caught', unsupportedNumbers('Bristol had **1,590 hours** in May 2024, over 159 shifts.', shifts, []), [1590]);
+    {
+        const answer = '1. On 19 March, <name_2> had 1,170 hours;\n2. then `€1 590`, and 1,590 more over 159.';
+        equal('...and where it stands is known, whatever comes before it', numberCheck(shifts, [])(answer).map((n) => [n.value, answer.slice(n.at, n.at + 5)]), [[1590, '1 590'], [1590, '1,590']]);
+    }
     equal('...and the right one is not', unsupportedNumbers('Bristol had 1,170 hours in May 2024, over 159 shifts.', shifts, []), []);
     equal(
         'cents as euros, a rounded value, a total and a row count are fine',
@@ -510,6 +539,239 @@ export async function askStarChecks(check: Check, equal: Equal): Promise<void> {
         const spent = scripted([...Array.from({ length: MAX_QUERIES }, () => () => call('SELECT COUNT(*), SUM(h) FROM shifts')), () => say('1,590 hours.'), () => say('1,170 hours.')]);
         const done = await ask({ ...q, model: spent, db: shifts() });
         equal('with no queries left it is told to check or leave it out', [done.answer, /check the arithmetic/.test(lastContent(spent.requests[MAX_QUERIES + 1].messages))], ['1,170 hours.', true]);
+    }
+
+    // ---- an answer on screen while it is written ----
+    {
+        const isQuery = (reply: string) => {
+            const r = readTextReply(reply);
+            return r.type === 'query' && (/^select/i.test(r.sql) || !r.preface);
+        };
+        const at = (raw: string, closesThinking = false) => draftOf(raw, { isQuery, closesThinking });
+        const each = (raw: string) => Array.from({ length: raw.length + 1 }, (_, i) => at(raw.slice(0, i)));
+        equal('a number is never on screen half written', each('It was 1,170 hours in all.').filter((d) => /\d/.test(d) && !d.includes('1,170')), []);
+        equal('...nor a stand-in', each('Ask <name_1> or < email_12 > about it now.').filter((d) => /<[^>]*$/.test(d)), []);
+        equal('...with a number right after it either', each('Rows of < name_1 >1 170 now.').filter((d) => /<[^>]*$/.test(d)), []);
+        check('a "less than" is still written', at('The ones with x < 5 are ').endsWith('x < 5 are'));
+        equal('bold and code show without their marks from the first word', [at('It was **1,170 hours '), at('Look at `orders.total '), at('It was ** ')], ['It was **1,170 hours**', 'Look at `orders.total`', 'It was']);
+        equal('a list item waits for its words', [at('Two:\n- '), at('Two:\n- France \n2. ')], ['Two:', 'Two:\n- France']);
+        const change = "Here it is:\n```sql\nUPDATE t SET a = 1 WHERE id = 2\n```\nRun it when ready.";
+        equal('a statement comes in whole', [...new Set(each(change).map((d) => (d.match(/```/g) ?? []).length))], [0, 2]);
+        check('...and none of it before that', each(change).every((d) => !d.includes('UPDATE') || d.includes('id = 2\n```')));
+        equal('a query without a fence is not shown, nor a CTE', [at('SELECT name FROM customers '), at('WITH recent AS (SELECT 1 '), at('With recent ')], ['', '', '']);
+        equal('...but a sentence that starts with With is', at('With 12 orders, France leads the '), 'With 12 orders, France leads the');
+        equal('reasoning is not shown', [at('<think>The user wants '), at('<think>Hm.</think>\nTwo of them '), at('Hm, let me see '), at('Hm, let me see ', true), at('Hm.</think> Two of them ', true)], ['', 'Two of them', 'Hm, let me see', '', 'Two of them']);
+
+        equal('a number written with spaces waits for all of it', each('It was 1 170 hours, or 2\u202f340 in all.').filter((d) => /(^|\s)(1|2|1 17|2\u202f34)$/.test(d)), []);
+        equal('...and shows with the word after it', [at('It was 1 170 '), at('It was 1 170 hours, ')], ['It was', 'It was 1 170 hours,']);
+        equal('a CTE that names its columns is not shown', [at('WITH t (a, b, c) '), at('WITH t (a, b, '), at('WITH t (a, b, c) AS ')], ['', '', '']);
+        equal('...but a bracket after With is, once a word follows it', at('With France (120 orders in all) leading the '), 'With France (120 orders in all) leading the');
+        equal('a number up against the end of a statement leaves it whole', [at(`${change.slice(0, -19)}P-168 `), at(`${change.slice(0, -19)}12 `)].map((d) => (d.match(/```/g) ?? []).length), [2, 2]);
+        const stops = (raw: string) => draftOf(raw, { isQuery: () => false, looseNumber: (x) => x.indexOf('1,590') });
+        equal('what comes before a held number stays as it was', [stops('Row P-168 1,590 hours '), stops('**1,590 hours** '), stops('In all (1,590 of '), stops("```sql\nUPDATE t SET a = 1\n```1,590 rows "), stops('Ask < name_1 >1,590 ')], ['Row P-168', '', 'In all', "```sql\nUPDATE t SET a = 1\n```", 'Ask']);
+        {
+            const lines = 'It had 159 shifts.\n```sql\nSELECT 777\n```\n\n1. France, 1,170 hours\n2. Spain, on 15 January, 1,590 hours\n';
+            const evidence = [{ rows: [[159, 1170]] }];
+            const one = numberCheck(evidence, []);
+            const wrong = Array.from({ length: lines.length + 1 }, (_, i) => lines.slice(0, i)).filter((d) => JSON.stringify(one(d)) !== JSON.stringify(numberCheck(evidence, [])(d)));
+            equal('a check that has read the lines before finds what a new one does', [wrong, one('1,590')], [[], [{ value: 1590, at: 0 }]]);
+        }
+        const reasoner = scripted([() => say('Hm, let me see. The user wants a list.</think>\nTwo orders came in.')]);
+        const reasoned: AskProgress[] = [];
+        await ask({ question: 'q', history: [], model: written(reasoner), db: fakeDb(), masker: null, protocol: 'tools', closesThinking: true, onProgress: (p) => reasoned.push(p) });
+        check('a model known to close its reasoning without opening it shows none of it', drafts(reasoned).length > 0 && drafts(reasoned).every((d) => 'Two orders came in.'.startsWith(d)), JSON.stringify(drafts(reasoned)));
+
+        {
+            const plain = { question: 'q', history: [], masker: null, protocol: 'tools' as const, closesThinking: null };
+            const first = async (...replies: ModelTurn[]) => {
+                const heard: AskProgress[] = [];
+                const result = await ask({ ...plain, db: fakeDb(), model: written(scripted(replies.map((r) => () => r))), onProgress: (p) => heard.push(p) }).then((r) => r.answer, (e: Error) => e.message);
+                return { seen: drafts(heard), result };
+            };
+            const hm = await first(say('Hm, the user wants a list.</think>\nTwo orders came in.'));
+            check('the first reply of a model shows none of its reasoning either', hm.seen.length > 0 && hm.seen.every((d) => 'Two orders came in.'.startsWith(d)), JSON.stringify(hm.seen));
+            equal('...and one that opens it, or has none, is waited for', [(await first(say('<think>Hm.</think>\nTwo orders.'))).seen.length > 0, await first(say('Two orders came in.'))], [true, { seen: [], result: 'Two orders came in.' }]);
+            check('...once: a query without a word before it settles it', (await first(call('SELECT id FROM orders'), say('Two orders came in.'))).seen.includes('Two orders came'));
+            const both = await first({ ...call('SELECT id FROM orders'), text: 'Hm, orders.</think>' }, say('Hm, two rows.</think>Two orders came in.'));
+            check('...and reasoning before one is remembered for the answer', both.seen.length > 0 && both.seen.every((d) => 'Two orders came in.'.startsWith(d)), JSON.stringify(both.seen));
+            const spent = await first({ ...call('SELECT id FROM orders'), text: 'Hm, orders.</think>' }, { text: 'Hm, two rows, and', toolCalls: [], thought: true, cut: true });
+            check('reasoning that ran out of room is not an answer', !spent.seen.length && spent.result.includes('spent its whole reply reasoning'), JSON.stringify(spent));
+            const after = (text: string, was: boolean | null, cut = false) => closesAfter({ text, cut }, was);
+            equal('what a reply says of the ones after it', [after('Hm.</think>Two.', null), after('<think>Hm.</think>Two.', null), after('Two.', null), after('', null), after('Hm', null, true)], [true, false, false, false, null]);
+            equal('...and of a model already known', [after('Hm.</think>Two.', false), after('Two.', true), after('', true), after('Hm', true, true)], [true, false, true, true]);
+        }
+
+        const session = new MaskSession();
+        const masker: Masker = { session, ctx: ctx() };
+        const model = scripted([
+            () => ({ ...call("SELECT id, name, email, note FROM customers WHERE email = '<email_1>'"), text: 'Let me look up <email_1> first.' }),
+            () => say('It is **<name_1>**, at <email_1>.'),
+        ]);
+        const progress: AskProgress[] = [];
+        const result = await ask({ question: 'Who is amina@example.com?', history: [], model: written(model), db: fakeDb(), masker, protocol: 'tools', onProgress: (p) => progress.push(p) });
+        const seen = drafts(progress);
+        check('the answer is on screen before it is done, with the real values in it', seen.some((d) => d.includes('**Amina Farouk**')) && result.answer.includes('Amina Farouk'), JSON.stringify(seen));
+        equal('...and never a stand-in, whole or in part', seen.filter((d) => /<|_\d/.test(d)), []);
+        check('each draft is the start of what came of it', seen.every((d) => ['Let me look up amina@example.com first.', result.answer].some((whole) => whole.startsWith(d.replace(/\*\*$/, '')))), JSON.stringify(seen));
+        check('what the model is sent is still masked', !/amina@example\.com|Amina/.test(JSON.stringify(model.requests)));
+
+        const textual = scripted([() => say('I will list them.\n```sql\nSELECT id FROM orders\n```'), () => say('Two orders came in.')]);
+        const inText: AskProgress[] = [];
+        await ask({ question: 'q', history: [], model: written(textual), db: fakeDb(), masker: null, protocol: 'text', onProgress: (p) => inText.push(p) });
+        check('without tools, the query Star is about to run is never shown as its answer', drafts(inText).every((d) => !d.includes('SELECT')) && drafts(inText).includes('I will list them.'), JSON.stringify(drafts(inText)));
+
+        const shifts: AskDatabase = { dialect: 'sqlite', schema: SCHEMA, read: async () => ({ columns: ['shifts', 'hours'], rows: [[159, 1170]], truncated: false }) };
+        const fixed = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('1,590 hours over 159 shifts.'), () => say('1,170 hours over 159 shifts.')]);
+        const again: AskProgress[] = [];
+        const q = { question: 'How many hours?', history: [], masker: null, protocol: 'tools' as const };
+        await ask({ ...q, model: written(fixed), db: shifts, onProgress: (p) => again.push(p) });
+        const checking = (all: AskProgress[]) => all.filter((p) => p.phase === 'thinking' && p.checking);
+        const onScreen = (all: AskProgress[]) => all.flatMap((p) => ('text' in p && p.text ? [p.text] : 'note' in p ? [p.note] : []));
+        equal('a number no query returned is never on screen before it is checked', onScreen(again).filter((d) => d.includes('590')), []);
+        check('...and the new answer is written as a second try', again.slice(again.indexOf(checking(again)[0])).some((p) => p.phase === 'writing' && p.checking === true && p.text.startsWith('1,170')));
+
+        const later = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('All **159 shifts** on 15 January came to **€1,590 in all**, or 10 each.'), () => say('All 159 shifts came to 1,170 hours in all.')]);
+        const partly: AskProgress[] = [];
+        await ask({ ...q, model: written(later), db: shifts, onProgress: (p) => partly.push(p) });
+        equal('what comes before it is, and stays while it is checked', checking(partly).map((p) => (p.phase === 'thinking' ? p.text : '')), ['All **159 shifts** on 15 January came to']);
+        check('...with nothing from the number on, its marks included', onScreen(partly).every((d) => !/590|€|10 each/.test(d)), JSON.stringify(onScreen(partly)));
+        const insists = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('It was 1,590 hours.')]);
+        const held: AskProgress[] = [];
+        const kept = await ask({ ...q, model: written(insists), db: shifts, onProgress: (p) => held.push(p) });
+        equal('...nor on the second try: it comes with the note that no query returned it', [onScreen(held).filter((d) => d.includes('590')), kept.answer, kept.unsupported], [[], 'It was 1,590 hours.', [1590]]);
+        const noted = scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => ({ ...call('SELECT h FROM shifts LIMIT 20'), text: 'That gives 1,590 hours. Let me look at 20 of them.' }), () => say('1,170 hours.')]);
+        const notes: AskProgress[] = [];
+        await ask({ ...q, model: written(noted), db: shifts, onProgress: (p) => notes.push(p) });
+        equal('...nor in what it says before another query, which keeps the rest', [onScreen(notes).filter((d) => d.includes('590')), notes.flatMap((p) => (p.phase === 'querying' ? [p.note] : []))], [[], ['', 'Let me look at 20 of them.']]);
+        const free: AskProgress[] = [];
+        await ask({ ...q, model: written(scripted([() => say('I know about 40 kinds of question.')])), db: shifts, onProgress: (p) => free.push(p) });
+        check('an answer with no query behind it is written as it comes', drafts(free).includes('I know about 40 kinds of'), JSON.stringify(drafts(free)));
+        const silent: AskProgress[] = [];
+        await ask({ ...q, model: scripted([() => call('SELECT COUNT(*), SUM(h) FROM shifts'), () => say('1,590 hours.'), () => say('1,170 hours.')]), db: shifts, onProgress: (p) => silent.push(p) });
+        equal('an answer that came whole is not put on screen to be checked', silent.filter((p) => p.phase === 'writing' || (p.phase === 'thinking' && p.text)), []);
+    }
+
+    // ---- a reply that ran out of room ----
+    {
+        const q = { question: 'Make them gold', history: [], db: fakeDb(), masker: null, protocol: 'tools' as const };
+        const half = "```sql\nUPDATE customers SET tier = 'gold'\n";
+        const some = await ask({ ...q, model: scripted([() => ({ text: `This does it:\n${half}`, toolCalls: [], cut: true })]) });
+        check('half a statement is never offered: an UPDATE may have lost its WHERE', !some.answer.includes('UPDATE') && some.answer.startsWith('This does it:') && some.answer.includes('ran out of room'), some.answer);
+        const whole = await ask({ ...q, model: scripted([() => ({ text: `This does it:\n${half}WHERE id = 1\n\`\`\`\nAnd then`, toolCalls: [], cut: true })]) });
+        check('...a whole one before the cut still is', whole.answer.includes('WHERE id = 1') && !whole.answer.includes('ran out of room'), whole.answer);
+        const open = await ask({ ...q, model: scripted([() => say(`This does it:\n${half}WHERE id = 1`)]) });
+        check('...and so is one a finished reply forgot to close', open.answer.includes('WHERE id = 1'), open.answer);
+        const none = await ask({ ...q, model: scripted([() => ({ text: half, toolCalls: [], thought: true, cut: true })]) }).then(() => '', (e: Error) => e.message);
+        check('...and an answer that was only that says so', none.includes('in the middle of a statement'), none);
+        const steps = (await ask({ ...q, model: scripted([() => ({ text: '', toolCalls: [{ id: 'a', name: 'run_query', arguments: "UPDATE customers SET tier = 'gold'" }], cut: true }), () => say('I could not.')]) })).steps;
+        equal('...nor is half a call run or offered', steps, []);
+    }
+
+    // ---- a reply put together from its pieces ----
+    {
+        const args = '{"sql":"SELECT 1"}';
+        const one = { id: 'a', name: 'run_query', arguments: args };
+        equal('words are joined, and a call from its pieces', assembled({ role: 'assistant', content: '' }, { content: 'Let me ' }, { content: 'look.' }, piece(0, 'a', 'run_query', ''), piece(0, undefined, undefined, args.slice(0, 7)), piece(0, undefined, undefined, args.slice(7))), {
+            text: 'Let me look.',
+            toolCalls: [one],
+            thought: false,
+        });
+        const two = [one, { ...one, id: 'b' }];
+        equal('two calls by their numbers', assembled(piece(0, 'a', 'run_query', args), piece(1, 'b', 'run_query', args)).toolCalls, two);
+        equal('...both sent as number 0', assembled(piece(0, 'a', 'run_query', args), piece(0, 'b', 'run_query', args)).toolCalls, two);
+        equal('...or without numbers', assembled(piece(undefined, 'a', 'run_query', args), piece(undefined, 'b', 'run_query', args)).toolCalls, two);
+        equal('...or without numbers, in pieces', assembled(piece(undefined, 'a', 'run_query', args), piece(undefined, 'b', 'run_query', ''), piece(undefined, undefined, undefined, args.slice(0, 7)), piece(undefined, undefined, undefined, args.slice(7))).toolCalls, two);
+        equal('...or without ids', assembled(piece(0, undefined, 'run_query', args), piece(0, undefined, 'run_query', args)).toolCalls.length, 2);
+        equal('a new id on every piece is still one call', assembled(piece(0, 'a', 'run_query', ''), piece(0, 'b', undefined, args.slice(0, 7)), piece(0, 'c', undefined, args.slice(7))).toolCalls, [one]);
+        equal('the name on every piece is still one call', assembled(piece(0, 'a', 'run_query', args.slice(0, 7)), piece(0, 'a', 'run_query', args.slice(7))).toolCalls, [one]);
+        const ends = (finish: string | null) => {
+            const reply = new StreamedReply();
+            reply.add(chunk({ content: 'x' }));
+            reply.add(chunk({}, finish));
+            return [reply.finished, reply.turn().cut ?? false];
+        };
+        equal('a reply that never said it was over is not finished, and one out of room is cut', [ends(null), ends('stop'), ends('length')], [[false, false], [true, false], [true, true]]);
+        const cut = new StreamedReply();
+        cut.add(chunk({ reasoning: 'Hm.' }));
+        cut.add({ ...chunk({}), choices: [] });
+        equal('reasoning beside the answer is noticed, and an empty piece does no harm', cut.turn(), { text: '', toolCalls: [], thought: true });
+        const refusal = (status: number, message: string) => Object.assign(new Error(message), { status });
+        equal('a refusal to stream is told from another', [refusedStreaming(refusal(400, 'Your organization must be verified to stream this model.')), refusedStreaming(refusal(400, 'llama3 does not support tools')), refusedStreaming(new Error('stream'))], [true, false, false]);
+        equal('...an old llama.cpp counts, and a gateway whose upstream failed does not', [refusedStreaming(refusal(500, 'Cannot use tools with stream')), refusedStreaming(refusal(400, 'Upstream request failed'))], [true, false]);
+    }
+
+    // ---- the reply on its way from Rust, read by the SDK the app uses ----
+    {
+        /** The SDK over a request the test answers by hand. */
+        const wired = (play: (say: (event: ProxyEvent) => void) => void | Promise<void>) => {
+            const log = { cancelled: 0 };
+            const client = new OpenAI({
+                apiKey: 'k',
+                baseURL: 'http://localhost/v1',
+                dangerouslyAllowBrowser: true,
+                maxRetries: 0,
+                fetch: (_url, init) => streamedResponse(async (onEvent) => void (await play(onEvent)), () => log.cancelled++, init?.signal),
+            });
+            const read = async (signal?: AbortSignal) => {
+                const reply = new StreamedReply();
+                for await (const c of await client.chat.completions.create({ model: 'm', messages: [], stream: true }, { signal })) reply.add(c);
+                return reply;
+            };
+            return { log, read };
+        };
+        const head = (status = 200, type = 'text/event-stream'): ProxyEvent => ({ kind: 'head', status, statusText: '', headers: { 'content-type': type } });
+        const line = (delta: Delta) => `data: ${JSON.stringify(chunk(delta))}\n\n`;
+        const tick = () => new Promise((r) => setTimeout(r, 0));
+
+        const whole = line({ content: 'Caf\u00e9 ' }) + line({ content: '\u2713 done' }) + 'data: [DONE]\n\n';
+        const good = wired(async (send) => {
+            send(head());
+            for (const ch of whole) send({ kind: 'text', text: ch });
+            await tick();
+            send({ kind: 'end' });
+        });
+        equal('a reply cut anywhere reads the same', (await good.read()).text, 'Caf\u00e9 \u2713 done');
+        await tick();
+        equal('...and one that ended is not hung up on', good.log.cancelled, 0);
+
+        const failure = async (work: Promise<unknown>) => work.then(() => 'no error', (e: unknown) => `${(e as { status?: number }).status ?? ''} ${e instanceof Error ? e.message : String(e)}`.trim());
+        const broken = wired((send) => {
+            send(head());
+            send({ kind: 'text', text: line({ content: 'Half' }) });
+            send({ kind: 'failed', message: 'error decoding response body' });
+        });
+        check('a reply that breaks off is an error, not a short answer', (await failure(broken.read())).includes('broke off partway'));
+        const refused = wired((send) => {
+            send(head(400, 'application/json'));
+            send({ kind: 'text', text: '{"error":{"message":"llama3 does not support tools"}}' });
+            send({ kind: 'end' });
+        });
+        equal('a refusal keeps its status and words', await failure(refused.read()), '400 400 llama3 does not support tools');
+        const unreachable = wired(() => Promise.reject(new Error('refused')));
+        equal('a server that is not there reads as before', await failure(unreachable.read()), 'Connection error.');
+        const plain = wired((send) => {
+            send(head(200, 'application/json'));
+            send({ kind: 'text', text: '{"choices":[{"message":{"content":"Hi"}}]}' });
+            send({ kind: 'end' });
+        });
+        equal('a server that does not stream is noticed, to be asked again', (await plain.read()).begun, false);
+
+        const abort = new AbortController();
+        const slow = wired((send) => {
+            send(head());
+            send({ kind: 'text', text: line({ content: 'One' }) });
+            setTimeout(() => abort.abort(), 5);
+            return new Promise(() => {});
+        });
+        const started = Date.now();
+        await slow.read(abort.signal);
+        check('Stop hangs up at once, without waiting for the rest', slow.log.cancelled === 1 && Date.now() - started < 1000);
+        const early = new AbortController();
+        const waiting = wired(() => {
+            setTimeout(() => early.abort(), 5);
+            return new Promise(() => {});
+        });
+        equal('...and before the first word too', [await failure(waiting.read(early.signal)), waiting.log.cancelled], ['Request was aborted.', 1]);
     }
 
     // ---- a model without tool calling ----

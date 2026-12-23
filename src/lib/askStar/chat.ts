@@ -31,6 +31,8 @@ export interface ChatEntry {
     /** When it stopped running, ms. */
     endedAt?: number;
     answer?: string;
+    /** The answer was on screen as it was written. */
+    written?: boolean;
     error?: string;
     steps: AskStep[];
     /** The last request as it was sent, for "What Star sent". */
@@ -227,6 +229,15 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
     mascot.setMood('thinking');
     const news = c.news;
 
+    // Words come in faster than the screen draws: once a frame is enough, with the newest.
+    let frame = 0;
+    const show = (progress: AskProgress) => {
+        cancelAnimationFrame(frame);
+        const now = () => updateEntry(conn.id, entry.id, { progress });
+        if (progress.phase === 'writing') frame = requestAnimationFrame(now);
+        else now();
+    };
+
     try {
         const raw = aiService.getSchema();
         const schema = masker && raw ? await maskSchemaSamples(raw, masker.ctx) : raw;
@@ -234,11 +245,12 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
             question,
             history: c.history,
             news,
-            model: { turn: (messages, tools, signal) => aiService.chatTurn(messages, tools, signal) },
+            model: { turn: (messages, tools, signal, onText) => aiService.chatTurn(messages, tools, signal, onText) },
             db: databaseFor(conn, schema),
             masker,
             protocol: aiService.chatProtocol(),
             hidden: masker ? hiddenColumns(raw) : [],
+            closesThinking: aiService.chatClosesThinking(),
             signal: abort.signal,
             onStep: (step) => {
                 const readOnly = step.status === 'write' ? whyReadOnly(conn.dataFile, policyFor(conn.id)) : null;
@@ -246,21 +258,22 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
                 updateEntry(conn.id, entry.id, (e) => ({ steps: [...e.steps, step] }));
                 if (readOnly) mascot.gesture('refuse');
             },
-            onProgress: (progress) => updateEntry(conn.id, entry.id, { progress }),
+            onProgress: show,
         });
         c.history = [...c.history, result.turn].slice(-HISTORY_TURNS);
         // The model knows about these now. One decided while it was answering waits for the next question.
         c.news = c.news.filter((n) => !news.includes(n));
-        updateEntry(conn.id, entry.id, {
+        updateEntry(conn.id, entry.id, (e) => ({
             status: 'done',
             endedAt: Date.now(),
             answer: result.answer,
+            written: e.progress?.phase === 'writing',
             steps: result.steps,
             sent: result.sent,
             reply: result.reply,
             unsupported: result.unsupported,
             masking: masker ? reportFor(masker.session, names) : null,
-        });
+        }));
         mascot.gesture('nod');
         mascot.setMood('happy', 1600);
     } catch (error) {
@@ -269,6 +282,7 @@ export async function askQuestion(conn: OpenConnection, question: string): Promi
         if (stopped) mascot.setMood('idle');
         else mascot.setMood('error', 2400);
     } finally {
+        cancelAnimationFrame(frame);
         if (conversations.get(conn.id) === c) {
             c.abort = null;
             update(conn.id, (view) => ({ ...view, busy: false }));

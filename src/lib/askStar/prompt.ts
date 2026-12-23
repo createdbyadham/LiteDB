@@ -150,6 +150,15 @@ export function readTextReply(raw: string): TextReply {
     return { type: 'answer', text };
 }
 
+export const isJson = (text: string): boolean => {
+    try {
+        JSON.parse(text);
+        return true;
+    } catch {
+        return false;
+    }
+};
+
 /** The `sql` argument of a run_query call, from its JSON or, failing that, the raw text. */
 export function sqlArgument(args: string): string {
     try {

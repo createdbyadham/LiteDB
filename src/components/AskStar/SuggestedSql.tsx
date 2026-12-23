@@ -65,15 +65,16 @@ export function SuggestedSql({
     /** False for a block in another language: there is nothing to run. */
     isSql?: boolean;
     dialect?: SqlDialect;
-    changes: ChangeControls;
+    /** Null while the answer is being written: there is nothing to do with it until it is whole. */
+    changes: ChangeControls | null;
     onOpenSql: (sql: string) => void;
     className?: string;
     style?: CSSProperties;
 }) {
     const change = isSql && dialect !== undefined && isChange(sql, dialect);
-    const state = change ? changes.stateOf(sql) : undefined;
+    const state = change ? changes?.stateOf(sql) : undefined;
     const undo = state?.status === 'done' ? state.entry : undefined;
-    const offer = change && !changes.readOnly && state?.status !== 'done' && state?.status !== 'asking';
+    const offer = change && !changes?.readOnly && state?.status !== 'done' && state?.status !== 'asking';
     return (
         <div className={cn('rounded-md border bg-muted/40', className)} style={style}>
             <SqlCode sql={sql} dialect={dialect} className="px-3 py-2" />
@@ -83,18 +84,19 @@ export function SuggestedSql({
                     <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{state.message}</span>
                 </p>
             )}
-            <div className="flex items-center gap-1 border-t px-1.5 py-1">
+            {/* Its room is kept, so the answer does not move when the buttons come. */}
+            <div className={cn('flex items-center gap-1 border-t px-1.5 py-1', !changes && 'invisible')}>
                 <span className="min-w-0 flex-1 truncate pl-1.5 text-[11px] tabular-nums text-muted-foreground" aria-live="polite">
                     {state ? (
                         <Outcome state={state} />
-                    ) : change && changes.readOnly ? (
+                    ) : change && changes?.readOnly ? (
                         <span className="flex items-center gap-1.5" title={changes.readOnly}>
                             <Lock className="h-3 w-3" /> Read-only connection
                         </span>
                     ) : null}
                 </span>
                 {undo && (
-                    <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-xs" onClick={() => changes.undo(undo)}>
+                    <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-xs" onClick={() => changes?.undo(undo)}>
                         <Undo2 className="mr-1 h-3 w-3" />
                         Undo
                     </Button>
@@ -104,7 +106,7 @@ export function SuggestedSql({
                     Open in editor
                 </Button>
                 {offer && (
-                    <Button variant="outline" size="sm" className="h-6 shrink-0 px-2 text-xs" onClick={() => changes.review(sql)}>
+                    <Button variant="outline" size="sm" className="h-6 shrink-0 px-2 text-xs" onClick={() => changes?.review(sql)}>
                         <Play className="mr-1 h-3 w-3" />
                         Review and run
                     </Button>

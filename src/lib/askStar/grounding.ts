@@ -19,18 +19,29 @@ const DATES = new RegExp(
     'gi',
 );
 
-/** The numbers a text states. Thousands marks and decimal commas are read either way; 2024, P-168 and <name_2> are not numbers. */
-export function statedNumbers(text: string): number[] {
+/** Spaces of the same length, so that what follows keeps its place. */
+const blank = (found: string) => found.replace(/[^\n]/g, ' ');
+
+/** Stands where a number had a thousands mark. */
+const MARK = '\ue000';
+const MARKS = /\ue000/g;
+
+/** The numbers a text states, and where each one starts. */
+function numbersIn(text: string): { value: number; at: number }[] {
     const clean = text
-        .replace(/<[a-z]+_\d+>/g, ' ')
-        .replace(DATES, ' ')
+        .replace(/<[a-z]+_\d+>/g, blank)
+        .replace(DATES, blank)
         // The marker of a numbered list.
-        .replace(/^\s*\d{1,2}[.)]\s/gm, ' ')
-        .replace(/(\d)[\u00a0\u202f ](?=\d{3}(?!\d))/g, '$1')
-        .replace(/(\d),(?=\d{3}(?!\d))/g, '$1')
+        .replace(/^\s*\d{1,2}[.)]\s/gm, blank)
+        // 1 170, but not the year and the count in "in 2024 120 orders".
+        .replace(/(?<![\d.,])\d{1,3}(?:[\u00a0\u202f ]\d{3})+(?!\d)/g, (n) => n.replace(/\D/g, MARK))
+        .replace(/(\d),(?=\d{3}(?!\d))/g, `$1${MARK}`)
         .replace(/(\d),(\d{1,2})(?!\d)/g, '$1.$2');
-    return [...clean.matchAll(/(?<![\p{L}\p{N}_.-])\d+(?:\.\d+)?(?![\p{N}_]|\p{L}{2})/gu)].map((m) => Number(m[0]));
+    return [...clean.matchAll(/(?<![\p{L}\p{N}_.\ue000-])\d[\d\ue000]*(?:\.\d+)?(?![\p{N}_\ue000]|\p{L}{2})/gu)].map((m) => ({ value: Number(m[0].replace(MARKS, '')), at: m.index }));
 }
+
+/** The numbers a text states. Thousands marks and decimal commas are read either way; 2024, P-168 and <name_2> are not numbers. */
+export const statedNumbers = (text: string): number[] => numbersIn(text).map((n) => n.value);
 
 export interface Evidence {
     /** Rows as the query returned them. */
@@ -77,15 +88,15 @@ function columnSums(e: Evidence): number[] {
     });
 }
 
-/**
- * Numbers in `answer` that nothing accounts for. `given` is what else the
- * model was told: the question, and earlier questions and answers.
- */
-export function unsupportedNumbers(answer: string, evidence: Evidence[], given: string[]): number[] {
-    const prose = answer.replace(/```[\s\S]*?```/g, ' ');
-    const said = [...new Set(statedNumbers(prose))].filter((n) => !(decimalsOf(n) === 0 && (n <= 1 || n === 100 || (n >= 1900 && n <= 2100))));
-    if (!said.length) return [];
+/** The numbers in an answer that nothing accounts for, in order, and where each one starts. */
+export type NumberCheck = (answer: string) => { value: number; at: number }[];
 
+/**
+ * The check for one question's answers. `given` is what else the model was
+ * told: the question, and earlier questions and answers. Made once, as an
+ * answer is checked at every word while it is written.
+ */
+export function numberCheck(evidence: Evidence[], given: string[]): NumberCheck {
     const known = [...given.flatMap(statedNumbers)];
     /** Right as they are, and nothing is worked out from them. */
     const repeated: number[] = [];
@@ -113,17 +124,37 @@ export function unsupportedNumbers(answer: string, evidence: Evidence[], given: 
     }
     pairs(singles);
 
-    return said.filter((n) => {
+    const supported = (n: number) => {
+        if (decimalsOf(n) === 0 && (n <= 1 || n === 100 || (n >= 1900 && n <= 2100))) return true;
         const near = 0.5 * 10 ** -decimalsOf(n) + 1e-9;
         const is = (k: number) => Math.abs(k - n) <= near;
         // In another unit a whole number has to come out whole, or every 60 seconds would support something.
         const converted = (k: number) => UNITS.some((u) => [k / u, u === 100 || u === 1000 ? k * u : NaN].some((x) => Math.abs(x - n) <= (decimalsOf(n) ? near : 0.005)));
-        if (repeated.some(is) || known.some((k) => is(k) || converted(k)) || derived.some((k) => is(k) || converted(k))) return false;
+        if (repeated.some(is) || known.some((k) => is(k) || converted(k)) || derived.some((k) => is(k) || converted(k))) return true;
         // "About 1,500" for 1,497.
         const zeros = /^(\d+?)(0+)$/.exec(String(n));
-        return !(zeros && known.some((k) => Math.round(k / 10 ** zeros[2].length) * 10 ** zeros[2].length === n));
-    });
+        return !!zeros && known.some((k) => Math.round(k / 10 ** zeros[2].length) * 10 ** zeros[2].length === n);
+    };
+    const seen = new Map<number, boolean>();
+    /** Whole lines with nothing wrong in them. The next answer is mostly this one and a word more, so they are read once. */
+    let good = '';
+    return (answer) => {
+        const from = answer.startsWith(good) ? good.length : 0;
+        const rest = answer.slice(from);
+        const loose = numbersIn(rest.replace(/```[\s\S]*?```/g, blank)).filter(({ value }) => {
+            let ok = seen.get(value);
+            if (ok === undefined) seen.set(value, (ok = supported(value)));
+            return !ok;
+        });
+        const lines = rest.slice(0, rest.lastIndexOf('\n') + 1);
+        // Not in the middle of a block, whose numbers do not count.
+        if (!loose.length && lines.split('```').length % 2) good = answer.slice(0, from) + lines;
+        return loose.map(({ value, at }) => ({ value, at: at + from }));
+    };
 }
+
+/** Each of them once. */
+export const unsupportedNumbers = (answer: string, evidence: Evidence[], given: string[]): number[] => [...new Set(numberCheck(evidence, given)(answer).map((n) => n.value))];
 
 /** What the model is told, once, when its answer holds a number no result does. `canQuery` is false when it has used up its queries. */
 export function checkAgain(numbers: number[], canQuery: boolean): string {

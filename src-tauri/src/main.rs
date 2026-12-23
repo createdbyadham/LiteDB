@@ -12,10 +12,14 @@ use reqwest::redirect;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+use tauri::ipc::Channel;
 use tauri::menu::{
     AboutMetadata, Menu, MenuItem, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
 };
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, State};
+use tokio::sync::Notify;
 
 #[derive(Serialize)]
 struct ProxyResponse {
@@ -105,15 +109,25 @@ fn is_proxy_url_allowed(url: &reqwest::Url) -> Result<(), String> {
     Err("http host not allowed".into())
 }
 
-#[tauri::command]
-async fn proxy_request(
-    url: String,
-    method: String,
+/// An AI request that got an answer. Its body has not been read yet.
+struct Answered {
+    response: reqwest::Response,
+    status: u16,
+    status_text: String,
+    headers: HashMap<String, String>,
+    /// For the log. Host and path only: the query string can carry a key (Gemini's does).
+    target: String,
+    started: Instant,
+}
+
+/// Send an AI request, to an address it may go to.
+async fn send_ai_request(
+    url: &str,
+    method: &str,
     headers: HashMap<String, String>,
     body: Option<String>,
-) -> Result<ProxyResponse, String> {
-    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("invalid url: {e}"))?;
-    // Host and path only: the query string can carry a key (Gemini's does).
+) -> Result<Answered, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     let target = format!(
         "{} {}://{}{}",
         method,
@@ -125,7 +139,7 @@ async fn proxy_request(
         log::error!("AI request {target} refused: {e}");
         return Err(e);
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
 
     let client = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
@@ -169,27 +183,196 @@ async fn proxy_request(
         }
     }
 
-    let body_text = response.text().await.map_err(|e| {
-        log::error!("AI request {target} returned {status} but the body could not be read: {e}");
-        e.to_string()
-    })?;
+    Ok(Answered {
+        response,
+        status,
+        status_text,
+        headers: response_headers,
+        target,
+        started,
+    })
+}
 
+/// How an AI request ended. `body` is what the provider said, which is only
+/// logged when it refused: provider error bodies say what went wrong
+/// ("invalid x-api-key", "model not found") and never echo the key.
+/// Truncated: some are HTML.
+fn log_ai_answer(target: &str, status: u16, status_text: &str, started: Instant, body: &str) {
     let elapsed = started.elapsed().as_millis();
     if (200..300).contains(&status) {
         log::info!("AI request {target} -> {status} in {elapsed} ms");
     } else {
-        // Provider error bodies say what went wrong ("invalid x-api-key",
-        // "model not found") and never echo the key. Truncated: some are HTML.
-        let detail: String = body_text.chars().take(500).collect();
+        let detail: String = body.chars().take(500).collect();
         log::error!("AI request {target} -> {status} {status_text} in {elapsed} ms: {detail}");
     }
+}
+
+#[tauri::command]
+async fn proxy_request(
+    url: String,
+    method: String,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+) -> Result<ProxyResponse, String> {
+    let Answered {
+        response,
+        status,
+        status_text,
+        headers,
+        target,
+        started,
+    } = send_ai_request(&url, &method, headers, body).await?;
+
+    let body = response.text().await.map_err(|e| {
+        log::error!("AI request {target} returned {status} but the body could not be read: {e}");
+        e.to_string()
+    })?;
+    log_ai_answer(&target, status, &status_text, started, &body);
 
     Ok(ProxyResponse {
         status,
         status_text,
-        headers: response_headers,
-        body: body_text,
+        headers,
+        body,
     })
+}
+
+/// A reply passed on as it arrives. How it ended is an event too, not what the
+/// command returns: that can reach the webview before the last of the text.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ProxyEvent {
+    #[serde(rename_all = "camelCase")]
+    Head {
+        status: u16,
+        status_text: String,
+        headers: HashMap<String, String>,
+    },
+    Text {
+        text: String,
+    },
+    End,
+    Failed {
+        message: String,
+    },
+}
+
+/// The replies being passed on, so one can be stopped.
+#[derive(Default)]
+struct ProxyStreams(Mutex<HashMap<String, Arc<Notify>>>);
+
+impl ProxyStreams {
+    fn open(&self) -> MutexGuard<'_, HashMap<String, Arc<Notify>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Take the whole characters off the front of `bytes`. One the network cut in
+/// two stays behind, for the rest of it to join.
+fn take_text(bytes: &mut Vec<u8>) -> String {
+    let whole = match std::str::from_utf8(bytes) {
+        // Without a length, the error is that the text ends inside a character.
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => bytes.len(),
+    };
+    let rest = bytes.split_off(whole);
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    *bytes = rest;
+    text
+}
+
+/// Pass an answer on, piece by piece. `emit` is false once nobody is listening.
+async fn pass_on(answered: Answered, emit: &(dyn Fn(ProxyEvent) -> bool + Send + Sync)) {
+    let Answered {
+        mut response,
+        status,
+        status_text,
+        headers,
+        target,
+        started,
+    } = answered;
+    let ok = (200..300).contains(&status);
+    let head = ProxyEvent::Head {
+        status,
+        status_text: status_text.clone(),
+        headers,
+    };
+    if !emit(head) {
+        return;
+    }
+
+    let mut waiting = Vec::new();
+    let mut refusal = String::new();
+    loop {
+        let last = match response.chunk().await {
+            Ok(Some(chunk)) => {
+                waiting.extend_from_slice(&chunk);
+                false
+            }
+            Ok(None) => true,
+            Err(e) => {
+                log::error!("AI request {target} returned {status} but the reply broke off: {e}");
+                emit(ProxyEvent::Failed {
+                    message: e.to_string(),
+                });
+                return;
+            }
+        };
+        let text = if last {
+            String::from_utf8_lossy(&waiting).into_owned()
+        } else {
+            take_text(&mut waiting)
+        };
+        if !ok {
+            refusal.push_str(&text);
+        }
+        if !text.is_empty() && !emit(ProxyEvent::Text { text }) {
+            return;
+        }
+        if last {
+            break;
+        }
+    }
+    log_ai_answer(&target, status, &status_text, started, &refusal);
+    emit(ProxyEvent::End);
+}
+
+/// `proxy_request`, with the reply passed on as it arrives.
+#[tauri::command]
+async fn proxy_stream(
+    streams: State<'_, ProxyStreams>,
+    id: String,
+    url: String,
+    method: String,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+    on_event: Channel<ProxyEvent>,
+) -> Result<(), String> {
+    let stop = streams.open().entry(id.clone()).or_default().clone();
+    let emit = move |event| on_event.send(event).is_ok();
+    let reply = async {
+        match send_ai_request(&url, &method, headers, body).await {
+            Ok(answered) => pass_on(answered, &emit).await,
+            Err(message) => {
+                emit(ProxyEvent::Failed { message });
+            }
+        }
+    };
+    // Stopped, the request is dropped and its connection closes with it, which
+    // is what makes a model on this computer stop writing.
+    tokio::select! {
+        _ = reply => {}
+        _ = stop.notified() => log::info!("AI request stopped"),
+    }
+    streams.open().remove(&id);
+    Ok(())
+}
+
+/// Stop a reply being passed on. This can run before `proxy_stream` has got
+/// going: then the word is left for it, and it stops as soon as it starts.
+#[tauri::command]
+fn proxy_cancel(streams: State<'_, ProxyStreams>, id: String) {
+    streams.open().entry(id).or_default().notify_one();
 }
 
 #[tauri::command]
@@ -341,6 +524,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(db::DbState::default())
         .manage(mcp::McpState::default())
+        .manage(ProxyStreams::default())
         .setup(|app| {
             // A crash or a killed process never reaches the window and exit
             // events below, which would leave the last connection, Postgres
@@ -364,6 +548,8 @@ fn main() {
             mcp::mcp_close,
             mcp::mcp_command,
             proxy_request,
+            proxy_stream,
+            proxy_cancel,
             store_secret,
             get_secret,
             delete_secret
@@ -431,6 +617,104 @@ mod tests {
         assert!(is_proxy_url_allowed(&url("https://[::ffff:169.254.169.254]/latest")).is_err());
         assert!(is_proxy_url_allowed(&url("https://metadata.google.internal/")).is_err());
         assert!(is_proxy_url_allowed(&url("ftp://localhost/x")).is_err());
+    }
+
+    #[test]
+    fn a_character_cut_in_two_waits_for_the_rest() {
+        let mut bytes = "caf\u{e9} ".as_bytes().to_vec();
+        bytes.truncate(4);
+        assert_eq!(take_text(&mut bytes), "caf");
+        assert_eq!(bytes, [0xc3]);
+        bytes.push(0xa9);
+        assert_eq!(take_text(&mut bytes), "\u{e9}");
+        assert!(bytes.is_empty());
+        // Not text at all: passed on as well as it can be, rather than held forever.
+        let mut broken = vec![b'a', 0xff, b'b'];
+        assert_eq!(take_text(&mut broken), "a\u{fffd}b");
+        assert!(broken.is_empty());
+    }
+
+    /// A server that answers one request with `parts`, waiting before each
+    /// after the first until the test has seen the one before.
+    fn serve(
+        head: &'static str,
+        parts: Vec<&'static [u8]>,
+    ) -> (String, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat", listener.local_addr().unwrap());
+        let (seen, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(head.as_bytes());
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 && wait.recv().is_err() {
+                    return;
+                }
+                let _ = socket.write_all(part);
+                let _ = socket.flush();
+            }
+        });
+        (url, seen)
+    }
+
+    async fn passed_on(url: &str, seen: std::sync::mpsc::Sender<()>) -> Vec<ProxyEvent> {
+        let events = Mutex::new(Vec::new());
+        let answered = send_ai_request(url, "GET", HashMap::new(), None)
+            .await
+            .unwrap();
+        pass_on(answered, &|event| {
+            // The server sends the next part only now, so a reply held back
+            // until it was whole would never get here.
+            if matches!(event, ProxyEvent::Text { .. }) {
+                let _ = seen.send(());
+            }
+            events.lock().unwrap().push(event);
+            true
+        })
+        .await;
+        events.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_passed_on_as_it_arrives() {
+        super::install_crypto_provider();
+        let (url, seen) = serve(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            vec![b"data: one\n\n", b"data: two\n\n"],
+        );
+        let events = passed_on(&url, seen).await;
+        assert!(
+            matches!(&events[0], ProxyEvent::Head { status: 200, headers, .. } if headers["content-type"] == "text/event-stream")
+        );
+        let text = |t: &str| ProxyEvent::Text { text: t.into() };
+        assert_eq!(
+            events[1..],
+            [
+                text("data: one\n\n"),
+                text("data: two\n\n"),
+                ProxyEvent::End
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_is_a_failure_and_not_an_end() {
+        super::install_crypto_provider();
+        let (url, seen) = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+            vec![b"data: half"],
+        );
+        let events = passed_on(&url, seen).await;
+        assert!(matches!(events.last(), Some(ProxyEvent::Failed { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_stream_goes_only_where_a_request_may() {
+        let refused = send_ai_request("http://169.254.169.254/latest", "GET", HashMap::new(), None);
+        assert!(refused.await.is_err());
     }
 
     #[test]
