@@ -32,7 +32,7 @@ body:
     attributes:
       label: LiteDB version
       description: The release you installed. The installer's file name has it.
-      placeholder: "2.14.0"
+      placeholder: "2.15.0"
     validations:
       required: true
   - type: dropdown

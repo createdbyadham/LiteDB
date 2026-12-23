@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-23
+
 ### Added
 
 - **Ask Star answers as it writes.** The words come on screen as the model writes them instead of all at once at the end. A number or a masked value never shows half written, and a change shows once its statement is whole. A number that no query returned is held back, with what comes after it, until Star has looked again. The first answer from a model on your own server may come whole, once, while LiteDB learns whether it writes its reasoning into its answers. Providers that do not stream still answer whole.
@@ -392,6 +394,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.15.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.15.0
 [2.14.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.14.0
 [2.13.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.2
 [2.13.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.1
