@@ -58,6 +58,7 @@ import { setSharePassword, sharePasswordEnabled, sharePasswordFor, sharesPostgre
 import { parseLog, setAuditSink } from '../auditLog';
 import { mysqlTarget, postgresTarget, serverHandoff } from '../mcpHandoff';
 import { isSettingsShortcut } from '../commands';
+import { typesText } from '../caret';
 import { completionName } from '../types';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
@@ -1620,6 +1621,13 @@ check('on AZERTY the comma is where M is on QWERTY, and counts there', isSetting
 check("...and QWERTY's comma key types ; there, which is not Settings", !isSettingsShortcut(press(';', ['ctrlKey'])));
 check('on a Russian layout the comma key types б, and still counts', isSettingsShortcut(press('б', ['ctrlKey'])));
 check('...and another of its letters on another key does not', !isSettingsShortcut(press('а', ['ctrlKey'], 'KeyF')));
+
+// Which keys Star's eyes follow.
+check('a letter is typed, and so are Enter, Tab and Backspace', ['a', 'é', ' ', 'Enter', 'Tab', 'Backspace'].every((key) => typesText(press(key, []))));
+check('Ctrl+C and ⌘S type nothing', !typesText(press('c', ['ctrlKey'])) && !typesText(press('s', ['metaKey'])));
+check('Ctrl+Enter runs a query, and Ctrl+Backspace deletes a word', !typesText(press('Enter', ['ctrlKey'])) && typesText(press('Backspace', ['ctrlKey'])));
+check('AltGr types @ on a German keyboard', typesText(press('@', ['ctrlKey', 'altKey'])));
+check('arrows, Shift and an input method at work type nothing', ['ArrowLeft', 'Shift', 'Process', 'F5'].every((key) => !typesText(press(key, []))));
 check('a dead key on the comma key does not count', !isSettingsShortcut(press('Dead', ['ctrlKey'])));
 
 function definitionChecks(): void {

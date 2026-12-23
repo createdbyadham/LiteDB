@@ -44,21 +44,6 @@ interface AiQueryDialogProps {
   onClosed?: () => void;
 }
 
-/** Roughly where the caret is, so Star can watch the words being typed. */
-function caretPoint(textarea: HTMLTextAreaElement): { x: number; y: number } {
-  const r = textarea.getBoundingClientRect();
-  const before = textarea.value.slice(0, textarea.selectionEnd ?? textarea.value.length);
-  const lines = before.split('\n');
-  const charWidth = 7; // text-sm Inter, close enough for a glance
-  const perLine = Math.max(1, Math.floor((r.width - 24) / charWidth));
-  const wrapped = lines.reduce((n, l) => n + Math.max(1, Math.ceil(l.length / perLine)), 0);
-  const last = lines[lines.length - 1].length % perLine;
-  return {
-    x: r.left + 12 + Math.min(r.width - 24, last * charWidth),
-    y: Math.min(r.bottom - 10, r.top + 10 + (wrapped - 1) * 20),
-  };
-}
-
 /** What to do about a missing model, with a command to run, if any, set as code. */
 function MissingDetail({ detail, command }: { detail: string; command?: string }) {
   const at = command ? detail.indexOf(command) : -1;
@@ -283,10 +268,7 @@ export function AiQueryDialog({
             ref={textareaRef}
             placeholder="e.g. customers who signed up in the last month"
             value={prompt}
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              mascot.lookAt(caretPoint(e.target), 1500);
-            }}
+            onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();

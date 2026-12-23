@@ -11,9 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Ask Star answers as it writes.** The words come on screen as the model writes them instead of all at once at the end. A number or a masked value never shows half written, and a change shows once its statement is whole. A number that no query returned is held back, with what comes after it, until Star has looked again. The first answer from a model on your own server may come whole, once, while LiteDB learns whether it writes its reasoning into its answers. Providers that do not stream still answer whole.
 
+### Changed
+
+- **Star watches what you type.** Its eyes follow the letters as they go in, in the SQL editor, Ask Star and every other field, and go back to the cursor when you stop. Before, it did this only in Text to SQL.
+
 ### Fixed
 
 - **A change that was cut off is no longer offered to run.** When a model ran out of room in the middle of a statement, Ask Star showed the half it had with Review and run, and half an `UPDATE` can be one without its `WHERE`. The half is now left out, and the answer says so.
+- Star no longer falls asleep while you are typing. It only counted the mouse as a sign of you.
 - Stop in Ask Star stops at once. It used to wait for the model to finish its reply, and a model on your computer went on writing it.
 - Ask Star no longer scrolls you back down while you read something further up.
 

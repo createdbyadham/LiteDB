@@ -169,6 +169,9 @@ function applyPerch() {
 // cheap. Glancing is something changing (a toast, results, a button coming
 // alive): it takes over for a moment, and following resumes after it.
 let follow: { point: Point; until: number } | null = null;
+/** What it goes back to when nothing else holds its eyes: a slow query's results, or the cursor (null). */
+let watching: Point | null = null;
+const following = () => !!follow && follow.until > Date.now();
 let glancing = false;
 const glanceQueue: { point: Point; ms: number }[] = [];
 
@@ -191,9 +194,9 @@ function startGlance(point: Point, ms: number) {
       return;
     }
     glancing = false;
-    const resume = follow && follow.until > Date.now() ? follow.point : null;
-    set({ gaze: resume });
-    if (resume && follow) later('gaze', follow.until - Date.now(), () => set({ gaze: null }));
+    const resume = follow && following() ? follow : null;
+    set({ gaze: resume?.point ?? watching });
+    if (resume) later('gaze', resume.until - Date.now(), () => set({ gaze: watching }));
   });
 }
 
@@ -222,12 +225,12 @@ export const mascot = {
     set({ mood });
     if (forMs) later('mood', forMs, () => set({ mood: restingMood() }));
   },
-  /** Follow a point for a while (the caret while typing), then go back to the cursor. */
+  /** Follow a point for a while (the caret while typing), then go back to what it was watching. */
   lookAt(point: Point, forMs = 1200) {
     follow = { point, until: Date.now() + forMs };
     if (glancing) return;
     set({ gaze: point });
-    later('gaze', forMs, () => set({ gaze: null }));
+    later('gaze', forMs, () => set({ gaze: watching }));
   },
   /** Something changed over there: look at it for a moment, then back. Queued behind a glance in progress. */
   glance(target: Element | Point | null | undefined, forMs = 900) {
@@ -271,18 +274,10 @@ export const mascot = {
    */
   setWaiting(on: boolean, watch?: Element | null) {
     if (on === state.waiting) return;
-    if (on) {
-      const point = pointOf(watch);
-      if (point) mascot.lookAt(point, 10 * 60_000);
-    } else if (follow) {
-      // Stop watching; a glance at the results in progress finishes on its own.
-      follow = null;
-      if (!glancing) {
-        clearTimeout(timers.gaze);
-        set({ gaze: null });
-      }
-    }
-    set({ waiting: on });
+    watching = on ? pointOf(watch) : null;
+    // Letters being typed keep its eyes, and a glance in progress finishes on its own.
+    if (glancing || following()) set({ waiting: on });
+    else set({ waiting: on, gaze: watching });
   },
   /** The statement being written would change every row, or no longer would. */
   setSweating(on: boolean) {

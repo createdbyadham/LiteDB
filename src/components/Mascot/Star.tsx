@@ -4,6 +4,7 @@ import { useTheme } from 'next-themes';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import { useToast } from '@/hooks/use-toast';
 import { onAgentActivity } from '@/lib/agentActivity';
+import { caretPoint, typesText } from '@/lib/caret';
 import { useActiveConnection } from '@/lib/db/connections';
 import { mascot, starColor, useMascot, type MascotPerch } from '@/lib/mascot';
 import { registerDropTarget, useTableDrag } from '@/lib/tableDrag';
@@ -18,10 +19,10 @@ import { narrate } from './narrate';
  * on with two arms.
  *
  * At rest it peeks over the status bar and follows the cursor with its eyes,
- * glances at things that change, and fills long quiet stretches with a look
- * around, a stretch or a yawn. When Text to SQL opens it hops onto the
- * dialog's top edge and watches you type; it does the same for the approval
- * dialog, and nods or shakes its head at your answer. It tells you when an
+ * or the letters while you type, wherever that is. It glances at things that
+ * change, and fills long quiet stretches with a look around, a stretch or a
+ * yawn. When Text to SQL opens it hops onto the dialog's top edge; it does the
+ * same for the approval dialog, and nods or shakes its head at your answer. It tells you when an
  * agent is in the database over MCP. Drag a table onto it to ask about that
  * table; after a query fails, click it to have the error explained or fixed.
  *
@@ -55,6 +56,10 @@ const PERCH_SELECTOR: Record<MascotPerch, string> = {
 /** Quiet time before an idle moment, and the gap between them, ms. */
 const IDLE_AFTER = 12_000;
 const IDLE_GAP: [number, number] = [9_000, 16_000];
+/** How long the eyes stay on the last letter typed, ms, before they go back to the cursor. */
+const ON_LETTERS = 1500;
+/** Typing again within this long, ms, is the same writing: it does not perk up at it a second time. */
+const SAME_WRITING = 20_000;
 
 /** Agents (by MCP client name) it has already waved to since the app opened; kept across databases. */
 const greeted = new Set<string>();
@@ -102,7 +107,8 @@ export function Star({ onActivate, onAsk }: StarProps) {
   const blurRef = useRef<SVGFEGaussianBlurElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const lastMove = useRef(Date.now());
+  /** The last sign of you: the mouse moving, or a key typed. */
+  const lastActive = useRef(Date.now());
 
   // --- engine wiring ------------------------------------------------------------
   useLayoutEffect(() => {
@@ -185,18 +191,49 @@ export function Star({ onActivate, onAsk }: StarProps) {
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       motion.movePointer({ x: e.clientX, y: e.clientY });
-      lastMove.current = Date.now();
+      lastActive.current = Date.now();
       setDrowsy(false);
     };
     window.addEventListener('pointermove', onMove, { passive: true });
     return () => window.removeEventListener('pointermove', onMove);
   }, [motion]);
 
+  // While you type it watches the letters go in, in any field and in the SQL
+  // editor. Keys as well as input events: the editor handles Enter, Backspace
+  // and Tab itself, and pasted or composed text comes without a key.
+  const resumed = useRef(false);
+  useEffect(() => {
+    let raf = 0;
+    let lastTyped = -Infinity;
+    const onType = (e: Event) => {
+      if (e instanceof KeyboardEvent && !typesText(e)) return;
+      cancelAnimationFrame(raf);
+      // A frame later, once the letter is in and the caret has moved past it.
+      raf = requestAnimationFrame(() => {
+        const point = caretPoint(document.activeElement);
+        if (!point) return;
+        const now = Date.now();
+        resumed.current = now - lastTyped < SAME_WRITING;
+        lastTyped = lastActive.current = now;
+        setDrowsy(false);
+        mascot.lookAt(point, ON_LETTERS);
+      });
+    };
+    window.addEventListener('keydown', onType, true);
+    window.addEventListener('input', onType, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onType, true);
+      window.removeEventListener('input', onType, true);
+    };
+  }, []);
+
   useEffect(() => {
     const hadGaze = motion.gaze !== null;
     motion.gaze = gaze;
-    if (gaze && !hadGaze) motion.perk();
+    if (gaze && !hadGaze && !resumed.current) motion.perk();
     else motion.kick();
+    resumed.current = false;
   }, [gaze, motion]);
 
   // A new toast is something that changed: a glance its way.
@@ -267,12 +304,12 @@ export function Star({ onActivate, onAsk }: StarProps) {
     motion.kick();
   }, [hover, perch, motion]);
 
-  // Dozes off at its perch when nobody has moved the mouse for a while. Not on
+  // Dozes off at its perch when nobody has moved the mouse or typed for a while. Not on
   // production, where it keeps its fedora on and its eyes open.
   useEffect(() => {
     const t = setInterval(() => {
       const { perch: p, mood: m } = mascot.get();
-      setDrowsy(Date.now() - lastMove.current > 45_000 && p === 'home' && m === 'idle' && !motion.onProduction);
+      setDrowsy(Date.now() - lastActive.current > 45_000 && p === 'home' && m === 'idle' && !motion.onProduction);
     }, 5000);
     return () => clearInterval(t);
   }, [motion]);
@@ -286,7 +323,7 @@ export function Star({ onActivate, onAsk }: StarProps) {
     const t = setInterval(() => {
       const b = idleBlockers.current;
       const { perch: p, mood: m, waiting: w } = mascot.get();
-      const quiet = Date.now() - lastMove.current;
+      const quiet = Date.now() - lastActive.current;
       if (p !== 'home' || m !== 'idle' || w || b.hover || b.traveling || b.drowsy || b.menuOpen || b.dragging || quiet < IDLE_AFTER) {
         next = Math.max(next, Date.now() + 2_000);
         return;
