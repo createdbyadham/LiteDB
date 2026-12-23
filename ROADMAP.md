@@ -18,9 +18,8 @@ order changes: if something here matters to you, say so there.
 
 ## Next
 
-- **List the server** in the MCP Registry, Glama, Smithery and
-  awesome-mcp-servers, and attach the Claude Desktop extension to releases.
-  Both are built (`mcp/server.json`, `npm run mcp:mcpb`).
+- **List the server** on Smithery and awesome-mcp-servers. It is already in the
+  MCP Registry and on Glama.
 - **A public leaderboard: the best local model for Text-to-SQL.** The
   benchmark in [`evals/`](./evals) is rerunnable and has a held-out split, and
   `npm run eval:leaderboard` ranks models by GPU memory ("best for 8 GB"). Next:
@@ -47,8 +46,5 @@ Small, well-contained, and a tour of one part of the codebase each.
 | [Choose the default row limit for new editor tabs in Settings](https://github.com/createdbyadham/LiteDB/issues/12) | `src/components/SqlEditor/index.tsx`, `src/components/ui/settings-dialog.tsx` |
 | [Export as JSON Lines (`.jsonl`)](https://github.com/createdbyadham/LiteDB/issues/8) | `src/components/ExportDialog.tsx`, `src/lib/db/client.ts` |
 | [CSV import: choose the text encoding (UTF-16, Latin-1)](https://github.com/createdbyadham/LiteDB/issues/13) | `src/components/ImportDialog.tsx`, `src/lib/db/csv.ts` |
-| ["Duplicate" for a saved connection](https://github.com/createdbyadham/LiteDB/issues/9) | `src/components/Connections/ConnectionsView.tsx` |
-| [Copy a column's name from the grid header's menu](https://github.com/createdbyadham/LiteDB/issues/14) | `src/components/DataGrid/index.tsx` |
 | [Export the schema diagram as Mermaid ER text](https://github.com/createdbyadham/LiteDB/issues/10) | `src/components/SchemaVisualizer/` |
-| [Show relative times in History ("5 minutes ago")](https://github.com/createdbyadham/LiteDB/issues/15) | `src/components/SqlEditor/SidePanel.tsx` |
-| [Remember the editor/results split position](https://github.com/createdbyadham/LiteDB/issues/16) | `src/components/SqlEditor/index.tsx` |
+| [Show relative times for today's queries in History ("5 minutes ago")](https://github.com/createdbyadham/LiteDB/issues/15) | `src/components/SqlEditor/SidePanel.tsx` |
