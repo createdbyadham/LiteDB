@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Ask Star talks in a bubble.** The question before anything goes to a provider, and the box you type in, are now one round bubble with Star sitting on it, instead of a box across the bottom of the panel.
+
 ## [2.15.0] - 2026-12-23
 
 ### Added

@@ -344,7 +344,7 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
                 </div>
             </header>
 
-            {/* Room at the bottom for Star, who sits on the edge below and would cover the last line. */}
+            {/* Room at the bottom for Star, who sits on the bubble below and would cover the last line. */}
             <div ref={scroller} onScroll={onScroll} className={cn('min-h-0 flex-1 overflow-y-auto px-3 pt-4', prefs.visible ? 'pb-14' : 'pb-4')}>
                 {chat.entries.length ? (
                     <div className="space-y-7">
@@ -364,36 +364,38 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
                 )}
             </div>
 
-            <footer className="shrink-0 border-t p-3" data-mascot-perch="chat">
-                {blocked ? (
-                    <p className="text-xs leading-5 text-muted-foreground">
-                        Ask Star is off on a connection tagged production. Its answers need rows of data, and production is where data matters most. Change the tag in the connection's settings.
-                    </p>
-                ) : provider.missing ? (
-                    <div className="space-y-2">
-                        <p className="text-sm font-medium">{provider.missing.title.replace('Text to SQL', 'Ask Star')}</p>
-                        <p className="text-xs leading-5 text-muted-foreground">{provider.missing.detail}</p>
-                        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'ai' } }))}>
-                            Open Settings
-                        </Button>
-                    </div>
-                ) : needsConsent ? (
-                    <div className="space-y-2">
-                        <p className="text-sm font-medium">Send data from {conn.name} to {provider.name}?</p>
+            {/* Answers fade out just above the bubble, instead of being cut off beside its round corners. */}
+            <footer className="relative shrink-0 px-3 pb-3 before:pointer-events-none before:absolute before:inset-x-3 before:bottom-full before:h-4 before:bg-gradient-to-t before:from-background before:to-transparent before:content-['']">
+                {/* One bubble whatever it holds, with Star on its edge: the same element throughout, so Star stays on it as it grows or shrinks. */}
+                <div data-mascot-perch="chat" className={cn('rounded-[20px] border bg-card', ready ? 'focus-within:ring-1 focus-within:ring-ring' : 'p-4')}>
+                    {blocked ? (
                         <p className="text-xs leading-5 text-muted-foreground">
-                            To answer, Star sends {provider.name} this database's schema and up to {MAX_ROWS} rows from each query it runs.{' '}
-                            {provider.masked
-                                ? 'Personal values are masked first, on this computer.'
-                                : 'Masking is off in Settings, so values go as they are.'}{' '}
-                            You're asked once for this connection.
+                            Ask Star is off on a connection tagged production. Its answers need rows of data, and production is where data matters most. Change the tag in the connection's settings.
                         </p>
-                        <Button size="sm" className="h-7 text-xs" onClick={() => giveConsent(conn.id, provider.key)}>
-                            Allow for this connection
-                        </Button>
-                    </div>
-                ) : (
-                    <form onSubmit={onSubmit}>
-                        <div className="flex items-end gap-1.5 rounded-lg border bg-background py-1 pl-2.5 pr-1 focus-within:ring-1 focus-within:ring-ring">
+                    ) : provider.missing ? (
+                        <div className="space-y-2">
+                            <p className="text-sm font-medium">{provider.missing.title.replace('Text to SQL', 'Ask Star')}</p>
+                            <p className="text-xs leading-5 text-muted-foreground">{provider.missing.detail}</p>
+                            <Button size="sm" variant="outline" className="!mt-3 h-8 rounded-full px-4 text-xs" onClick={() => window.dispatchEvent(new CustomEvent('openSettings', { detail: { tab: 'ai' } }))}>
+                                Open Settings
+                            </Button>
+                        </div>
+                    ) : needsConsent ? (
+                        <div className="space-y-2">
+                            <p className="text-sm font-medium [text-wrap:balance]">Send data from {conn.name} to {provider.name}?</p>
+                            <p className="text-xs leading-5 text-muted-foreground">
+                                To answer, Star sends {provider.name} this database's schema and up to {MAX_ROWS} rows from each query it runs.{' '}
+                                {provider.masked
+                                    ? 'Personal values are masked first, on this computer.'
+                                    : 'Masking is off in Settings, so values go as they are.'}{' '}
+                                You're asked once for this connection.
+                            </p>
+                            <Button size="sm" className="!mt-3 h-8 rounded-full px-4 text-xs" onClick={() => giveConsent(conn.id, provider.key)}>
+                                Allow for this connection
+                            </Button>
+                        </div>
+                    ) : (
+                        <form onSubmit={onSubmit} className="flex items-end gap-1.5 py-1.5 pl-4 pr-1.5">
                             <textarea
                                 ref={input}
                                 rows={1}
@@ -408,18 +410,18 @@ function AskStarPanel({ conn, onClose, focusRequest, settled }: { conn: OpenConn
                                 className="max-h-32 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-sm leading-5 outline-none placeholder:text-muted-foreground"
                             />
                             {chat.busy ? (
-                                <Button type="button" variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={() => stopChat(conn.id)} title="Stop" aria-label="Stop">
+                                <Button type="button" variant="ghost" size="icon" className="h-7 w-7 shrink-0 rounded-full" onClick={() => stopChat(conn.id)} title="Stop" aria-label="Stop">
                                     <Square className="h-3 w-3 fill-current" />
                                 </Button>
                             ) : (
-                                <Button type="submit" size="icon" className="h-7 w-7 shrink-0" disabled={!draft.trim()} title="Ask" aria-label="Ask">
+                                <Button type="submit" size="icon" className="h-7 w-7 shrink-0 rounded-full" disabled={!draft.trim()} title="Ask" aria-label="Ask">
                                     <ArrowUp className="h-3.5 w-3.5" />
                                 </Button>
                             )}
-                        </div>
-                        <p className={cn('mt-1.5 text-[11px] text-muted-foreground')}>Star only reads · up to {MAX_ROWS} rows per query</p>
-                    </form>
-                )}
+                        </form>
+                    )}
+                </div>
+                {ready && <p className="mt-1.5 px-4 text-[11px] text-muted-foreground">Star only reads · up to {MAX_ROWS} rows per query</p>}
             </footer>
         </aside>
     );
