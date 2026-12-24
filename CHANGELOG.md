@@ -7,16 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Ask Star talks in a bubble.** The question before anything goes to a provider, and the box you type in, are now one round bubble with Star sitting on it, instead of a box across the bottom of the panel.
-- The button that folds the menu is at the top, beside the logo, instead of at the bottom. With the menu folded, the logo opens it again.
-
-### Fixed
-
-- Folding and opening the menu no longer scrambles it on the way. Its icons jumped to the middle and slid back, the sample guide wrapped again at every width, and the whole menu moved up and down. Now everything stays in its place and the words fade. The tables list does the same.
-
-## [2.15.0] - 2026-12-23
+## [2.15.1] - 2026-12-24
 
 ### Added
 
@@ -25,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Star watches what you type.** Its eyes follow the letters as they go in, in the SQL editor, Ask Star and every other field, and go back to the cursor when you stop. Before, it did this only in Text to SQL.
+- **Ask Star talks in a bubble.** The question before anything goes to a provider, and the box you type in, are now one round bubble with Star sitting on it, instead of a box across the bottom of the panel.
+- The button that folds the menu is at the top, beside the logo, instead of at the bottom. With the menu folded, the logo opens it again.
 
 ### Fixed
 
@@ -32,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Star no longer falls asleep while you are typing. It only counted the mouse as a sign of you.
 - Stop in Ask Star stops at once. It used to wait for the model to finish its reply, and a model on your computer went on writing it.
 - Ask Star no longer scrolls you back down while you read something further up.
+- Folding and opening the menu no longer scrambles it on the way. Its icons jumped to the middle and slid back, the sample guide wrapped again at every width, and the whole menu moved up and down. Now everything stays in its place and the words fade. The tables list does the same.
 
 ## [2.14.0] - 2026-12-22
 
@@ -403,7 +397,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
-[2.15.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.15.0
+[2.15.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.15.1
 [2.14.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.14.0
 [2.13.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.2
 [2.13.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.1
