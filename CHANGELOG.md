@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Ask Star talks in a bubble.** The question before anything goes to a provider, and the box you type in, are now one round bubble with Star sitting on it, instead of a box across the bottom of the panel.
+- The button that folds the menu is at the top, beside the logo, instead of at the bottom. With the menu folded, the logo opens it again.
+
+### Fixed
+
+- Folding and opening the menu no longer scrambles it on the way. Its icons jumped to the middle and slid back, the sample guide wrapped again at every width, and the whole menu moved up and down. Now everything stays in its place and the words fade. The tables list does the same.
 
 ## [2.15.0] - 2026-12-23
 

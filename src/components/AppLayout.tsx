@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -10,8 +10,8 @@ import {
   Table2,
   GitBranch,
   Terminal,
-  ChevronLeft,
-  ChevronRight,
+  PanelLeftClose,
+  PanelLeftOpen,
   ArrowLeft,
   Box,
   Dices
@@ -34,7 +34,7 @@ interface AppLayoutProps {
   connectionType?: 'sqlite' | 'postgres' | 'mysql' | null;
   databaseName?: string;
   hasPgVector?: boolean;
-  /** Sits under the navigation, above Collapse, like the sample guide. */
+  /** Sits under the navigation, at the bottom, like the sample guide. */
   sidebarPanel?: React.ReactNode;
 }
 
@@ -49,6 +49,23 @@ const AppLayout = ({
   const navigate = useNavigate();
   const location = useLocation();
   const [showMockData, setShowMockData] = useState(false);
+  const collapseButton = useRef<HTMLButtonElement>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
+
+  const byKeyboard = useRef(false);
+
+  // The button just pressed goes out of reach, so a keyboard moves on to the one that undoes it.
+  // After a click nothing keeps the focus: it would open the other button's tooltip by itself.
+  useEffect(() => {
+    const [from, to] = sidebarCollapsed ? [collapseButton.current, expandButton.current] : [expandButton.current, collapseButton.current];
+    if (!from || document.activeElement !== from) return;
+    if (byKeyboard.current) to?.focus({ preventScroll: true });
+    else from.blur();
+  }, [sidebarCollapsed]);
+  const toggleMenu = (event: MouseEvent) => {
+    byKeyboard.current = event.detail === 0;
+    toggleNavSidebar();
+  };
 
   // Easter egg: Toggle mock data tab with Ctrl+Shift+M
   useEffect(() => {
@@ -110,13 +127,18 @@ const AppLayout = ({
     ] : []),
   ] : [];
 
+  // Words leave before the closing edge gets to them, and come back once it has passed.
+  const wordsFade = cn(
+    "transition-opacity motion-reduce:transition-none",
+    sidebarCollapsed ? "opacity-0 duration-100" : "opacity-100 duration-150 delay-75"
+  );
+
   const renderNavItem = (item: NavItem, isActive: boolean) => {
     const content = (
       <Button
         variant="ghost"
         className={cn(
-          "w-full justify-start gap-2.5 h-9 px-3 transition-colors [&_svg]:size-4",
-          sidebarCollapsed && "justify-center px-0",
+          "w-full justify-start gap-2.5 overflow-hidden h-9 px-3 transition-colors [&_svg]:size-4",
           isActive 
             ? "bg-accent text-accent-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]" 
             : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
@@ -125,29 +147,30 @@ const AppLayout = ({
         aria-label={sidebarCollapsed ? item.label : undefined}
       >
         {item.icon}
-        {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+        <span className={wordsFade}>{item.label}</span>
       </Button>
     );
 
-    if (sidebarCollapsed) {
-      return (
-        <Tooltip key={item.id} delayDuration={0}>
-          <TooltipTrigger asChild>
-            {content}
-          </TooltipTrigger>
+    return (
+      <Tooltip key={item.id} delayDuration={0}>
+        <TooltipTrigger asChild>
+          {content}
+        </TooltipTrigger>
+        {sidebarCollapsed && (
           <TooltipContent side="right" className="font-medium">
             {item.label}
           </TooltipContent>
-        </Tooltip>
-      );
-    }
-
-    return <div key={item.id}>{content}</div>;
+        )}
+      </Tooltip>
+    );
   };
 
   return (
     <div className="flex h-full w-full overflow-hidden">
       {/* Sidebar */}
+      {/* What it holds is laid out once, for the open width, and stays where it is while the edge
+          passes over it. Centred in the width, or wrapped to it, the icons would jump to the middle
+          and the text break differently in every frame of the slide. */}
       <aside 
         className={cn(
           "flex flex-col h-full bg-sidebar border-r border-sidebar-border shrink-0 overflow-hidden",
@@ -159,24 +182,57 @@ const AppLayout = ({
         )}
       >
         {/* Sidebar Header */}
-        <div className={cn(
-          "flex items-center h-12 px-4 border-b border-sidebar-border",
-          sidebarCollapsed ? "justify-center" : "justify-between"
-        )}>
-          {!sidebarCollapsed && (
-            <div className="flex items-center gap-2">
-              <img src={icon} alt="" className="w-6 h-6" />
-              <span className="font-medium text-[15px]">LiteDB</span>
-            </div>
-          )}
-          {sidebarCollapsed && (
-            <img src={icon} alt="LiteDB" className="w-6 h-6" />
-          )}
+        <div className="relative flex items-center h-12 shrink-0 border-b border-sidebar-border">
+          {/* Folded, the logo is what opens the menu again. */}
+          <Tooltip delayDuration={0}>
+            <TooltipTrigger asChild>
+              <button
+                ref={expandButton}
+                type="button"
+                onClick={toggleMenu}
+                aria-label="Expand menu"
+                aria-hidden={!sidebarCollapsed}
+                tabIndex={sidebarCollapsed ? undefined : -1}
+                className={cn(
+                  "group relative ml-2 flex h-9 w-10 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  sidebarCollapsed ? "hover:bg-accent" : "pointer-events-none"
+                )}
+              >
+                <img
+                  src={icon}
+                  alt=""
+                  className={cn("w-6 h-6 transition-opacity duration-150", sidebarCollapsed && "group-hover:opacity-0 group-focus-visible:opacity-0")}
+                />
+                <PanelLeftOpen
+                  className={cn("absolute w-4 h-4 opacity-0 transition-opacity duration-150", sidebarCollapsed && "group-hover:opacity-100 group-focus-visible:opacity-100")}
+                />
+              </button>
+            </TooltipTrigger>
+            {sidebarCollapsed && <TooltipContent side="right">Expand menu</TooltipContent>}
+          </Tooltip>
+          <span className={cn("font-medium text-[15px]", wordsFade)}>LiteDB</span>
+          <Tooltip delayDuration={0}>
+            <TooltipTrigger asChild>
+              <Button
+                ref={collapseButton}
+                variant="ghost"
+                size="icon"
+                onClick={toggleMenu}
+                aria-label="Collapse menu"
+                aria-hidden={sidebarCollapsed}
+                tabIndex={sidebarCollapsed ? -1 : undefined}
+                className={cn("absolute left-[204px] top-2.5 h-7 w-7 text-muted-foreground hover:text-foreground", sidebarCollapsed && "pointer-events-none", wordsFade)}
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </Button>
+            </TooltipTrigger>
+            {!sidebarCollapsed && <TooltipContent side="right">Collapse menu</TooltipContent>}
+          </Tooltip>
         </div>
 
         {/* Navigation */}
         {/* With a panel below, the navigation keeps its rows' height and the panel takes the rest. */}
-        <ScrollArea className={sidebarPanel ? "shrink-0" : "flex-1"}>
+        <ScrollArea className={cn("[&_[data-radix-scroll-area-viewport]>div]:!block", sidebarPanel ? "shrink-0" : "flex-1")}>
           <div className="p-2 space-y-0.5">
             {/* Main Nav */}
             {mainNavItems.map((item) => renderNavItem(item, location.pathname === '/'))}
@@ -192,27 +248,6 @@ const AppLayout = ({
         </ScrollArea>
 
         {sidebarPanel}
-
-        {/* Sidebar Footer */}
-        <div className="border-t border-sidebar-border p-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn(
-              "w-full justify-center text-muted-foreground hover:text-foreground",
-              !sidebarCollapsed && "justify-between"
-            )}
-            onClick={toggleNavSidebar}
-            aria-label={sidebarCollapsed ? 'Expand menu' : undefined}
-          >
-            {!sidebarCollapsed && <span className="text-xs">Collapse</span>}
-            {sidebarCollapsed ? (
-              <ChevronRight className="w-4 h-4" />
-            ) : (
-              <ChevronLeft className="w-4 h-4" />
-            )}
-          </Button>
-        </div>
       </aside>
 
       {/* Main Content */}

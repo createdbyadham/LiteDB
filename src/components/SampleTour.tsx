@@ -13,6 +13,7 @@ import { Check, ChevronDown, ChevronUp, Copy, Minus, Play, RotateCcw, ScrollText
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSidebar } from '@/contexts/SidebarContext';
+import { useFading } from '@/hooks/useFading';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
@@ -151,6 +152,7 @@ function FooterAction({ title, disabled, onClick, children }: { title: string; d
 export function SampleTour({ conn }: { conn: OpenConnection }) {
   const tour = useSampleTour();
   const { navSidebarCollapsed, toggleNavSidebar } = useSidebar();
+  const fading = useFading(navSidebarCollapsed);
   const [entry, setEntry] = useState<ServerEntry>(npxServerEntry);
   const [resetting, setResetting] = useState(false);
 
@@ -248,9 +250,9 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
   const progress = finished ? 'All 3 steps done' : `Step ${current} of 3: ${STEP_TITLES[current - 1]}`;
 
   // The collapsed sidebar has room for the current step's marker only.
-  if (navSidebarCollapsed) {
+  if (navSidebarCollapsed && !fading) {
     return (
-      <div className="mt-auto flex shrink-0 justify-center p-2">
+      <div className="mt-auto flex w-14 shrink-0 animate-fade-in justify-center p-2">
         <Tooltip delayDuration={0}>
           <TooltipTrigger asChild>
             <button
@@ -275,7 +277,14 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
   }
 
   return (
-    <section aria-label="Sample database guide" className="mt-auto flex min-h-0 shrink flex-col px-2 pb-2">
+    // At the sidebar's open width while that slides, or its text would wrap again in every frame.
+    <section
+      aria-label="Sample database guide"
+      className={cn(
+        'mt-auto flex min-h-0 w-[239px] shrink flex-col px-2 pb-2',
+        fading && 'pointer-events-none opacity-0 transition-opacity duration-100 motion-reduce:transition-none',
+      )}
+    >
       <div className="flex min-h-0 flex-col rounded-xl border bg-card animate-fade-in">
         <header className="flex h-9 shrink-0 items-center gap-1 pl-3 pr-1.5">
           <p className="min-w-0 flex-1 truncate text-[13px] font-medium">{title}</p>

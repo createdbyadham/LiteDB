@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Search, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useFading } from '@/hooks/useFading';
 import { pressTable } from '@/lib/tableDrag';
 import { useState, useMemo } from 'react';
 
@@ -43,6 +44,7 @@ export function Sidebar({
   className
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const fading = useFading(collapsed);
 
   const filteredItems = useMemo(() => {
     return items.filter(item =>
@@ -60,18 +62,22 @@ export function Sidebar({
       )}
     >
       {/* Sidebar Header */}
-      <div className="flex items-center justify-between p-3 border-b">
-        {!collapsed && (
-          <span className="text-xs font-medium text-muted-foreground">
-            {title}
-          </span>
-        )}
+      <div className="relative flex shrink-0 items-center py-3 pr-2.5 border-b">
+        <span
+          aria-hidden={collapsed}
+          className={cn(
+            "absolute left-3 whitespace-nowrap text-xs font-medium text-muted-foreground transition-opacity motion-reduce:transition-none",
+            collapsed ? "opacity-0 duration-100" : "opacity-100 duration-150 delay-75"
+          )}
+        >
+          {title}
+        </span>
         <Tooltip delayDuration={0}>
           <TooltipTrigger asChild>
             <Button
               variant="ghost"
               size="icon"
-              className={cn("h-7 w-7 text-muted-foreground", collapsed && "mx-auto")}
+              className="relative ml-auto h-7 w-7 shrink-0 text-muted-foreground"
               onClick={onToggleCollapse}
               aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             >
@@ -87,8 +93,14 @@ export function Sidebar({
         </Tooltip>
       </div>
 
-      {!collapsed && (
-        <>
+      {/* At its open width throughout, so nothing in it wraps or is cut again while the bar slides. */}
+      {(!collapsed || fading) && (
+        <div
+          className={cn(
+            "flex min-h-0 w-[239px] flex-1 flex-col",
+            collapsed ? "pointer-events-none opacity-0 transition-opacity duration-100 motion-reduce:transition-none" : "animate-fade-in"
+          )}
+        >
           {/* Stats */}
           {stats && (
             <div className="p-3 border-b">
@@ -148,12 +160,12 @@ export function Sidebar({
               )}
             </div>
           </ScrollArea>
-        </>
+        </div>
       )}
 
       {/* Collapsed state - show icons */}
-      {collapsed && (
-        <ScrollArea className="flex-1">
+      {collapsed && !fading && (
+        <ScrollArea className="w-[47px] flex-1 animate-fade-in">
           <div className="p-1.5 space-y-1">
             {filteredItems.map((item) => (
               <Tooltip key={item.id} delayDuration={0}>
