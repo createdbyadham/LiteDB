@@ -157,7 +157,9 @@ export async function gridChecks(check: Check, server: TestServer, dialect: 'mss
         const plain = await show(seen[N('id')]);
         await client.updateRow(GRID, plain, { ...plain, [N('doc')]: '<a>x</a>', [N('pic')]: new Uint8Array(3000).fill(7), ...(ora ? { WORDS: 'w'.repeat(9000) + "é'", AWAY: '2026-01-02T03:04:05+02:00' } : { code: '6F9619FF-8B86-D011-B42D-00C04FC964FF' }) }).catch((e: Error) => check('XML, bytes and long text are written', false, e.message));
         const rich = await show(seen[N('id')]);
-        check('XML, bytes and long text read back', /<a>x<\/a>/.test(String(rich[N('doc')])) && (rich[N('pic')] as Uint8Array).length === 3000 && (!ora || (String(rich.WORDS).length === 9002 && rich.AWAY === '2026-01-02 01:04:05 +00:00')), JSON.stringify({ ...rich, [N('pic')]: 0, WORDS: String(rich.WORDS).length }));
+        // One moment: the app's driver keeps the zone it was written in, the one these tests use elsewhere gives UTC.
+        const moment = ['2026-01-02 03:04:05 +02:00', '2026-01-02 01:04:05 +00:00'].includes(String(rich.AWAY));
+        check('XML, bytes and long text read back', /<a>x<\/a>/.test(String(rich[N('doc')])) && (rich[N('pic')] as Uint8Array).length === 3000 && (!ora || (String(rich.WORDS).length === 9002 && moment)), JSON.stringify({ ...rich, [N('pic')]: 0, WORDS: String(rich.WORDS).length }));
 
         const heap = await client.queryTable(N('litedb_heap'), { limit: 10, offset: 0, sortColumn: N('a'), sortDirection: 'asc' });
         const twin = heap.rows[0];
