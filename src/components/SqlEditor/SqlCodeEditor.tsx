@@ -164,11 +164,11 @@ const theme = EditorView.theme({
 const SQLiteDialect = SQLDialect.define({ ...SQLite.spec, identifierQuotes: '"`', caseInsensitiveIdentifiers: true });
 
 // Brackets first: what a name that needs quotes is completed with.
-const SqlServerDialect = SQLDialect.define({ ...MSSQL.spec, identifierQuotes: '["', doubleQuotedStrings: false, caseInsensitiveIdentifiers: true });
+const SqlServerDialect = SQLDialect.define({ ...MSSQL.spec, keywords: `${MSSQL.spec.keywords} explain`, identifierQuotes: '["', doubleQuotedStrings: false, caseInsensitiveIdentifiers: true });
 // lang-sql's is SQL*Plus's words and takes "a name" for a string.
 const OracleDialect = SQLDialect.define({
   ...PLSQL.spec,
-  keywords: `${PLSQL.spec.keywords} apply connect_by_root cross fetch first flashback following full inner join left listagg matched merge minus model natural next nulls offset only outer over partition percent pivot preceding purge qualify recursive returning right rownum rows sysdate systimestamp ties unbounded unpivot using within dual`,
+  keywords: `${PLSQL.spec.keywords} apply connect_by_root cross explain fetch first flashback following full inner join left listagg matched merge minus model natural next nulls offset only outer over partition percent pivot preceding purge qualify recursive returning right rownum rows sysdate systimestamp ties unbounded unpivot using within dual`,
   builtin: '',
   doubleQuotedStrings: false,
   identifierQuotes: '"',
