@@ -32,6 +32,39 @@ export function oracleLocatorWhere(value: unknown): string {
     return `ROWID = ${quoteString(value)}`;
 }
 
+// What the catalog says about tables, for `lookup`.
+
+const COLUMNS = (tables: string) =>
+    `SELECT w.n, c.column_id, c.column_name, c.nullable, c.data_default, c.identity_column, c.virtual_column, ${TYPE_COLUMNS}
+     FROM ${tables} JOIN all_tab_cols c ON c.owner = w.o AND c.table_name = w.t WHERE c.hidden_column = 'NO' ORDER BY c.column_id`;
+
+const PRIMARY_KEYS = (tables: string) =>
+    `SELECT w.n, k.column_name, k.position FROM ${tables} JOIN all_constraints p ON p.owner = w.o AND p.table_name = w.t
+     JOIN all_cons_columns k ON k.owner = p.owner AND k.constraint_name = p.constraint_name WHERE p.constraint_type = 'P'`;
+
+const FOREIGN_KEYS = (tables: string) =>
+    `SELECT w.n, f.constraint_name, a.position, r.owner, r.table_name, a.column_name, b.column_name, f.delete_rule
+     FROM ${tables} JOIN all_constraints f ON f.owner = w.o AND f.table_name = w.t
+     JOIN all_constraints r ON r.owner = f.r_owner AND r.constraint_name = f.r_constraint_name
+     JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name
+     JOIN all_cons_columns b ON b.owner = r.owner AND b.constraint_name = r.constraint_name AND b.position = a.position
+     WHERE f.constraint_type = 'R' ORDER BY f.constraint_name, a.position`;
+
+const INDEXES = (tables: string) =>
+    `SELECT w.n, i.index_name, i.uniqueness, k.column_name, c.constraint_type, c.constraint_name
+     FROM ${tables} JOIN all_indexes i ON i.table_owner = w.o AND i.table_name = w.t
+     JOIN all_ind_columns k ON k.index_owner = i.owner AND k.index_name = i.index_name
+     LEFT JOIN all_constraints c ON c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name AND c.constraint_type IN ('P', 'U')
+     WHERE i.index_type <> 'LOB' ORDER BY i.index_name, k.column_position`;
+
+const REFERENCING_KEYS = (tables: string) =>
+    `SELECT w.n, f.owner, f.table_name, f.constraint_name, a.column_name, b.column_name
+     FROM ${tables} JOIN all_constraints r ON r.owner = w.o AND r.table_name = w.t
+     JOIN all_constraints f ON f.r_owner = r.owner AND f.r_constraint_name = r.constraint_name AND f.constraint_type = 'R'
+     JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name
+     JOIN all_cons_columns b ON b.owner = r.owner AND b.constraint_name = r.constraint_name AND b.position = a.position
+     WHERE r.constraint_type IN ('P', 'U') ORDER BY f.owner, f.table_name, f.constraint_name, a.position`;
+
 export class OracleClient extends SchemaClient {
     readonly dialect = 'oracle' as const;
     defaultSchema = '';
@@ -45,6 +78,15 @@ export class OracleClient extends SchemaClient {
     private where(table: string, alias: string): string {
         const at = this.location(table);
         return `${alias}.owner = ${quoteString(at.schema)} AND ${alias}.table_name = ${quoteString(at.table)}`;
+    }
+
+    /**
+     * ROWNUM keeps the names in here. Next to the catalog's own columns, Oracle plans
+     * anew for every name, two seconds each.
+     */
+    protected listed(tables: { schema: string; table: string }[]): string {
+        const each = tables.map(({ schema, table }, n) => `SELECT ${quoteString(schema)} o, ${quoteString(table)} t, ${n} n FROM dual`);
+        return `(SELECT o, t, n FROM (${each.join(' UNION ALL ')}) WHERE ROWNUM > 0) w`;
     }
 
     /** Schemas worth listing. */
@@ -69,18 +111,9 @@ export class OracleClient extends SchemaClient {
     }
 
     async getColumns(table: string): Promise<ColumnInfo[]> {
-        const [columns, keys] = await Promise.all([
-            this.query(
-                `SELECT c.column_id, c.column_name, c.nullable, c.data_default, c.identity_column, c.virtual_column, ${TYPE_COLUMNS}
-                 FROM all_tab_cols c WHERE ${this.where(table, 'c')} AND c.hidden_column = 'NO' ORDER BY c.column_id`,
-            ),
-            this.query(
-                `SELECT k.column_name, k.position FROM all_constraints p JOIN all_cons_columns k ON k.owner = p.owner AND k.constraint_name = p.constraint_name
-                 WHERE ${this.where(table, 'p')} AND p.constraint_type = 'P'`,
-            ),
-        ]);
-        const pk = new Map(keys.rows.map((row) => [cell(row, 0), Number(row[1])]));
-        return columns.rows.map((row) => {
+        const [columns, keys] = await Promise.all([this.lookup(table, COLUMNS), this.lookup(table, PRIMARY_KEYS)]);
+        const pk = new Map(keys.map((row) => [cell(row, 0), Number(row[1])]));
+        return columns.map((row) => {
             const name = cell(row, 1);
             const type = typeOf(row, 6);
             const identity = isYes(row[4]);
@@ -101,13 +134,7 @@ export class OracleClient extends SchemaClient {
     }
 
     async getForeignKeys(table: string): Promise<ForeignKeyInfo[]> {
-        const { rows } = await this.query(
-            `SELECT f.constraint_name, a.position, r.owner, r.table_name, a.column_name, b.column_name, f.delete_rule
-             FROM all_constraints f JOIN all_constraints r ON r.owner = f.r_owner AND r.constraint_name = f.r_constraint_name
-             JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name
-             JOIN all_cons_columns b ON b.owner = r.owner AND b.constraint_name = r.constraint_name AND b.position = a.position
-             WHERE ${this.where(table, 'f')} AND f.constraint_type = 'R' ORDER BY f.constraint_name, a.position`,
-        );
+        const rows = await this.lookup(table, FOREIGN_KEYS);
         const ids = new Map<string, number>();
         return rows.map((row) => {
             const name = cell(row, 0);
@@ -128,14 +155,7 @@ export class OracleClient extends SchemaClient {
     }
 
     async getIndexes(table: string): Promise<IndexInfo[]> {
-        const at = this.location(table);
-        const { rows } = await this.query(
-            `SELECT i.index_name, i.uniqueness, k.column_name, c.constraint_type, c.constraint_name
-             FROM all_indexes i JOIN all_ind_columns k ON k.index_owner = i.owner AND k.index_name = i.index_name
-             LEFT JOIN all_constraints c ON c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name AND c.constraint_type IN ('P', 'U')
-             WHERE i.table_owner = ${quoteString(at.schema)} AND i.table_name = ${quoteString(at.table)} AND i.index_type <> 'LOB'
-             ORDER BY i.index_name, k.column_position`,
-        );
+        const rows = await this.lookup(table, INDEXES);
         const byName = new Map<string, IndexInfo>();
         for (const row of rows) {
             const name = cell(row, 0);
@@ -154,13 +174,7 @@ export class OracleClient extends SchemaClient {
     }
 
     async getReferencingKeys(table: string): Promise<ReferencingKey[]> {
-        const { rows } = await this.query(
-            `SELECT f.owner, f.table_name, f.constraint_name, a.column_name, b.column_name
-             FROM all_constraints r JOIN all_constraints f ON f.r_owner = r.owner AND f.r_constraint_name = r.constraint_name AND f.constraint_type = 'R'
-             JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name
-             JOIN all_cons_columns b ON b.owner = r.owner AND b.constraint_name = r.constraint_name AND b.position = a.position
-             WHERE ${this.where(table, 'r')} AND r.constraint_type IN ('P', 'U') ORDER BY f.owner, f.table_name, f.constraint_name, a.position`,
-        );
+        const rows = await this.lookup(table, REFERENCING_KEYS);
         const byKey = new Map<string, ReferencingKey>();
         for (const row of rows) {
             const owner = this.keyFor(cell(row, 0), cell(row, 1));

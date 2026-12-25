@@ -92,6 +92,17 @@ export async function gridChecks(check: Check, server: TestServer, dialect: 'mss
         const own = indexes.find((i) => i.name === N('litedb_name_idx'));
         check('indexes are read in column order', own?.unique === true && own.origin === 'index' && own.columns.join() === [N('name'), N('born')].join() && indexes.some((i) => i.origin === 'primary'), JSON.stringify(indexes));
 
+        // As the diagram asks: for more tables than one query is made for, and one that is gone.
+        let asked = 0;
+        const counted = clientOver({ ...server, run: (sql, options) => (asked++, server.run(sql, options)) }, dialect);
+        await counted.init();
+        await counted.refreshTables();
+        const wanted = [...Array.from({ length: 220 }, (_, i) => `gone ${i}`), GRID, LINES, GRID];
+        asked = 0;
+        const [cols, keys, idx] = await Promise.all([counted.columnsOf(wanted), Promise.all(wanted.map((t) => counted.getForeignKeys(t))), Promise.all(wanted.map((t) => counted.getIndexes(t)))]);
+        const same = JSON.stringify([cols.slice(220), keys.slice(220), idx.slice(220)]) === JSON.stringify([[columns, await client.getColumns(LINES), columns], [[], fks, []], [indexes, await client.getIndexes(LINES), indexes]]);
+        check('the details of many tables are read in a few queries, each table its own', same && asked === (ora ? 8 : 6) && cols[0].length === 0, `${asked} queries, ${JSON.stringify([cols.slice(220), keys.slice(220)]).slice(0, 400)}`);
+
         // --- rows
         const NAME = N('name');
         await client.insertRow(GRID, { [NAME]: "O'Brien \\ co [1] 100% Zoë 日本", [N('born')]: '2001-02-03', [N('seen')]: '2026-01-02 03:04:05.12', [N('ratio')]: 0.1, [N('active')]: true, [N('note')]: 'plain', [N('pic')]: new Uint8Array([0, 1, 255]) });

@@ -3,7 +3,7 @@
 // the same keys the Postgres client uses.
 
 import { quoteIdent } from '@/lib/types';
-import type { TableInfo } from '@/lib/types';
+import type { ColumnInfo, TableInfo } from '@/lib/types';
 import type { StructureContext } from './structure';
 import { DbClient } from './client';
 
@@ -14,18 +14,70 @@ export function cell(row: unknown[], i: number): string {
 
 export const isYes = (value: unknown): boolean => value === true || value === 1 || value === '1' || value === 'YES' || value === 'Y' || value === 'true';
 
+type Place = { schema: string; table: string };
+/** A catalog query over the tables in `listed`, whose first column says which of them a row is of. */
+type Lookup = (listed: string) => string;
+
+/** How many tables one catalog query is for. */
+const TOGETHER = 200;
+
 export abstract class SchemaClient extends DbClient {
     abstract defaultSchema: string;
     /** Reads what the connection opened, before anything else is asked of it. */
     abstract init(): Promise<void>;
     /** The schemas a table was found in, the default one first. */
     schemas: string[] = [];
-    private locations = new Map<string, { schema: string; table: string }>();
+    private locations = new Map<string, Place>();
+    private asked = new Map<Lookup, { tables: Map<string, Place & { n: number }>; rows: Promise<Map<number, unknown[][]>> }>();
 
     protected readonly typedLiterals = true;
 
     /** Every table and view the user can see, by schema and name. */
     protected abstract readTables(): Promise<{ schema: string; table: string; view: boolean }[]>;
+
+    /** Tables as something to join in a query, numbered from 0. */
+    protected abstract listed(tables: Place[]): string;
+
+    /**
+     * The rows of a catalog query for one table. What is asked in the same moment, as
+     * the diagram does for every table, goes to the server as one query: it plans each
+     * query it has not seen, and that takes longer than reading the rows.
+     */
+    protected lookup(table: string, query: Lookup): Promise<unknown[][]> {
+        const at = this.location(table);
+        let batch = this.asked.get(query);
+        if (!batch) {
+            const tables = new Map<string, Place & { n: number }>();
+            const rows = Promise.resolve().then(() => {
+                this.asked.delete(query);
+                return this.rowsOf([...tables.values()], query);
+            });
+            this.asked.set(query, (batch = { tables, rows }));
+        }
+        const key = JSON.stringify([at.schema, at.table]);
+        const { n } = batch.tables.get(key) ?? { n: batch.tables.size };
+        batch.tables.set(key, { ...at, n });
+        return batch.rows.then((rows) => rows.get(n) ?? []);
+    }
+
+    private async rowsOf(tables: Place[], query: Lookup): Promise<Map<number, unknown[][]>> {
+        const found = new Map<number, unknown[][]>();
+        const starts = Array.from({ length: Math.ceil(tables.length / TOGETHER) }, (_, i) => i * TOGETHER);
+        await Promise.all(starts.map(async (start) => {
+            const { rows } = await this.query(query(this.listed(tables.slice(start, start + TOGETHER))));
+            for (const [n, ...row] of rows) {
+                const at = start + Number(n);
+                const list = found.get(at);
+                if (list) list.push(row);
+                else found.set(at, [row]);
+            }
+        }));
+        return found;
+    }
+
+    columnsOf(tables: string[]): Promise<ColumnInfo[][]> {
+        return Promise.all(tables.map((table) => this.getColumns(table)));
+    }
 
     protected async loadTables(): Promise<TableInfo[]> {
         const found = await this.readTables();
@@ -50,7 +102,7 @@ export abstract class SchemaClient extends DbClient {
         return plain;
     }
 
-    location(name: string): { schema: string; table: string } {
+    location(name: string): Place {
         const known = this.locations.get(name);
         if (known) return known;
         const dot = name.indexOf('.');

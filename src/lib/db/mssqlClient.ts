@@ -12,6 +12,7 @@ import {
     isBytesType, isClrType, isDateType, isIncomparable, isNarrowText, isNumberType, isOldDateType, isWideText, mssqlText, mssqlTypeName, oldDateText,
     withoutOuterBrackets,
 } from './mssqlTypes';
+import { quoteName } from '../sqlDialect';
 import { cell, isYes, SchemaClient } from './schemaClient';
 import { isPlainNumber, sqlLiteral } from './sqlLiteral';
 
@@ -38,6 +39,36 @@ function typeOf(row: unknown[], at: number): string {
     return mssqlTypeName(cell(row, at), Number(row[at + 1]), Number(row[at + 2]), Number(row[at + 3]));
 }
 
+// What the catalog says about tables, for `lookup`.
+
+const COLUMNS = (tables: string) =>
+    `SELECT w.n, c.column_id, c.name, c.is_nullable, d.definition, c.is_identity, c.is_computed, c.generated_always_type,
+            (SELECT ic.key_ordinal FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+             WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id),
+            ${TYPE_COLUMNS}
+     FROM ${tables} JOIN sys.columns c ON c.object_id = w.id JOIN sys.types t ON t.user_type_id = c.user_type_id
+     LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id ORDER BY c.column_id`;
+
+const FOREIGN_KEYS = (tables: string) =>
+    `SELECT w.n, f.name, k.constraint_column_id, OBJECT_SCHEMA_NAME(f.referenced_object_id), OBJECT_NAME(f.referenced_object_id),
+            COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id),
+            f.update_referential_action_desc, f.delete_referential_action_desc
+     FROM ${tables} JOIN sys.foreign_keys f ON f.parent_object_id = w.id
+     JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id ORDER BY f.name, k.constraint_column_id`;
+
+const INDEXES = (tables: string) =>
+    `SELECT w.n, i.name, i.is_unique, i.is_primary_key, i.is_unique_constraint, COL_NAME(ic.object_id, ic.column_id)
+     FROM ${tables} JOIN sys.indexes i ON i.object_id = w.id
+     JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+     WHERE i.type > 0 AND i.is_hypothetical = 0 AND (ic.is_included_column = 0 OR i.type IN (5, 6))
+     ORDER BY i.name, ic.key_ordinal, ic.index_column_id`;
+
+const REFERENCING_KEYS = (tables: string) =>
+    `SELECT w.n, f.name, OBJECT_SCHEMA_NAME(f.parent_object_id), OBJECT_NAME(f.parent_object_id),
+            COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id)
+     FROM ${tables} JOIN sys.foreign_keys f ON f.referenced_object_id = w.id
+     JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id ORDER BY 3, 4, 2, k.constraint_column_id`;
+
 export class MsSqlClient extends SchemaClient {
     readonly dialect = 'mssql' as const;
     defaultSchema = 'dbo';
@@ -58,6 +89,11 @@ export class MsSqlClient extends SchemaClient {
         return `OBJECT_ID(${lit(this.qualified(table))})`;
     }
 
+    protected listed(tables: { schema: string; table: string }[]): string {
+        const each = tables.map((t, n) => `(OBJECT_ID(${lit(`${quoteName(t.schema, 'mssql')}.${quoteName(t.table, 'mssql')}`)}), ${n})`);
+        return `(VALUES ${each.join(', ')}) w (id, n)`;
+    }
+
     protected async readTables() {
         const { rows } = await this.query(
             `SELECT s.name, o.name, o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
@@ -68,15 +104,7 @@ export class MsSqlClient extends SchemaClient {
     }
 
     async getColumns(table: string): Promise<ColumnInfo[]> {
-        const { rows } = await this.query(
-            `SELECT c.column_id, c.name, c.is_nullable, d.definition, c.is_identity, c.is_computed, c.generated_always_type,
-                    (SELECT ic.key_ordinal FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                     WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id),
-                    ${TYPE_COLUMNS}
-             FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id
-             LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id
-             WHERE c.object_id = ${this.objectId(table)} ORDER BY c.column_id`,
-        );
+        const rows = await this.lookup(table, COLUMNS);
         return rows.map((row) => {
             const type = typeOf(row, 8);
             // The server writes these, and refuses anybody else's value.
@@ -95,13 +123,7 @@ export class MsSqlClient extends SchemaClient {
     }
 
     async getForeignKeys(table: string): Promise<ForeignKeyInfo[]> {
-        const { rows } = await this.query(
-            `SELECT f.name, k.constraint_column_id, OBJECT_SCHEMA_NAME(f.referenced_object_id), OBJECT_NAME(f.referenced_object_id),
-                    COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id),
-                    f.update_referential_action_desc, f.delete_referential_action_desc
-             FROM sys.foreign_keys f JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id
-             WHERE f.parent_object_id = ${this.objectId(table)} ORDER BY f.name, k.constraint_column_id`,
-        );
+        const rows = await this.lookup(table, FOREIGN_KEYS);
         const ids = new Map<string, number>();
         return rows.map((row) => {
             const name = cell(row, 0);
@@ -121,13 +143,7 @@ export class MsSqlClient extends SchemaClient {
     }
 
     async getIndexes(table: string): Promise<IndexInfo[]> {
-        const { rows } = await this.query(
-            `SELECT i.name, i.is_unique, i.is_primary_key, i.is_unique_constraint, COL_NAME(ic.object_id, ic.column_id)
-             FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-             WHERE i.object_id = ${this.objectId(table)} AND i.type > 0 AND i.is_hypothetical = 0
-               AND (ic.is_included_column = 0 OR i.type IN (5, 6))
-             ORDER BY i.name, ic.key_ordinal, ic.index_column_id`,
-        );
+        const rows = await this.lookup(table, INDEXES);
         const byName = new Map<string, IndexInfo>();
         for (const row of rows) {
             const name = cell(row, 0);
@@ -146,12 +162,7 @@ export class MsSqlClient extends SchemaClient {
     }
 
     async getReferencingKeys(table: string): Promise<ReferencingKey[]> {
-        const { rows } = await this.query(
-            `SELECT f.name, OBJECT_SCHEMA_NAME(f.parent_object_id), OBJECT_NAME(f.parent_object_id),
-                    COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id)
-             FROM sys.foreign_keys f JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id
-             WHERE f.referenced_object_id = ${this.objectId(table)} ORDER BY 2, 3, 1, k.constraint_column_id`,
-        );
+        const rows = await this.lookup(table, REFERENCING_KEYS);
         const byKey = new Map<string, ReferencingKey>();
         for (const row of rows) {
             const owner = this.keyFor(cell(row, 1), cell(row, 2));

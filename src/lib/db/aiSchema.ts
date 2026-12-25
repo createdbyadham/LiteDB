@@ -7,8 +7,9 @@ import type { DbClient } from './client';
 
 export async function aiSchemaOf(client: DbClient, tables: TableInfo[]): Promise<DatabaseSchema> {
     const schemas: TableSchema[] = [];
-    for (const t of tables) {
-        const columns = await client.getColumns(t.name);
+    const read = await client.columnsOf(tables.map((t) => t.name));
+    for (const [i, t] of tables.entries()) {
+        const columns = read[i];
         schemas.push({
             name: t.name,
             // Shown as crm.clients, which in quotes is a table with a dot in its name.

@@ -90,6 +90,12 @@ export abstract class DbClient {
 
     protected abstract loadTables(): Promise<TableInfo[]>;
     abstract getColumns(table: string): Promise<ColumnInfo[]>;
+    /** The columns of several tables, in their order. One after the other, unless the engine reads them together. */
+    async columnsOf(tables: string[]): Promise<ColumnInfo[][]> {
+        const columns: ColumnInfo[][] = [];
+        for (const table of tables) columns.push(await this.getColumns(table));
+        return columns;
+    }
     abstract getForeignKeys(table: string): Promise<ForeignKeyInfo[]>;
     abstract getIndexes(table: string): Promise<IndexInfo[]>;
     abstract getReferencingKeys(table: string): Promise<ReferencingKey[]>;
