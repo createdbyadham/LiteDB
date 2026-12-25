@@ -124,8 +124,8 @@ export async function agentChecks(check: Check, server: TestServer, dialect: Dia
         const estimate = await previewStatement(statement, dialect, async (q) => (await db.read(q)).rows);
         const sample = buildDiffQuery(statement);
         const rows = sample && (await db.read(sample.sql).then((r) => r.rows.length, (e: Error) => e.message));
-        // Rolled back, whatever it did.
-        const did = await server.run([sql], { transaction: true, readOnly: true });
+        const begin = dialect === 'oracle' ? 'SET TRANSACTION READ WRITE' : 'BEGIN TRANSACTION';
+        const did = await server.run([begin, sql, 'ROLLBACK'], { session: true, continueOnError: true });
         const really = did.errors.length ? did.errors[0].message : did.results.reduce((sum, r) => sum + r.rowsAffected, 0);
         if (estimate.exactRows !== exact || (exact !== null && exact !== really) || (exact === null && estimate.estimatedRows === null) || rows !== shown || estimate.error) {
             wrong.push(`${sql}\n         says ${estimate.exactRows}, about ${estimate.estimatedRows}, shows ${rows}, did ${really} ${estimate.error ?? ''}`);

@@ -8,7 +8,7 @@
 
 import { isPlsql } from '../plsql';
 import { tokenize } from '../sqlTokenizer';
-import type { RunError, RunOptions, RunResponse, StatementResult } from './native';
+import { decodeCell, type RunError, type RunOptions, type RunResponse, type StatementResult } from './native';
 import { parseServerUrl, SERVERS } from './serverUrls';
 
 export interface TestServer {
@@ -41,11 +41,14 @@ interface Session {
     close(): Promise<void>;
 }
 
-const rowsOver = (run: TestServer['run']): TestServer['rows'] => async (sql) => {
-    const { results, errors } = await run([sql]);
+const rowsOver = (run: TestServer['run'], options?: RunOptions): TestServer['rows'] => async (sql) => {
+    const { results, errors } = await run([sql], options);
     if (errors.length) throw new Error(errors[0].message);
     return results[results.length - 1]?.rows ?? [];
 };
+
+/** On the connection the editor keeps, where a transaction stays open. */
+export const inSession = (server: TestServer): TestServer['rows'] => rowsOver(server.run, { session: true });
 
 function serverOf(session: Session, dialect: 'mssql' | 'oracle'): TestServer {
     const runNow = async (statements: string[], options: RunOptions = {}): Promise<RunResponse> => {
@@ -114,9 +117,10 @@ async function throughRust(engine: 'mssql' | 'oracle', config: Record<string, un
             socket.write(`${JSON.stringify(message)}\n`);
         });
     await ask({ engine, config }, 0);
-    const run: TestServer['run'] = (statements, options = {}) => {
+    const run: TestServer['run'] = async (statements, options = {}) => {
         const id = ++last;
-        return ask({ id, statements, options }, id) as Promise<RunResponse>;
+        const response = (await ask({ id, statements, options }, id)) as RunResponse;
+        return { ...response, results: response.results.map((r) => ({ ...r, rows: r.rows.map((row) => row.map(decodeCell)) })) };
     };
     return { run, rows: rowsOver(run), close: async () => void socket.end() };
 }

@@ -9,7 +9,7 @@ import { classifyStatement } from '../sqlClassifier';
 import { quoteName } from '../sqlDialect';
 import { splitStatements } from '../sqlTokenizer';
 import { parseUndo, planChangeFrom, redoRecord, serializeUndo, undoSteps, type UndoPlan, type UndoRecord } from '../undoWrite';
-import type { TestServer } from './serverTestDriver';
+import { inSession, type TestServer } from './serverTestDriver';
 
 type Check = (name: string, condition: boolean, detail?: string) => void;
 type Dialect = 'mssql' | 'oracle';
@@ -415,19 +415,20 @@ export async function undoEdges(check: Check, server: TestServer, dialect: Diale
     check('undo: a new column that has been filled since is kept', /changed again since/.test(kept), kept);
 
     // Inside a transaction the user has open, the picture is of that transaction.
+    const held = inSession(server);
     const begin = ora ? 'SET TRANSACTION READ WRITE' : 'BEGIN TRANSACTION';
-    await server.rows(begin);
-    await server.rows(`UPDATE lu_top SET name = 'open' WHERE id = 2`);
+    await held(begin);
+    await held(`UPDATE lu_top SET name = 'open' WHERE id = 2`);
     const statement = classifyStatement(`UPDATE lu_top SET name = 'later' WHERE id = 2`, dialect);
     let record: UndoRecord | null = null;
-    const source: UndoSource = { dialect, read: async (sql) => ({ columns: [], rows: await server.rows(sql), rowsAffected: 0 }), columns: async () => [] };
+    const source: UndoSource = { dialect, read: async (sql) => ({ columns: [], rows: await held(sql), rowsAffected: 0 }), columns: async () => [] };
     const { undo } = await prepareUndoFor(source, statement, 'live', async (r) => ((record = r), r.id), { around: true, open: true });
     const locks = undo?.around?.queries.filter((q) => /UPDLOCK/.test(q)).length;
-    const looks = async () => Promise.all((undo?.around?.queries ?? []).map((q) => server.rows(q)));
+    const looks = async () => Promise.all((undo?.around?.queries ?? []).map((q) => held(q)));
     const before = await looks();
-    await server.rows(statement.sql);
+    await held(statement.sql);
     await undo?.around?.taken(before, await looks());
-    await server.rows('COMMIT');
+    await held('COMMIT');
     if (record) await undone(server, record);
     const now = String((await server.rows('SELECT name FROM lu_top WHERE id = 2'))[0][0]);
     check('undo: inside an open transaction, back to what that transaction had', now === 'open' && locks === 0, `${now}, ${locks} locks`);
