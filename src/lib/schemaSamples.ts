@@ -46,6 +46,9 @@ const FREE_TEXT_NAME =
 /** ISO dates and timestamps, which SQLite stores in TEXT columns. */
 const DATE_LIKE = /^\d{4}-\d{2}-\d{2}([T ]|$)/;
 
+/** Long text these two will not compare, so there is no asking for its distinct values. */
+const NOT_COMPARED: Partial<Record<SqlDialect, RegExp>> = { mssql: /^n?text$/i, oracle: /^(n?clob|long)$/i };
+
 /** `keyColumns`: how many columns the table's primary key has. Alone a key never repeats; one of several, such as the domain of a table of codes, does. */
 export function isSampleCandidate(column: ColumnSchema, keyColumns = 1): boolean {
     if (column.isPrimaryKey && keyColumns < 2) return false;
@@ -168,7 +171,7 @@ export async function attachSampleValues(
                 table.columns.map(async (column) => {
                     if (!isSampleCandidate(column)) return column;
 
-                    const sql = buildDistinctQuery(table.name, column.name, schema.dialect);
+                    const sql = NOT_COMPARED[schema.dialect]?.test(column.type) ? null : buildDistinctQuery(table.name, column.name, schema.dialect);
                     if (!sql) return column;
 
                     try {

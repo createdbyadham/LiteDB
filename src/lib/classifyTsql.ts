@@ -235,6 +235,11 @@ function classifyPart(sql: string, tokens: SqlToken[]): StatementClassification 
                 const name = nameAt(sql, tokens, 1);
                 const bare = tokens[1]?.kind === 'word' && name && (name.replace(/^sys\./i, '').toUpperCase());
                 if (bare && REPORTS.has(bare)) return nothing('runs a system procedure that only reports');
+                // The only way to rename anything here, and what the structure editor writes.
+                if (bare === 'SP_RENAME') {
+                    const [from, to] = tokens.slice(2).filter((t) => t.kind === 'string').map((t) => t.value.replace(/^N?'|'$/gi, '').replace(/''/g, "'"));
+                    return { ...base, verb, kind: 'ddl', reason: from && to ? `renames ${from} to ${to}` : 'renames something in the database' };
+                }
                 return { ...unknown(`runs ${name && !punct(tokens[1], '(') ? `the procedure ${name}` : 'SQL held in text'}, and LiteDB cannot see what that does`) };
             }
             case 'DECLARE':

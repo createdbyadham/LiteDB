@@ -399,12 +399,12 @@ equal('type families', [typeFamily('character varying(20)'), typeFamily('serial'
 for (const type of ["enum('print','web')", "set('boolean','real')", "ENUM('floating','doubles','numeric','decimal','money','serial')", "enum('it''s an int','json')"]) {
     equal(`${type} holds text, whatever its values say`, [typeFamily(type), parseCellText(col(type), 'web')], ['text', { ok: true, value: 'web' }]);
 }
-for (const type of ['maintenance_status', 'sprint', '"Print Int"', 'crm.real_estate', 'boolean_like', 'json_kind', 'integer[]', 'INT4[]', 'numeric(10,2)[]', 'boolean[]', 'jsonb[]', 'int8range', 'int4multirange', 'numrange']) {
+for (const type of ['maintenance_status', 'sprint', '"Print Int"', 'crm.real_estate', 'number_plate', 'boolean_like', 'json_kind', 'integer[]', 'INT4[]', 'numeric(10,2)[]', 'boolean[]', 'jsonb[]', 'int8range', 'int4multirange', 'numrange']) {
     equal(`Postgres ${type} is edited as text`, typeFamily(type), 'text');
 }
 const FAMILIES: Record<string, string[]> = {
     integer: ['INTEGER', 'INT', 'int2', 'int4', 'int8', 'INT64', 'uint32', 'smallint', 'bigint(20) unsigned', 'mediumint', 'tinyint(1) unsigned', 'int(10) unsigned zerofill', 'UNSIGNED BIG INT', 'LONG INTEGER', 'serial', 'bigserial', 'SMALLSERIAL'],
-    number: ['REAL', 'FLOAT', 'float8', 'FLOATING POINT', 'double', 'double precision', 'DOUBLE UNSIGNED', 'numeric', 'numeric(10,2)', 'DECIMAL(10,2) unsigned', 'money'],
+    number: ['REAL', 'FLOAT', 'float8', 'FLOATING POINT', 'double', 'double precision', 'DOUBLE UNSIGNED', 'numeric', 'numeric(10,2)', 'DECIMAL(10,2) unsigned', 'money', 'smallmoney', 'NUMBER', 'NUMBER(10,2)', 'BINARY_DOUBLE'],
     boolean: ['bool', 'BOOLEAN'],
     json: ['json', 'JSONB'],
     text: ['point', 'interval', 'INTERVAL DAY', 'varchar(20)', 'timestamp with time zone', 'uuid', 'vector(3)', 'BLOB', ''],
