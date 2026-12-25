@@ -1988,7 +1988,7 @@ mod tests {
         rows(&conn, &fill).await;
 
         // The first row has none, so the driver stumbles after it has begun.
-        let sql = format!("SELECT t.*, id FROM {name} t ORDER BY id");
+        let sql = format!("SELECT t.*, id FROM {name} t ORDER BY 1");
         let response = run(&conn, &[&sql], RunOptions::default()).await;
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         let result = &response.results[0];
