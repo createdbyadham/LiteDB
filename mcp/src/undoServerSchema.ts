@@ -17,7 +17,7 @@ import { textLiteral } from '../../src/lib/sqlDialect';
 import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import { answerOf, diffRows, isEmpty, quoteName, updateRows, type Row, type SchemaChange } from '../../src/lib/undoChange';
 import {
-    allRows, CannotUndo, insertAll, literalExpr, loadModel, mentioned, reach, rowsGuard, shapeOf, sqlName, str, summarise, yes,
+    allRows, CannotUndo, hiddenTriggers, insertAll, literalExpr, loadModel, mentioned, reach, rowsGuard, shapeOf, sqlName, str, summarise, yes,
     type Image, type ImageSource, type Model, type Table,
 } from './undoModel';
 
@@ -387,7 +387,9 @@ export async function serverSchema(db: ImageSource, statements: StatementClassif
         }
         return { ...found, model, rows, unsaved };
     };
-    return { queries: [], look, compare: (before, after) => compareLooks(db, dialect, before as Look, after as Look, touched) };
+    // Where any code may run, every table is pictured, and so is what a trigger writes.
+    const partial = opaque ? undefined : hiddenTriggers(touched, dialect);
+    return { queries: [], look, compare: (before, after) => compareLooks(db, dialect, before as Look, after as Look, touched), partial };
 }
 
 async function compareLooks(db: ImageSource, dialect: Dialect, x: Look, y: Look, touched: Table[]) {

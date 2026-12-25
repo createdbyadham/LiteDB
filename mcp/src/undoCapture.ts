@@ -301,6 +301,7 @@ async function imageUndo(
                 if (schema && !statements.some((s) => /\bEXISTS\b/i.test(s.sql))) why = 'LiteDB does not see what it changed.';
                 return null;
             }
+            const { partial = image.partial } = change;
             return await write({
                 version: UNDO_VERSION,
                 id: globalThis.crypto.randomUUID(),
@@ -313,7 +314,7 @@ async function imageUndo(
                 key: [],
                 columns: [],
                 rows: [],
-                change,
+                change: partial ? { ...change, partial } : change,
             });
         } catch (error) {
             why = error instanceof CannotUndo ? error.message : 'What it changed could not be saved.';
@@ -323,7 +324,7 @@ async function imageUndo(
     // MySQL and Oracle commit at TRUNCATE, so its pictures cannot share a transaction with it.
     const apart = (db.dialect === 'mysql' || db.dialect === 'oracle') && statements.some((s) => s.verb === 'TRUNCATE');
     if (around && image.queries.length && !apart) {
-        return { around: { queries: image.queries, taken: keep }, save: async () => null, reason: () => why };
+        return { around: { queries: image.queries, taken: keep }, save: async () => null, reason: () => why, partial: image.partial };
     }
     const before = await image.look();
     return {
@@ -338,6 +339,7 @@ async function imageUndo(
             return keep(before, after);
         },
         reason: () => why,
+        partial: image.partial,
     };
 }
 

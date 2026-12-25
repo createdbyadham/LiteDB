@@ -19,7 +19,7 @@ import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import { answerOf, diffRows, inList, isEmpty, quoteName, type Row, type SchemaChange, type TableShape } from '../../src/lib/undoChange';
 import { UNDO_MAX_ROWS } from '../../src/lib/undoWrite';
 import {
-    allRows, CannotUndo, insertAll, isName, literalExpr, loadModel, MAX, mentioned, named, q, reach, rowsGuard, shapeOf, sqlName, str, summarise, targets, yes,
+    allRows, CannotUndo, hiddenTriggers, insertAll, isName, literalExpr, loadModel, MAX, mentioned, named, q, reach, rowsGuard, shapeOf, sqlName, str, summarise, targets, yes,
     type Image, type ImageSource, type Model, type Table,
 } from './undoModel';
 import { changesSchema, leavesNothingOnServer, runsCode, serverSchema } from './undoServerSchema';
@@ -951,5 +951,6 @@ export async function imageFor(db: ImageSource, statements: StatementClassificat
     const model = await loadModel(db);
     const start = new Set<Table>();
     for (const s of writes) for (const t of targets(model, s, db.dialect)) start.add(t);
-    return rowsImage(db, model, writes, reach(model, start, db.dialect), options);
+    const reached = reach(model, start, db.dialect);
+    return { ...(await rowsImage(db, model, writes, reached, options)), partial: hiddenTriggers(reached.keys(), db.dialect) };
 }

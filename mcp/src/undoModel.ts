@@ -27,6 +27,8 @@ export interface Image {
     look(): Promise<unknown>;
     /** The difference, from the pictures before and after. */
     compare(before: unknown, after: unknown): Promise<Change | null>;
+    /** What will not be put back, known before anything runs. */
+    partial?: string;
 }
 
 export class CannotUndo extends Error {}
@@ -419,6 +421,19 @@ export function reach(model: Model, start: Set<Table>, dialect: SqlDialect): Map
         if (t.kind === 'view') for (const x of mentioned(model, t.body, dialect)) more(x, 'trigger');
     }
     return out;
+}
+
+/**
+ * SQL Server and Oracle say that a table has a trigger and keep its code from
+ * an account without the rights to it, or from everyone when it is encrypted.
+ * What it writes elsewhere is then not in the pictures.
+ */
+export function hiddenTriggers(reached: Iterable<Table>, dialect: SqlDialect): string | undefined {
+    if (dialect !== 'mssql' && dialect !== 'oracle') return undefined;
+    const names = [...reached].flatMap((t) => t.triggers.filter((x) => !x.body.trim()).map((x) => x.name));
+    if (!names.length) return undefined;
+    const [what, it] = names.length === 1 ? [`the trigger ${names[0]}`, 'it'] : [`the triggers ${names.slice(0, 3).join(', ')}${names.length > 3 ? ' and more' : ''}`, 'they'];
+    return `This account cannot read ${what}, so what ${it} ${it === 'it' ? 'writes' : 'write'} to other tables is not put back.`;
 }
 
 // --- reading rows -------------------------------------------------------------------------
