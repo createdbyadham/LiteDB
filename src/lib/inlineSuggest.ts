@@ -14,6 +14,7 @@
 
 import { withoutThinking, type ChatMessage } from './promptBuilder';
 import type { SqlDialect } from './schemaTypes';
+import { DIALECT_NAMES } from './sqlDialect';
 import { findTable, tablesIn, type CatalogColumn, type CatalogTable, type ColumnCatalog } from './sqlComplete';
 import { tokenize } from './sqlTokenizer';
 import { completionName } from './types';
@@ -169,8 +170,6 @@ export interface InlinePrompt {
     key: string;
 }
 
-const DIALECT_NAME: Record<SqlDialect, string> = { sqlite: 'SQLite', postgres: 'PostgreSQL', mysql: 'MySQL' };
-
 function tableText(table: CatalogTable, catalog: ColumnCatalog): string {
     const name = completionName(table.table, catalog.dialect);
     if (catalog.dialect !== 'sqlite' && table.schema && table.schema !== catalog.defaultSchema) {
@@ -190,7 +189,7 @@ function columnText(column: CatalogColumn, dialect: SqlDialect): string {
  * capped, so a large database does not turn every pause into a long prompt.
  */
 export function schemaComment(dialect: SqlDialect, catalog: ColumnCatalog | null, statement: string): string {
-    const lines = [`-- Dialect: ${DIALECT_NAME[dialect]}`];
+    const lines = [`-- Dialect: ${DIALECT_NAMES[dialect]}`];
     if (catalog && catalog.tables.length > 0) {
         const used: CatalogTable[] = [];
         for (const ref of tablesIn(statement, dialect)) {

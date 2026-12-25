@@ -6,6 +6,11 @@
 // - Postgres changes anything in place, and all of it runs in one transaction.
 // - MySQL commits after every schema statement, so every change to a table
 //   goes in one ALTER TABLE, which is all or nothing on its own.
+// - SQL Server runs all of it in one transaction, but a default is a
+//   constraint with a name of its own, which goes before its column can change
+//   and comes back after, and a column is changed by writing all of it again.
+// - Oracle commits after every schema statement and takes one kind of change
+//   in each, so a change of several kinds can stop part way.
 // - SQLite renames, adds and drops columns in place. Anything else (a type,
 //   NOT NULL, a default, a foreign key) means rebuilding the table: copy it
 //   into a new one with the change, drop the old one, give the copy its name.
@@ -20,8 +25,15 @@
 
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import type { SqlDialect } from '../schemaTypes';
+import { textLiteral } from '../sqlDialect';
 
 export const FK_ACTIONS = ['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'] as const;
+
+/** What a foreign key can do in each engine. A list of one is no choice, so the editor shows none. */
+export function fkActions(dialect: SqlDialect, on: 'delete' | 'update'): readonly string[] {
+    if (dialect === 'oracle') return on === 'delete' ? ['NO ACTION', 'CASCADE', 'SET NULL'] : ['NO ACTION'];
+    return dialect === 'mssql' ? FK_ACTIONS.filter((a) => a !== 'RESTRICT') : FK_ACTIONS;
+}
 
 export interface ColumnShape {
     name: string;
@@ -102,6 +114,10 @@ export interface StructureContext {
     qualified(key: string): string;
     /** SQLite: the table's CREATE TABLE. MySQL: its SHOW CREATE TABLE. */
     createSql?: string;
+    /** SQL Server: the constraint that holds each column's default, by column. */
+    defaults?: Record<string, string>;
+    /** SQL Server: the collation of each text column, which a changed column loses unless it is named. */
+    collations?: Record<string, string>;
     /** SQLite: the indexes and triggers a rebuild has to make again. */
     dependents?: { type: 'index' | 'trigger'; name: string; sql: string }[];
 }
@@ -136,7 +152,7 @@ export function draftOf(shape: TableShape): TableDraft {
 
 /** The type a new column starts with. */
 export function defaultType(dialect: SqlDialect): string {
-    return dialect === 'sqlite' ? 'TEXT' : dialect === 'postgres' ? 'text' : 'varchar(255)';
+    return { sqlite: 'TEXT', postgres: 'text', mysql: 'varchar(255)', mssql: 'nvarchar(255)', oracle: 'VARCHAR2(255)' }[dialect];
 }
 
 export function newColumn(dialect: SqlDialect, name = ''): ColumnDraft {
@@ -161,7 +177,7 @@ export function indexName(table: string, columns: string[], unique: boolean): st
 export function newTableDraft(dialect: SqlDialect): TableDraft {
     const id: ColumnDraft = {
         ...newColumn(dialect, 'id'),
-        type: dialect === 'sqlite' ? 'INTEGER' : 'bigint',
+        type: dialect === 'sqlite' ? 'INTEGER' : dialect === 'oracle' ? 'NUMBER(19)' : 'bigint',
         nullable: false,
         primaryKey: true,
         autoIncrement: true,
@@ -182,8 +198,8 @@ export function renameColumnIn(draft: TableDraft, from: string, to: string): Tab
 // --- comparing ---------------------------------------------------------------
 
 const sameType = (a: string, b: string) => a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
-/** Postgres keeps names as quoted; SQLite and MySQL match column names case-insensitively. */
-const sameName = (a: string, b: string, dialect: SqlDialect) => (dialect === 'postgres' ? a === b : a.toLowerCase() === b.toLowerCase());
+/** Postgres and Oracle keep names as quoted; the others match column names case-insensitively. */
+const sameName = (a: string, b: string, dialect: SqlDialect) => (dialect === 'postgres' || dialect === 'oracle' ? a === b : a.toLowerCase() === b.toLowerCase());
 
 interface ColumnChange {
     draft: ColumnDraft;
@@ -499,12 +515,12 @@ const PLAIN_DEFAULTS = new Set(['NULL', 'TRUE', 'FALSE', 'CURRENT_TIME', 'CURREN
 
 /**
  * A default as the engine takes it after DEFAULT. SQLite and MySQL take a
- * literal as it is and want anything else in parentheses; Postgres takes any
+ * literal as it is and want anything else in parentheses; the others take any
  * expression.
  */
 export function defaultExpression(text: string, dialect: SqlDialect): string {
     const value = text.trim();
-    if (dialect === 'postgres' || !value) return value;
+    if ((dialect !== 'sqlite' && dialect !== 'mysql') || !value) return value;
     const tokens = tokenize(value, dialect);
     const [a, b] = tokens;
     if (tokens.length === 1 && (a.kind === 'string' || a.kind === 'number' || (a.kind === 'word' && PLAIN_DEFAULTS.has(a.value)))) return value;
@@ -521,14 +537,20 @@ export function defaultExpression(text: string, dialect: SqlDialect): string {
 
 function newDefinition(ctx: StructureContext, column: ColumnDraft, notNull = !column.nullable): string {
     const parts = [ctx.quote(column.name.trim()), column.type.trim()];
+    const value = column.defaultValue.trim() ? `DEFAULT ${defaultExpression(column.defaultValue, ctx.dialect)}` : '';
+    // Oracle takes the default before any constraint, NOT NULL included.
+    if (ctx.dialect === 'oracle') parts.push(value);
     if (notNull) parts.push('NOT NULL');
-    if (column.defaultValue.trim()) parts.push(`DEFAULT ${defaultExpression(column.defaultValue, ctx.dialect)}`);
+    // Left out, a setting of the session decides.
+    else if (ctx.dialect === 'mssql') parts.push('NULL');
+    if (ctx.dialect !== 'oracle') parts.push(value);
     return parts.filter(Boolean).join(' ');
 }
 
 function foreignKeyClause(ctx: StructureContext, key: ForeignKeyShape): string {
     const named = key.name.trim() ? `CONSTRAINT ${ctx.quote(key.name.trim())} ` : '';
-    const action = (on: string, value: string) => (value && value !== 'NO ACTION' ? ` ON ${on} ${value}` : '');
+    const action = (on: 'DELETE' | 'UPDATE', value: string) =>
+        value && value !== 'NO ACTION' && fkActions(ctx.dialect, on === 'DELETE' ? 'delete' : 'update').includes(value) ? ` ON ${on} ${value}` : '';
     return (
         `${named}FOREIGN KEY (${key.columns.map(ctx.quote).join(', ')}) REFERENCES ${ctx.qualified(key.refTable)} (${key.refColumns.map(ctx.quote).join(', ')})` +
         action('DELETE', key.onDelete) +
@@ -537,17 +559,46 @@ function foreignKeyClause(ctx: StructureContext, key: ForeignKeyShape): string {
 }
 
 const createIndex = (ctx: StructureContext, table: string, index: IndexShape) =>
-    `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${ctx.quote(index.name.trim())} ON ${table} (${index.columns.map(ctx.quote).join(', ')})`;
+    // Oracle makes an index in the user's own schema unless told where; the others keep it with its table.
+    `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${ctx.dialect === 'oracle' ? ctx.named(index.name.trim()) : ctx.quote(index.name.trim())} ON ${table} (${index.columns.map(ctx.quote).join(', ')})`;
 
 /** The statements that make the table look like the draft, or a StructureError saying why they cannot. */
-export function planStructure(ctx: StructureContext, before: TableShape | null, draft: TableDraft): StructurePlan {
+export function planStructure(ctx: StructureContext, before: TableShape | null, written: TableDraft): StructurePlan {
+    const draft = ctx.dialect === 'oracle' ? inUpperCase(before, written) : written;
     validate(ctx.dialect, before, draft);
     if (!before) return createPlan(ctx, draft);
     const diff = diffOf(ctx.dialect, before, draft);
     if (isEmpty(diff)) return { statements: [], notes: [], checkForeignKeys: false };
     if (ctx.dialect === 'postgres') return postgresPlan(ctx, before, diff);
     if (ctx.dialect === 'mysql') return mysqlPlan(ctx, before, diff);
+    if (ctx.dialect === 'mssql') return mssqlPlan(ctx, before, diff);
+    if (ctx.dialect === 'oracle') return oraclePlan(ctx, before, diff);
     return sqlitePlan(ctx, before, diff);
+}
+
+/**
+ * New names as Oracle would keep them if they were written without quotes:
+ * `orders` is ORDERS, which every tool can then write either way. A name with
+ * a capital or a space in it is taken as meant.
+ */
+export const nameToCreate = (name: string, dialect: SqlDialect): string =>
+    dialect === 'oracle' && /^\s*[a-z][a-z0-9_$#]*\s*$/.test(name) ? name.trim().toUpperCase() : name;
+
+function inUpperCase(before: TableShape | null, draft: TableDraft): TableDraft {
+    const fold = (name: string) => nameToCreate(name, 'oracle');
+    const renamed = new Map<string, string>();
+    const columns = draft.columns.map((c) => {
+        const name = c.name.trim() === c.original ? c.name : fold(c.name);
+        if (!c.dropped) renamed.set(c.name.trim(), name);
+        return { ...c, name };
+    });
+    const inTable = (names: string[]) => names.map((n) => renamed.get(n.trim()) ?? n);
+    return {
+        name: before && draft.name.trim() === before.name ? draft.name : fold(draft.name),
+        columns,
+        indexes: draft.indexes.map((i) => (i.existing ? i : { ...i, name: fold(i.name), columns: inTable(i.columns) })),
+        foreignKeys: draft.foreignKeys.map((k) => (k.existing ? k : { ...k, name: fold(k.name), columns: inTable(k.columns) })),
+    };
 }
 
 function createPlan(ctx: StructureContext, draft: TableDraft): StructurePlan {
@@ -559,7 +610,8 @@ function createPlan(ctx: StructureContext, draft: TableDraft): StructurePlan {
         if (!column.autoIncrement) return `${newDefinition(ctx, column, true)} PRIMARY KEY`;
         const name = ctx.quote(column.name.trim());
         if (ctx.dialect === 'sqlite') return `${name} INTEGER PRIMARY KEY`;
-        if (ctx.dialect === 'postgres') return `${name} ${column.type.trim()} GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`;
+        if (ctx.dialect === 'postgres' || ctx.dialect === 'oracle') return `${name} ${column.type.trim()} GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`;
+        if (ctx.dialect === 'mssql') return `${name} ${column.type.trim()} NOT NULL IDENTITY(1,1) PRIMARY KEY`;
         return `${name} ${column.type.trim()} NOT NULL AUTO_INCREMENT PRIMARY KEY`;
     });
     if (keys.length > 1) parts.push(`PRIMARY KEY (${keys.map((c) => ctx.quote(c.name.trim())).join(', ')})`);
@@ -647,6 +699,98 @@ function mysqlPlan(ctx: StructureContext, before: TableShape, diff: Diff): Struc
     for (const key of diff.addedKeys) actions.push(`ADD ${foreignKeyClause(ctx, key)}`);
     if (diff.renamedTo) actions.push(`RENAME TO ${ctx.named(diff.renamedTo)}`);
     return { statements: [`ALTER TABLE ${ctx.named(before.name)}\n  ${actions.join(',\n  ')}`], notes: goneWith(diff), checkForeignKeys: false };
+}
+
+/** `EXEC sp_rename`, which takes the old name quoted and the new one bare. */
+const mssqlRename = (from: string, to: string, what?: 'COLUMN') =>
+    `EXEC sp_rename ${textLiteral(from, 'mssql')}, ${textLiteral(to, 'mssql')}${what ? `, ${textLiteral(what, 'mssql')}` : ''}`;
+
+function mssqlPlan(ctx: StructureContext, before: TableShape, diff: Diff): StructurePlan {
+    const table = ctx.named(before.name);
+    const q = ctx.quote;
+    const alter = (action: string) => `ALTER TABLE ${table} ${action}`;
+    const statements: string[] = [];
+    const notes: string[] = [];
+    const gone = (names: string[]) => names.find((c) => diff.dropped.some((d) => sameName(d.name, c, 'mssql')));
+
+    // A column does not go while anything still uses it.
+    const keysOfDropped = before.foreignKeys.filter((k) => gone(k.columns) && !diff.droppedKeys.some((d) => d.name === k.name));
+    for (const key of [...diff.droppedKeys, ...keysOfDropped]) statements.push(alter(`DROP CONSTRAINT ${q(key.name)}`));
+    for (const index of [...diff.droppedIndexes, ...diff.indexesOfDropped]) {
+        statements.push(index.origin === 'index' ? `DROP INDEX ${q(index.name)} ON ${table}` : alter(`DROP CONSTRAINT ${q(index.constraint ?? index.name)}`));
+    }
+    notes.push(...keysOfDropped.map((k) => `The foreign key ${k.name} goes with the column ${gone(k.columns)}.`), ...goneWith(diff));
+
+    const constraint = (column: string) => ctx.defaults?.[column];
+    for (const column of diff.dropped) {
+        const held = constraint(column.name);
+        if (held) statements.push(alter(`DROP CONSTRAINT ${q(held)}`));
+    }
+    if (diff.dropped.length) statements.push(alter(`DROP COLUMN ${diff.dropped.map((c) => q(c.name)).join(', ')}`));
+
+    for (const change of diff.changed) {
+        const name = q(change.before.name);
+        const held = constraint(change.before.name);
+        const redefined = change.type || change.nullable;
+        const value = change.draft.defaultValue.trim();
+        if (held && (change.type || change.default)) statements.push(alter(`DROP CONSTRAINT ${q(held)}`));
+        if (redefined) {
+            const type = change.draft.type.trim();
+            const collation = ctx.collations?.[change.before.name];
+            const collate = collation && TEXT_TYPE.test(type) && !/\bcollate\b/i.test(type) ? ` COLLATE ${collation}` : '';
+            statements.push(alter(`ALTER COLUMN ${name} ${type}${collate} ${change.draft.nullable ? 'NULL' : 'NOT NULL'}`));
+        }
+        if (value && (change.default || (held && change.type))) {
+            // One that only made way for the new type comes back under its own name.
+            const named = held && !change.default ? `CONSTRAINT ${q(held)} ` : '';
+            statements.push(alter(`ADD ${named}DEFAULT ${defaultExpression(value, 'mssql')} FOR ${name}`));
+        }
+    }
+    if (diff.added.length) statements.push(alter(`ADD ${diff.added.map((c) => newDefinition(ctx, c)).join(', ')}`));
+    for (const change of diff.changed) {
+        if (change.renamed) statements.push(mssqlRename(`${table}.${q(change.before.name)}`, change.draft.name.trim(), 'COLUMN'));
+    }
+    for (const key of diff.addedKeys) statements.push(alter(`ADD ${foreignKeyClause(ctx, key)}`));
+    for (const index of diff.addedIndexes) statements.push(createIndex(ctx, table, index));
+    if (diff.renamedTo) statements.push(mssqlRename(table, diff.renamedTo));
+    if (diff.renamedTo || diff.changed.some((c) => c.renamed)) notes.push('SQL Server does not change views, procedures and triggers that use the old name.');
+    return { statements, notes, checkForeignKeys: false };
+}
+
+function oraclePlan(ctx: StructureContext, before: TableShape, diff: Diff): StructurePlan {
+    const table = ctx.named(before.name);
+    const q = ctx.quote;
+    const alter = (action: string) => `ALTER TABLE ${table} ${action}`;
+    const statements: string[] = [];
+    // What the rows can refuse comes first, so a change that fails has most likely changed nothing.
+    const redefined = diff.changed.filter(isModified).map((change) => {
+        const parts = [q(change.before.name)];
+        if (change.type) parts.push(change.draft.type.trim());
+        // There is no dropping a default: NULL is what a column without one gives.
+        if (change.default) parts.push(`DEFAULT ${change.draft.defaultValue.trim() || 'NULL'}`);
+        // Saying what a column already is, Oracle refuses.
+        if (change.nullable) parts.push(change.draft.nullable ? 'NULL' : 'NOT NULL');
+        return parts.join(' ');
+    });
+    const columns = [
+        ...(diff.added.length ? [`ADD (${diff.added.map((c) => newDefinition(ctx, c)).join(', ')})`] : []),
+        ...(redefined.length ? [`MODIFY (${redefined.join(', ')})`] : []),
+    ];
+    if (columns.length) statements.push(alter(columns.join(' ')));
+    for (const key of diff.droppedKeys) statements.push(alter(`DROP CONSTRAINT ${q(key.name)}`));
+    for (const index of diff.droppedIndexes) {
+        statements.push(index.origin === 'index' ? `DROP INDEX ${ctx.named(index.name)}` : alter(`DROP CONSTRAINT ${q(index.constraint ?? index.name)}`));
+    }
+    if (diff.dropped.length) statements.push(alter(`DROP (${diff.dropped.map((c) => q(c.name)).join(', ')})`));
+    for (const change of diff.changed) {
+        if (change.renamed) statements.push(alter(`RENAME COLUMN ${q(change.before.name)} TO ${q(change.draft.name.trim())}`));
+    }
+    for (const key of diff.addedKeys) statements.push(alter(`ADD ${foreignKeyClause(ctx, key)}`));
+    for (const index of diff.addedIndexes) statements.push(createIndex(ctx, table, index));
+    if (diff.renamedTo) statements.push(alter(`RENAME TO ${q(diff.renamedTo)}`));
+    const notes = goneWith(diff);
+    if (statements.length > 1) notes.push('Oracle saves each of these as it runs. If one fails, the ones before it stay.');
+    return { statements, notes, checkForeignKeys: false };
 }
 
 /** What SQLite's ADD COLUMN cannot do, so a new column needs the table rebuilt. */

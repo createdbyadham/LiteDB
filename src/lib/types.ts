@@ -1,4 +1,7 @@
-// Shared database types used by both SQLite and PostgreSQL services.
+// Shared database types used by every engine's client.
+
+import { quoteName } from './sqlDialect';
+import type { SqlDialect } from './schemaTypes';
 
 export interface TableInfo {
     /**
@@ -152,31 +155,42 @@ export function assertIdent(name: string, kind: IdentKind = 'identifier'): strin
 }
 
 /**
- * `Order Details` → `"Order Details"`, `a"b` → `"a""b"`. MySQL quotes
- * names with backticks (double quotes are strings there unless ANSI_QUOTES is
- * on), so pass the dialect wherever the SQL may run on MySQL.
+ * `Order Details` → `"Order Details"`, `a"b` → `"a""b"`. MySQL quotes names
+ * with backticks and SQL Server with brackets, so pass the dialect wherever
+ * the SQL may run on either.
  */
-export function quoteIdent(name: string, kind: IdentKind = 'identifier', dialect?: 'sqlite' | 'postgres' | 'mysql'): string {
-    assertIdent(name, kind);
-    if (dialect === 'mysql') return `\`${name.replace(/`/g, '``')}\``;
-    return `"${name.replace(/"/g, '""')}"`;
+export function quoteIdent(name: string, kind: IdentKind = 'identifier', dialect: SqlDialect = 'sqlite'): string {
+    return quoteName(assertIdent(name, kind), dialect);
 }
 
 /** A table the AI features know (schemaTypes.ts), as a statement names it. */
-export function tableSql(table: { name: string; sqlName?: string }, dialect: 'sqlite' | 'postgres' | 'mysql'): string {
+export function tableSql(table: { name: string; sqlName?: string }, dialect: SqlDialect): string {
     return table.sqlName ?? quoteIdent(table.name, 'table', dialect);
 }
 
 /**
+ * Names that need quotes to be names at all: words the engine keeps for
+ * itself that people do call a table or column. Not the full lists, which
+ * run to hundreds; a completion for one left out is quoted by hand.
+ */
+const RESERVED: Partial<Record<SqlDialect, Set<string>>> = {
+    mssql: new Set('add all alter and any as asc authorization backup begin between break browse bulk by cascade case check checkpoint close clustered coalesce collate column commit compute constraint contains continue convert create cross current cursor database dbcc declare default delete deny desc disk distinct distributed double drop dump else end errlvl escape except exec execute exists exit external fetch file fillfactor for foreign from full function goto grant group having holdlock identity if in index inner insert intersect into is join key kill left like lineno load merge national nocheck nonclustered not null nullif of off offsets on open option or order outer over percent pivot plan precision primary print proc procedure public raiserror read readtext reconfigure references replication restore restrict return revert revoke right rollback rowcount rowguidcol rule save schema select session_user set setuser shutdown some statistics system_user table tablesample textsize then to top tran transaction trigger truncate try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor when where while with within writetext'.split(' ')),
+    oracle: new Set('access add all alter and any as asc audit between by char check cluster column comment compress connect create current date decimal default delete desc distinct drop else exclusive exists file float for from grant group having identified immediate in increment index initial insert integer intersect into is level like lock long maxextents minus mlslabel mode modify noaudit nocompress not nowait null number of offline on online option or order pctfree prior public raw rename resource revoke row rowid rownum rows select session set share size smallint start successful synonym sysdate table then to trigger uid union unique update user validate values varchar varchar2 view whenever where with'.split(' ')),
+};
+
+/**
  * A name as an editor completion inserts it: bare when the database reads it
  * back unchanged, quoted otherwise. Postgres folds unquoted names to lower
- * case, so `createdAt` goes in as `"createdAt"`; SQLite does not, so
- * `Suppliers` goes in as written. Spaces and other characters always quote.
+ * case, so `createdAt` goes in as `"createdAt"`; Oracle folds them to upper
+ * case, so `ORDERS` goes in as `orders` and `Orders` as `"Orders"`. SQLite
+ * does not fold, so `Suppliers` goes in as written. Spaces and other
+ * characters always quote.
  */
-export function completionName(name: string, dialect: 'sqlite' | 'postgres' | 'mysql'): string {
+export function completionName(name: string, dialect: SqlDialect): string {
+    if (RESERVED[dialect]?.has(name.toLowerCase())) return quoteName(name, dialect);
+    if (dialect === 'oracle') return /^[A-Z][A-Z0-9_$#]*$/.test(name) ? name.toLowerCase() : quoteName(name, dialect);
     const plain = dialect === 'postgres' ? /^[a-z_][a-z0-9_]*$/ : /^[a-z_][a-z0-9_]*$/i;
-    if (plain.test(name)) return name;
-    return dialect === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : `"${name.replace(/"/g, '""')}"`;
+    return plain.test(name) ? name : quoteName(name, dialect);
 }
 
 /** A SQL string literal: `it's` → `'it''s'`. */

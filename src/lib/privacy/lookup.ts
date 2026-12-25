@@ -19,6 +19,7 @@
 
 import { quoteIdent, tableSql } from '../types';
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
+import { castToText, firstRows, textLiteral } from '../sqlDialect';
 import { columnKind, concealed, type ColumnLevel } from './columns';
 import type { Detection, SensitiveKind } from './detect';
 
@@ -261,6 +262,7 @@ interface Column {
     /** The table as SQL names it, when that is more than its name in quotes (TableSchema.sqlName). */
     sqlName?: string;
     name: string;
+    type?: string;
     kind: SensitiveKind;
 }
 
@@ -276,14 +278,19 @@ export function privateColumns(schema: DatabaseSchema, levelOf: LookupOptions['l
             if (BY_SHAPE.has(kind)) continue;
             // SQLite allows a column with no type at all.
             if (column.type && !TEXTUAL.test(column.type)) continue;
-            out.push({ table: table.name, sqlName: table.sqlName, name: column.name, kind });
+            out.push({ table: table.name, sqlName: table.sqlName, name: column.name, type: column.type, kind });
         }
     }
     return out;
 }
 
-const literal = (text: string, dialect: SqlDialect) =>
-    `'${(dialect === 'mysql' ? text.replace(/\\/g, '\\\\') : text).replace(/'/g, "''")}'`;
+const literal = textLiteral;
+
+/** A column of text as text. Oracle's need no cast, and one would lose what the database's character set has no letter for. */
+const textOf = (column: string, dialect: SqlDialect) => {
+    const name = quoteIdent(column, 'column', dialect);
+    return dialect === 'oracle' ? name : castToText(name, dialect);
+};
 
 /**
  * How a key may look after the database's own lower(). SQLite's only knows
@@ -297,7 +304,8 @@ function spellings(key: string): string[] {
 
 /** Values of one column that are one of `whole`, or hold one of `parts` as a word. */
 export function lookupSql(column: Column, whole: string[], parts: string[], dialect: SqlDialect): string {
-    const text = `CAST(${quoteIdent(column.name, 'column', dialect)} AS ${dialect === 'mysql' ? 'CHAR' : 'TEXT'})`;
+    // A CLOB can be neither listed once each nor compared with a list.
+    const text = dialect === 'oracle' && /CLOB/i.test(column.type ?? '') ? `DBMS_LOB.SUBSTR(${textOf(column.name, dialect)}, 1000, 1)` : textOf(column.name, dialect);
     const value = `LOWER(${text})`;
     // SQLite's LIKE ignores case by itself; a LOWER for every pattern and row made a large table twice as slow.
     const like = dialect === 'sqlite' ? text : value;
@@ -305,18 +313,18 @@ export function lookupSql(column: Column, whole: string[], parts: string[], dial
     const all = [...new Set([...whole, ...parts].flatMap(spellings))];
     tests.push(`${value} IN (${all.map((k) => literal(k, dialect)).join(', ')})`);
     for (const part of parts.flatMap(spellings)) {
-        // % and _ would match anything. Neither belongs in a name.
-        if (/[%_\\]/.test(part)) continue;
+        // % and _ would match anything, and SQL Server reads [ as a set of letters. None belongs in a name.
+        if (/[%_\\[]/.test(part)) continue;
         tests.push(...[`${part} %`, `% ${part}`, `% ${part} %`].map((p) => `${like} LIKE ${literal(p, dialect)}`));
     }
-    return `SELECT DISTINCT ${text} FROM ${from(column, dialect)} WHERE ${tests.join(' OR ')} LIMIT ${ROWS}`;
+    return firstRows({ distinct: true, columns: text, from: `FROM ${from(column, dialect)} WHERE ${tests.join(' OR ')}` }, ROWS, dialect);
 }
 
 /** A row for each person called that, up to two: more than one is worth knowing, how many is not. */
 export function personSql(table: Pick<Column, 'table' | 'sqlName'>, columns: [string, string], names: [string, string], dialect: SqlDialect): string {
     const is = (column: string, key: string) =>
-        `LOWER(CAST(${quoteIdent(column, 'column', dialect)} AS ${dialect === 'mysql' ? 'CHAR' : 'TEXT'})) IN (${spellings(key).map((k) => literal(k, dialect)).join(', ')})`;
-    return `SELECT 1 FROM ${from(table, dialect)} WHERE ${is(columns[0], names[0])} AND ${is(columns[1], names[1])} LIMIT 2`;
+        `LOWER(${textOf(column, dialect)}) IN (${spellings(key).map((k) => literal(k, dialect)).join(', ')})`;
+    return firstRows({ columns: '1', from: `FROM ${from(table, dialect)} WHERE ${is(columns[0], names[0])} AND ${is(columns[1], names[1])}` }, 2, dialect);
 }
 
 /** A question waits for the time allowed and no longer, even when the database is slow to stop a query. */

@@ -21,8 +21,9 @@ import { canPreviewExactly } from './sqlPolicy';
 import { canValidate } from './sqlValidator';
 import { guardReadOnly } from './sqlGuard';
 import type { SqlDialect } from './schemaTypes';
-import { tokenize } from './sqlTokenizer';
+import { tokenize, type SqlToken } from './sqlTokenizer';
 import { ROW_PROBE_LIMIT } from './schemaSamples';
+import { countUpTo } from './sqlDialect';
 
 /** Rows come back as arrays from SQLite and as objects from Postgres. */
 export type PreviewRunner = (
@@ -91,15 +92,31 @@ export function insertedRows(sql: string, dialect?: SqlDialect): number | null {
 /** Words that make an INSERT add fewer rows than it lists, or change some that are there. */
 const NOT_ALL_ADDED = new Set(['CONFLICT', 'DUPLICATE', 'IGNORE', 'REPLACE', 'OVERRIDING']);
 
+/**
+ * SQL Server wants a name for every column of a query in FROM, and `SELECT 1, 2`
+ * has none. The INSERT's own column list says how many there are.
+ */
+function derivedColumns(sql: string, head: SqlToken[]): string {
+    const open = head.findIndex((t) => t.kind === 'punct' && t.value === '(');
+    const close = head.findIndex((t, i) => i > open && t.kind === 'punct' && t.value === ')');
+    if (open < 0 || close < 0) return '';
+    const names = tokenize(sql.slice(head[open].end, head[close].start), 'mssql').filter((t) => t.kind !== 'punct').length;
+    return ` (${Array.from({ length: names }, (_, i) => `c${i + 1}`).join(', ')})`;
+}
+
 /** Counts the rows of an `INSERT ... SELECT` by its SELECT; null for any other INSERT. */
 function buildInsertCountQuery({ sql, dialect }: StatementClassification): string | null {
     const top = tokenize(sql, dialect).filter((t) => t.depth === 0);
     const word = (...values: string[]) => top.findIndex((t) => t.kind === 'word' && values.includes(t.value));
     const [from, into, end] = [word('SELECT', 'WITH'), word('INTO'), word('RETURNING')];
-    if (from < 0 || into < 0 || from < into || word('VALUES') >= 0) return null;
+    // T-SQL may leave INTO out, and TOP adds fewer than its SELECT gives.
+    const target = into >= 0 ? into : dialect === 'mssql' ? word('INSERT') : -1;
+    if (from < 0 || target < 0 || from < target || word('VALUES') >= 0) return null;
+    if (dialect === 'mssql' && top[word('INSERT') + 1]?.value === 'TOP') return null;
     const source = sql.slice(top[from].start, end > from ? top[end].start : undefined).replace(/[\s;]+$/, '');
     // On its own line: a comment at its end must not swallow the bracket.
-    return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows`;
+    if (dialect === 'oracle') return `SELECT COUNT(*) FROM (\n${source}\n) litedb_rows`;
+    return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows${dialect === 'mssql' ? derivedColumns(sql, top.slice(target, from)) : ''}`;
 }
 
 /** The INSERT adds exactly the rows it gives: no upsert, no skipped duplicates. */
@@ -117,6 +134,7 @@ const addsAll = ({ sql, dialect }: StatementClassification): boolean =>
  */
 export function buildTableCountQuery(statement: StatementClassification): string | null {
     if (!statement.table) return null;
+    if (statement.dialect === 'mssql' || statement.dialect === 'oracle') return countUpTo(statement.table, ROW_PROBE_LIMIT, statement.dialect);
     return `SELECT COUNT(*) FROM (SELECT 1 FROM ${statement.table} LIMIT ${ROW_PROBE_LIMIT}) sub`;
 }
 
@@ -127,7 +145,8 @@ export function buildTableCountQuery(statement: StatementClassification): string
  * the one thing this must not do is add it for better numbers.
  */
 export function buildExplainQuery(sql: string, dialect: SqlDialect): string {
-    if (dialect === 'mysql') return `EXPLAIN ${sql}`;
+    // T-SQL has no EXPLAIN and Oracle's writes to a table: the drivers take this for the plan alone (src-tauri/src/db).
+    if (dialect !== 'postgres' && dialect !== 'sqlite') return `EXPLAIN ${sql}`;
     return dialect === 'postgres'
         ? `EXPLAIN (FORMAT JSON) ${sql}`
         : `EXPLAIN QUERY PLAN ${sql}`;
@@ -169,6 +188,55 @@ export function readMySqlPlan(rows: unknown[][] | Record<string, unknown>[] | nu
         .map((l) => `${l.table ?? '(no table)'}: ${l.type ?? 'no access'}${l.key ? `, index ${l.key}` : ''}${l.rows == null ? '' : `, about ${l.rows} rows`}`)
         .join('\n');
     return { rows: toCount(lines[0].rows ?? undefined), text };
+}
+
+type Rows = unknown[][] | Record<string, unknown>[] | null;
+
+/**
+ * SQL Server's plan, which is XML: one line per operator, indented by depth.
+ * Read by its tags, since the MCP server and the self-tests have no DOM.
+ */
+export function readMsSqlPlan(rows: Rows): { rows: number | null; text: string | null } {
+    const xml = firstCell(rows);
+    if (typeof xml !== 'string') return { rows: null, text: null };
+    const decode = (text: string) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    const attribute = (tag: string, name: string) => {
+        const value = new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1];
+        return value === undefined ? undefined : decode(value);
+    };
+    const lines: { depth: number; what: string; on: string; rows: number | null }[] = [];
+    const open: number[] = [];
+    let first: number | null = null;
+    for (const [tag, closing, name] of xml.matchAll(/<(\/?)(RelOp|Object)\b[^>]*>/g)) {
+        if (name === 'RelOp' && closing) open.pop();
+        else if (name === 'RelOp') {
+            const estimate = toCount(attribute(tag, 'EstimateRows'));
+            const count = estimate === null ? null : Math.round(estimate);
+            if (first === null) first = count;
+            lines.push({ depth: open.length, what: attribute(tag, 'PhysicalOp') ?? 'Operator', on: '', rows: count });
+            if (!tag.endsWith('/>')) open.push(lines.length - 1);
+        } else if (!closing && open.length) {
+            const line = lines[open[open.length - 1]];
+            const table = attribute(tag, 'Table');
+            const index = attribute(tag, 'Index');
+            if (table && !line.on) line.on = ` on ${table}${index ? `, index ${index}` : ''}`;
+        }
+    }
+    const text = lines.map((l) => `${'  '.repeat(l.depth)}${l.what}${l.on}${l.rows === null ? '' : ` (rows=${l.rows})`}`).join('\n');
+    return { rows: first, text: text || null };
+}
+
+/** Oracle's plan, which is a table in text. Its first line is the whole statement, with the rows it expects. */
+export function readOraclePlan(rows: Rows): { rows: number | null; text: string | null } {
+    if (!rows || rows.length === 0) return { rows: null, text: null };
+    const lines = rows.map((row) => String((Array.isArray(row) ? row[0] : Object.values(row)[0]) ?? ''));
+    const cells = (line: string) => line.split('|').map((c) => c.trim());
+    const header = lines.find((l) => /\|\s*Id\s*\|/.test(l));
+    const at = header ? cells(header).indexOf('Rows') : -1;
+    const whole = lines.find((l) => /^\|\*?\s*0\s*\|/.test(l));
+    const count = at >= 0 && whole ? /^(\d+)([KMGT]?)$/.exec(cells(whole)[at] ?? '') : null;
+    const units: Record<string, number> = { '': 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12 };
+    return { rows: count ? Number(count[1]) * units[count[2]] : null, text: lines.join('\n').trim() || null };
 }
 
 interface PlanNode {
@@ -268,7 +336,7 @@ export async function previewStatement(
     const safeRun = async (
         sql: string,
     ): Promise<unknown[][] | Record<string, unknown>[] | null> => {
-        const verdict = guardReadOnly(sql);
+        const verdict = guardReadOnly(sql, dialect);
         // Refusing our own generated query means the statement was shaped in a
         // way this file did not anticipate. Reporting that is correct; running
         // it anyway is not.
@@ -327,6 +395,10 @@ export async function previewStatement(
             estimate.plan = text;
         } else if (dialect === 'mysql') {
             const { rows: planRows, text } = readMySqlPlan(rows);
+            estimate.estimatedRows = planRows;
+            estimate.plan = text;
+        } else if (dialect === 'mssql' || dialect === 'oracle') {
+            const { rows: planRows, text } = dialect === 'mssql' ? readMsSqlPlan(rows) : readOraclePlan(rows);
             estimate.estimatedRows = planRows;
             estimate.plan = text;
         } else {

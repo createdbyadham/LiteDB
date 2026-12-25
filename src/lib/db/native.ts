@@ -1,6 +1,6 @@
 // The Tauri commands that reach the database (src-tauri/src/db).
 //
-// Everything that talks to SQLite or Postgres goes through `dbRun`. Results
+// Everything that talks to a database goes through `dbRun`. Results
 // arrive as rows of arrays, objects keyed by column name lost one of two
 // columns that shared a name, which every join on `id` does.
 
@@ -21,7 +21,7 @@ export interface RunOptions {
     stopAtLimit?: boolean;
     /** Blobs whole rather than as a size. */
     fullBlobs?: boolean;
-    /** Postgres: run on the editor's own session, where BEGIN outlives the run. */
+    /** Servers: run on the editor's own session, where a transaction outlives the run. */
     session?: boolean;
     /** Change nothing whatever the SQL says. For agents' reads; see src-tauri/src/db. */
     readOnly?: boolean;
@@ -62,7 +62,7 @@ export interface RunResponse {
 
 export interface OpenInfo {
     id: string;
-    engine: 'sqlite' | 'postgres' | 'mysql' | 'mariadb';
+    engine: 'sqlite' | 'postgres' | 'mysql' | 'mariadb' | 'mssql' | 'oracle';
     serverVersion: string;
     readOnly: boolean;
     /** Where an agent should connect: the SSH tunnel's local end when there is one. */
@@ -166,6 +166,20 @@ export type MySqlConnectConfig = PgConnectConfig;
 
 export async function dbOpenMySql(id: string, config: MySqlConnectConfig): Promise<OpenInfo> {
     return invoke<OpenInfo>('db_open_mysql', { id, config });
+}
+
+/** SQL Server. A named instance is looked up on the server, and `port` is then not used. */
+export type MsSqlConnectConfig = PgConnectConfig & { instance?: string };
+
+export async function dbOpenMsSql(id: string, config: MsSqlConnectConfig): Promise<OpenInfo> {
+    return invoke<OpenInfo>('db_open_mssql', { id, config });
+}
+
+/** Oracle. `database` is the service name, or the SID when `sid` says so. */
+export type OracleConnectConfig = PgConnectConfig & { sid?: boolean; role?: 'sysdba' | 'sysoper' };
+
+export async function dbOpenOracle(id: string, config: OracleConnectConfig): Promise<OpenInfo> {
+    return invoke<OpenInfo>('db_open_oracle', { id, config });
 }
 
 export async function dbClose(id: string): Promise<void> {

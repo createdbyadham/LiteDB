@@ -11,6 +11,7 @@
 // a stand-in for it.
 
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
+import { textLiteral } from '../sqlDialect';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import { columnKind, concealed, type ColumnLevel } from './columns';
 import { withoutEveryday, type LookupResult, type Person } from './lookup';
@@ -151,12 +152,19 @@ export class MaskSession {
         if (!matches.length) return sql;
         const tokens = tokenize(sql, dialect);
         let out = sql;
+        /** A SQL Server string that now holds letters its plain strings lose, still to get its N. */
+        let widen: number | null = null;
+        const widened = () => {
+            if (widen !== null) out = `${out.slice(0, widen)}N${out.slice(widen)}`;
+            widen = null;
+        };
         for (const m of matches.reverse()) {
             const entry = this.lookup(m[1], m[2]);
             if (!entry) continue;
             const start = m.index ?? 0;
             const end = start + m[0].length;
             const token = tokens.find((t) => t.start <= start && start < t.end);
+            if (widen !== null && token?.start !== widen) widened();
             let value: string;
             if (token?.kind === 'string' && isQuoted(token.value)) {
                 const quote = token.value[0];
@@ -166,12 +174,15 @@ export class MaskSession {
             } else if (token?.kind === 'string') {
                 value = entry.plain; // dollar-quoted: nothing to escape
             } else if (token) {
-                value = entry.numeric ? entry.plain : `'${escapeIn(entry.plain, "'", dialect === 'mysql')}'`;
+                value = entry.numeric ? entry.plain : dialect === 'mssql' || dialect === 'oracle' ? textLiteral(entry.plain, dialect) : `'${escapeIn(entry.plain, "'", dialect === 'mysql')}'`;
             } else {
                 value = entry.plain.replace(/\*\//g, '* /').replace(/[\r\n]+/g, ' '); // a comment, and it stays one
             }
             out = out.slice(0, start) + value + out.slice(end);
+            // eslint-disable-next-line no-control-regex -- anything past ASCII.
+            if (dialect === 'mssql' && token?.kind === 'string' && token.value[0] === "'" && /[^\x00-\x7f]/.test(value) && !/N$/i.test(sql.slice(0, token.start))) widen = token.start;
         }
+        widened();
         return out;
     }
 

@@ -12,6 +12,7 @@ import { tauriService } from '@/lib/tauri';
 import { ReadOnlyConnectionError } from '@/lib/queryGate';
 import { mascot } from '@/lib/mascot';
 import { quoteIdent, type ColumnInfo } from '@/lib/types';
+import { nameToCreate } from '@/lib/db/structure';
 import { DELIMITERS, detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor, type Delimiter, type InferredType } from '@/lib/db/csv';
 import { fileName } from '@/lib/db/savedConnections';
 import { auditGridWrite } from '@/lib/db/audit';
@@ -107,13 +108,20 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
   const cellValue = (text: string | undefined, type?: InferredType): unknown => {
     const value = text ?? '';
     if (emptyAsNull && value === '') return null;
-    // SQLite has no boolean, and MySQL's BOOLEAN is TINYINT(1): store 1 and 0.
+    // Postgres's is the only boolean the import makes: the others get a number, so store 1 and 0.
     if (type === 'boolean' && conn.dialect !== 'postgres') {
       const t = value.trim().toLowerCase();
       if (['true', 't', 'yes', 'y', '1'].includes(t)) return 1;
       if (['false', 'f', 'no', 'n', '0'].includes(t)) return 0;
     }
     return value;
+  };
+
+  /** The type a new table's column gets, with room for its longest value. */
+  const columnType = (i: number): string => {
+    const type = types[i] ?? 'text';
+    const encoder = type === 'text' && (conn.dialect === 'mssql' || conn.dialect === 'oracle') ? new TextEncoder() : null;
+    return sqlTypeFor(type, conn.dialect, encoder ? body.reduce((most, r) => Math.max(most, encoder.encode(r[i] ?? '').length), 0) : 0);
   };
 
   const mappedColumns = Object.entries(mapping).filter(([, csv]) => csv !== SKIP);
@@ -130,13 +138,14 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
       let columns: string[];
       let rows: unknown[][];
       if (target === 'new') {
-        tableName = newName.trim();
+        tableName = nameToCreate(newName.trim(), conn.dialect);
+        const names = header.map((name) => nameToCreate(name, conn.dialect));
         if (!tableName) throw new Error('Name the new table.');
         if (conn.tables.some((t) => t.name.toLowerCase() === tableName.toLowerCase())) {
           throw new Error(`${tableName} already exists. Pick another name, or import into it.`);
         }
         const createUndo = new UndoCollector(conn);
-        const created = await conn.client.createTable(tableName, header.map((name, i) => ({ name, type: sqlTypeFor(types[i] ?? 'text', conn.dialect) })), createUndo);
+        const created = await conn.client.createTable(tableName, names.map((name, i) => ({ name, type: columnType(i) })), createUndo);
         // An entry of its own: it changed no rows, and the table stays if the rows then fail.
         logCreate = async () => {
           logCreate = null;
@@ -147,7 +156,7 @@ export function ImportDialog({ open, onOpenChange, conn, initialTable, onImporte
         // An import too large for an Undo of its own is dropped with the table.
         if (conn.dialect === 'sqlite' || body.length <= UNDO_MAX_ROWS) await logCreate();
         await refreshConnectionTables(conn.id);
-        columns = header;
+        columns = names;
         rows = body.map((r) => header.map((_, i) => cellValue(r[i], types[i])));
       } else {
         if (!tableName) throw new Error('Choose a table.');

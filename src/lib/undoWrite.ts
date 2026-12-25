@@ -164,7 +164,7 @@ export function parseUndo(text: string): UndoRecord | null {
     const r = raw as Record<string, unknown>;
     if (r.version !== UNDO_VERSION || typeof r.id !== 'string' || typeof r.table !== 'string') return null;
     if (!['delete', 'update', 'insert', 'create', 'drop', 'change'].includes(r.kind as string)) return null;
-    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres' && r.dialect !== 'mysql') return null;
+    if (!['sqlite', 'postgres', 'mysql', 'mssql', 'oracle'].includes(r.dialect as string)) return null;
     if (!Array.isArray(r.key) || !Array.isArray(r.columns) || !Array.isArray(r.rows)) return null;
     return raw as UndoRecord;
 }
@@ -261,6 +261,8 @@ export interface UndoPlan {
     applied?: Change;
     counts?: { table: string; back: number; reset: number; out: number }[];
     statements: string[];
+    /** Run once the rest is over, whether it worked or not. */
+    after?: string[];
     /** Rows that will be put back (an estimate for INSERT); 1 for a CREATE or DROP. */
     restore: number;
     /** Rows left alone because they changed after the write. */
@@ -446,11 +448,11 @@ export interface UndoStep {
  */
 export function undoSteps(record: UndoRecord, plan: UndoPlan): { steps: UndoStep[]; cleanup: string | null } {
     if (plan.statements.length === 0) return { steps: [], cleanup: null };
-    if (record.kind === 'change' && record.dialect === 'mysql' && record.change?.schema) {
+    if (record.kind === 'change' && (record.dialect === 'oracle' || (record.dialect === 'mysql' && record.change?.schema))) {
         // DDL commits by itself, so one at a time; the rows between go in together.
         const steps: UndoStep[] = [];
         for (const sql of plan.statements) {
-            const transaction = /^(INSERT|UPDATE|DELETE)\b/.test(sql);
+            const transaction = /^(INSERT|UPDATE|DELETE|DECLARE)\b/.test(sql);
             const last = steps[steps.length - 1];
             if (transaction && last?.transaction) last.statements.push(sql);
             else steps.push({ statements: [sql], transaction });

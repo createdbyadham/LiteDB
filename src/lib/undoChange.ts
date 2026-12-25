@@ -9,7 +9,9 @@
 // Free of Node, browser and Tauri imports: the server, the app and the
 // self-tests share it.
 
+import { longOracleLiteral, withBytesHint } from './db/sqlLiteral';
 import type { SqlDialect } from './schemaTypes';
+import { quoteName, textLiteral } from './sqlDialect';
 
 /** A row: one SQL literal per column. */
 export type Row = string[];
@@ -31,8 +33,10 @@ export interface TableShape {
     children: { table: string; columns: string[]; refs: string[] }[];
     /** Foreign keys to itself. MySQL checks them row by row, so there rows have an order. */
     self: { columns: string[]; refs: string[] }[];
-    /** Postgres: GENERATED ALWAYS AS IDENTITY, which an INSERT has to override. */
+    /** A column that counts by itself and takes no other value unless told to: GENERATED ALWAYS, or SQL Server's IDENTITY. */
     identity?: boolean;
+    /** Which one, where the way around it names it (SQL Server, Oracle). */
+    identityColumn?: string;
 }
 
 export interface TableChange extends TableShape {
@@ -62,8 +66,7 @@ export interface Change {
     partial?: string;
 }
 
-export const quoteName = (name: string, dialect: SqlDialect): string =>
-    dialect === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : `"${name.replace(/"/g, '""')}"`;
+export { quoteName };
 
 const CHUNK = 200;
 const SEP = '\u0000';
@@ -122,19 +125,60 @@ function chunks<T>(items: T[]): T[][] {
 /** `columns` IN these values. Each value is already a literal. */
 export function inList(columns: string[], values: string[][], dialect: SqlDialect): string {
     const names = columns.map((c) => (dialect === 'sqlite' && c === 'rowid' ? c : quoteName(c, dialect)));
+    // Before 23, Oracle takes a thousand values in a list.
+    if (dialect === 'oracle' && values.length > 1000) {
+        const parts: string[] = [];
+        for (let i = 0; i < values.length; i += 1000) parts.push(inList(columns, values.slice(i, i + 1000), dialect));
+        return `(${parts.join(' OR ')})`;
+    }
+    // SQL Server compares one value at a time.
+    if (dialect === 'mssql' && columns.length > 1) return `(${values.map((v) => `(${names.map((n, i) => `${n} = ${v[i]}`).join(' AND ')})`).join(' OR ')})`;
     if (columns.length === 1) return `${names[0]} IN (${values.map((v) => v[0]).join(', ')})`;
     const tuples = values.map((v) => `(${v.join(', ')})`).join(', ');
     // Row values: SQLite wants VALUES, where Postgres would call the literals text.
     return `(${names.join(', ')}) IN (${dialect === 'sqlite' ? `VALUES ${tuples}` : tuples})`;
 }
 
-const wholeRow = (t: TableShape, row: Row) =>
-    t.exprs.map((e, i) => `${e} = ${textLiteral(row[i], t)}`).join(' AND ');
+const wholeRow = (t: TableShape, row: Row, dialect: SqlDialect) =>
+    t.exprs
+        .map((e, i) => {
+            const text = asText(row[i], dialect);
+            // `=` takes no CLOB.
+            return dialect === 'oracle' && e.includes('TO_CLOB(') ? `DBMS_LOB.COMPARE(${e}, ${text}) = 0` : `${e} = ${text}`;
+        })
+        .join(' AND ');
 
 /** A literal as the text it is, to compare with what its expression returns. */
-function textLiteral(literal: string, t: TableShape): string {
-    const mysql = t.name.startsWith('`');
-    return `'${(mysql ? literal.replace(/\\/g, '\\\\') : literal).replace(/'/g, "''")}'`;
+function asText(literal: string, dialect: SqlDialect): string {
+    if (dialect === 'mssql' || dialect === 'oracle') return textLiteral(literal, dialect);
+    return `'${(dialect === 'mysql' ? literal.replace(/\\/g, '\\\\') : literal).replace(/'/g, "''")}'`;
+}
+
+/**
+ * A value as it goes into a write. The database spells it as one literal,
+ * which two of them do not always take back: SQL Server joins a line that ends
+ * in a backslash to the next, and Oracle's literals have a length.
+ */
+export function written(literal: string, dialect: SqlDialect): string {
+    if (dialect === 'oracle') return longOracleLiteral(literal);
+    if (dialect === 'mssql' && /^N'/.test(literal) && /\\[\r\n]/.test(literal)) return textLiteral(literal.slice(2, -1).replace(/''/g, "'"), 'mssql');
+    return literal;
+}
+
+/** The INSERTs that make `rows`. */
+export function insertRows(t: Pick<TableShape, 'name' | 'identity'>, columns: string[], rows: Row[], dialect: SqlDialect): string[] {
+    const names = columns.map((c) => (dialect === 'sqlite' && c === 'rowid' ? c : quoteName(c, dialect))).join(', ');
+    const into = `INSERT INTO ${t.name} (${names})${dialect === 'postgres' && t.identity ? ' OVERRIDING SYSTEM VALUE' : ''}`;
+    return chunks(rows).flatMap((part) => {
+        const values = part.map((r) => r.map((v) => written(v, dialect)).join(', '));
+        if (dialect === 'oracle') {
+            // Before 23, VALUES takes one row. A long value has another type than a short one, so such rows go in one by one.
+            if (part.length === 1 || part.some((r) => r.some((v) => written(v, dialect) !== v))) return values.map((v) => withBytesHint(`${into} VALUES (${v})`));
+            return [`${into} ${values.map((v) => `SELECT ${v} FROM dual`).join(' UNION ALL ')}`];
+        }
+        const insert = `${into} VALUES ${values.map((v) => `(${v})`).join(', ')}`;
+        return [dialect === 'mssql' && t.identity ? `SET IDENTITY_INSERT ${t.name} ON; ${insert}; SET IDENTITY_INSERT ${t.name} OFF` : insert];
+    });
 }
 
 export interface StateQuery {
@@ -153,7 +197,7 @@ export function stateQueries(change: Change, dialect: SqlDialect): StateQuery[] 
     change.tables.forEach((t, table) => {
         const rows = [...t.added, ...t.removed, ...t.changed.map((c) => c.after)];
         if (t.key.length === 0) {
-            for (const row of rows) out.push({ sql: `SELECT ${t.exprs.join(', ')} FROM ${t.name} WHERE ${wholeRow(t, row)}`, table, kind: 'rows', index: 0 });
+            for (const row of rows) out.push({ sql: `SELECT ${t.exprs.join(', ')} FROM ${t.name} WHERE ${wholeRow(t, row, dialect)}`, table, kind: 'rows', index: 0 });
             return;
         }
         for (const part of chunks(rows)) {
@@ -181,6 +225,8 @@ export interface ChangePlan {
     statements: string[];
     restore: number;
     skipped: number;
+    /** Run once the rest is over, whether it worked or not. */
+    after?: string[];
     /** Rows put back, changed back and taken out, for the dialog. */
     counts: { table: string; back: number; reset: number; out: number }[];
     reason?: string;
@@ -301,17 +347,20 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
     const live = applied.filter((t) => !isEmpty(t));
     const order = parentsFirst(live);
 
-    const muted = dialect === 'mysql' ? [] : live.filter((t) => t.triggers.length > 0);
+    // MySQL cannot switch its triggers off, and Oracle not without ending the transaction.
+    const triggersRun = dialect === 'mysql' || dialect === 'oracle';
+    const muted = triggersRun ? [] : live.filter((t) => t.triggers.length > 0);
     if (dialect === 'sqlite' && live.length) statements.push('PRAGMA defer_foreign_keys = ON');
     for (const t of muted) {
         if (dialect === 'postgres') statements.push(`ALTER TABLE ${t.name} DISABLE TRIGGER USER`);
+        else if (dialect === 'mssql') statements.push(`ALTER TABLE ${t.name} DISABLE TRIGGER ${t.triggers.map((x) => quoteName(x.name, dialect)).join(', ')}`);
         else for (const trigger of t.triggers) statements.push(`DROP TRIGGER ${quoteName(trigger.name, dialect)}`);
     }
 
     const where = (t: TableChange, row: Row) =>
-        t.key.length ? t.key.map((k) => `${ident(k)} = ${row[t.columns.indexOf(k)]}`).join(' AND ') : wholeRow(t, row);
+        t.key.length ? t.key.map((k) => `${ident(k)} = ${row[t.columns.indexOf(k)]}`).join(' AND ') : wholeRow(t, row, dialect);
     const set = (t: TableChange, from: Row, to: Row) =>
-        t.columns.flatMap((c, i) => (from[i] === to[i] ? [] : [`${ident(c)} = ${to[i]}`])).join(', ');
+        t.columns.flatMap((c, i) => (from[i] === to[i] ? [] : [`${ident(c)} = ${written(to[i], dialect)}`])).join(', ');
 
     // A row whose key was changed: changed back as one row, so that what
     // refers to it follows rather than being orphaned or deleted.
@@ -320,6 +369,8 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         const pairs = { added: new Set<Row>(), removed: new Set<Row>() };
         moved.set(t, pairs);
         if (!t.key.length || !t.added.length || t.added.length > CHUNK) continue;
+        // Its own number is the one thing about a row that never changes there.
+        if (t.identityColumn && t.key.includes(t.identityColumn)) continue;
         const rest = (row: Row) => row.filter((_, i) => !t.key.includes(t.columns[i])).join(SEP);
         for (const gone of t.removed) {
             const same = t.added.filter((a) => rest(a) === rest(gone));
@@ -328,7 +379,7 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
             if (same.length !== 1 || twins.length !== 1) continue;
             pairs.added.add(same[0]);
             pairs.removed.add(gone);
-            statements.push(`UPDATE ${t.name} SET ${set(t, same[0], gone)} WHERE ${where(t, same[0])}`);
+            statements.push(withBytesHint(`UPDATE ${t.name} SET ${set(t, same[0], gone)} WHERE ${where(t, same[0])}`));
         }
     }
 
@@ -342,34 +393,49 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
             }
         } else {
             for (const row of rows) {
-                statements.push(
-                    dialect === 'mysql'
-                        ? `DELETE FROM ${t.name} WHERE ${wholeRow(t, row)} LIMIT 1`
-                        : `DELETE FROM ${t.name} WHERE ctid = (SELECT ctid FROM ${t.name} WHERE ${wholeRow(t, row)} LIMIT 1)`,
-                );
+                const whole = wholeRow(t, row, dialect);
+                if (dialect === 'mssql') statements.push(`DELETE TOP (1) FROM ${t.name} WHERE ${whole}`);
+                else if (dialect === 'oracle') statements.push(`DELETE FROM ${t.name} WHERE ${whole} AND ROWNUM = 1`);
+                else statements.push(dialect === 'mysql' ? `DELETE FROM ${t.name} WHERE ${whole} LIMIT 1` : `DELETE FROM ${t.name} WHERE ctid = (SELECT ctid FROM ${t.name} WHERE ${whole} LIMIT 1)`);
             }
         }
     }
+    const after: string[] = [];
     for (const t of order) {
         const rows = rowsInOrder(t, t.removed.filter((r) => !moved.get(t)?.removed.has(r)));
-        const override = dialect === 'postgres' && t.identity ? ' OVERRIDING SYSTEM VALUE' : '';
+        if (rows.length && dialect === 'oracle' && t.identityColumn) {
+            // The one way to give such a column a number: for a moment it is one that may also be given.
+            const modify = (when: string) => `ALTER TABLE ${t.name} MODIFY ${ident(t.identityColumn ?? '')} GENERATED ${when} AS IDENTITY`;
+            statements.unshift(modify('BY DEFAULT'));
+            after.push(modify('ALWAYS'));
+        }
+        statements.push(...insertRows(t, t.columns, rows, dialect));
+        if (dialect !== 'oracle' || !t.triggers.length || !t.key.length) continue;
+        // A trigger that numbers new rows would give these another key than the one they had.
         for (const part of chunks(rows)) {
-            statements.push(`INSERT INTO ${t.name} (${t.columns.map(ident).join(', ')})${override} VALUES ${part.map((r) => `(${r.join(', ')})`).join(', ')}`);
+            statements.push(
+                `DECLARE n NUMBER; BEGIN SELECT COUNT(*) INTO n FROM ${t.name} WHERE ${inList(t.key, part.map((r) => t.key.map((k) => r[t.columns.indexOf(k)])), dialect)}; ` +
+                    `IF n <> ${part.length} THEN RAISE_APPLICATION_ERROR(-20000, ${textLiteral(`A trigger on ${t.name} gives the rows other keys than they had, so they cannot be put back.`, dialect)}); END IF; END`,
+            );
         }
     }
     for (const t of order) {
-        for (const c of t.changed) statements.push(`UPDATE ${t.name} SET ${set(t, c.after, c.before)} WHERE ${where(t, c.after)}`);
+        for (const c of t.changed) statements.push(withBytesHint(`UPDATE ${t.name} SET ${set(t, c.after, c.before)} WHERE ${where(t, c.after)}`));
     }
-    // MySQL cannot switch its triggers off: rows they changed on the way are
-    // set to what they were once more, now that nothing else is to come.
-    if (dialect === 'mysql' && live.some((t) => t.triggers.length)) {
+    // Where triggers ran: rows they changed on the way are set to what they
+    // were once more, now that nothing else is to come.
+    if (triggersRun && live.some((t) => t.triggers.length)) {
         for (const t of live.filter((x) => !x.triggers.length)) {
-            for (const c of t.changed) statements.push(`UPDATE ${t.name} SET ${t.columns.map((n, i) => `${ident(n)} = ${c.before[i]}`).join(', ')} WHERE ${where(t, c.after)}`);
+            for (const c of t.changed) {
+                const all = t.columns.flatMap((n, i) => (n === t.identityColumn ? [] : [`${ident(n)} = ${written(c.before[i], dialect)}`]));
+                statements.push(withBytesHint(`UPDATE ${t.name} SET ${all.join(', ')} WHERE ${where(t, c.after)}`));
+            }
         }
     }
 
     for (const t of muted) {
         if (dialect === 'postgres') statements.push(`ALTER TABLE ${t.name} ENABLE TRIGGER USER`);
+        else if (dialect === 'mssql') statements.push(`ALTER TABLE ${t.name} ENABLE TRIGGER ${t.triggers.map((x) => quoteName(x.name, dialect)).join(', ')}`);
         else for (const trigger of t.triggers) statements.push(trigger.sql);
     }
     const counts = live.map((t) => {
@@ -382,7 +448,7 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         if (skipped > 0) return refuse('Rows it touched have changed since, so undoing it would overwrite newer work.');
         statements.push(...schema.statements);
     }
-    return { statements: restore || schema ? statements : [], restore: restore + (schema ? 1 : 0), skipped, counts, applied: { tables: live, ...(schema ? { schema } : {}) } };
+    return { statements: restore || schema ? statements : [], restore: restore + (schema ? 1 : 0), skipped, counts, ...(after.length ? { after } : {}), applied: { tables: live, ...(schema ? { schema } : {}) } };
 }
 
 /** A guard's result as text. */

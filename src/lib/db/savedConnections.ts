@@ -8,7 +8,9 @@
 // made a decision that was not its to make.
 
 import { invoke } from '@tauri-apps/api/core';
+import type { SqlDialect } from '@/lib/schemaTypes';
 import type { SslMode } from './pgUrl';
+import type { ServerExtras } from './serverUrls';
 
 const STORAGE_KEY = 'savedConnections';
 const LEGACY_KEY = 'recentPgConnections';
@@ -38,13 +40,13 @@ export interface SavedSsh {
     privateKeyPath?: string;
 }
 
-export interface SavedConnection {
+export interface SavedConnection extends ServerExtras {
     id: string;
     name: string;
     color: string | null;
     /** Opens read-only by default, with a red title bar while it is on screen. */
     production: boolean;
-    kind: 'sqlite' | 'postgres' | 'mysql';
+    kind: SqlDialect;
     /** SQLite: the file. */
     path?: string;
     host?: string;
@@ -250,7 +252,9 @@ export function describeSaved(entry: SavedConnection): string {
     if (entry.kind === 'sqlite') return entry.path ?? '';
     const user = entry.username ? `${entry.username}@` : '';
     const via = entry.ssh?.host ? ` via ${entry.ssh.host}` : '';
-    return `${user}${entry.host}:${entry.port}/${entry.database}${via}`;
+    // An instance is found by its name, whatever port it has today.
+    const at = entry.instance ? `${entry.host}\\${entry.instance}` : `${entry.host}:${entry.port}`;
+    return `${user}${at}/${entry.database}${via}`;
 }
 
 export function fileName(path: string): string {

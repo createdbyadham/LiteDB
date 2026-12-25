@@ -26,7 +26,7 @@ import { tauriService } from '@/lib/tauri';
 import { csvRow, rowsToJson } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
 import { evaluateScript, type GateDecision } from '@/lib/sqlPolicy';
-import { previewImpact, type ImpactEstimate, type PreviewRunner } from '@/lib/impactPreview';
+import { previewImpact, readMsSqlPlan, type ImpactEstimate, type PreviewRunner } from '@/lib/impactPreview';
 import { activePolicy, auditableStatements, isYolo, recordDecision, ReadOnlyConnectionError } from '@/lib/queryGate';
 import { canValidate, validateScript } from '@/lib/sqlValidator';
 import { classifyStatement, losesData, type StatementClassification } from '@/lib/sqlClassifier';
@@ -44,6 +44,7 @@ import { shortcutLabel, useAppCommand } from '@/lib/commands';
 import { dbCancel, newQueryId, type RunError, type StatementResult } from '@/lib/db/native';
 import { setInTransaction, visibleTables, type OpenConnection } from '@/lib/db/connections';
 import { PgClient } from '@/lib/db/pgClient';
+import { SchemaClient } from '@/lib/db/schemaClient';
 import { MySqlClient } from '@/lib/db/mysqlClient';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import { useInlineSuggestionsSetting } from '@/hooks/useInlineSuggestionsSetting';
@@ -374,27 +375,32 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     };
   }, [client, conn.tables]);
 
-  // Servers with schemas: Postgres's, and MySQL's databases.
-  const pg = client instanceof PgClient || client instanceof MySqlClient ? client : null;
+  // Servers with schemas, or MySQL's databases.
+  const pg = client instanceof PgClient || client instanceof MySqlClient || client instanceof SchemaClient ? client : null;
   const defaultSchemaName = pg?.defaultSchema ?? '';
   const schema: SQLNamespace = useMemo(() => {
     // lang-sql inserts a completion object as its label, unquoted, so a column
     // that needs quotes (Postgres `createdAt`, SQLite `Unit Price`) says so.
     const completion = (c: { name: string; type: string }) => {
       const apply = completionName(c.name, dialect);
-      return { label: c.name, type: 'property', detail: c.type, ...(apply !== c.name ? { apply } : {}) };
+      return { label: written(c.name), type: 'property', detail: c.type, ...(apply !== written(c.name) ? { apply } : {}) };
+    };
+    // Found by what is typed before the dot, which in Oracle is small letters for a name kept in capitals.
+    const written = (name: string) => {
+      const plain = dialect === 'oracle' ? completionName(name, dialect) : name;
+      return plain.startsWith('"') ? name : plain;
     };
     if (!pg) {
       const ns: Record<string, ReturnType<typeof completion>[]> = {};
       for (const table of conn.tables) ns[table.name] = (columnsByTable.get(table.name) ?? []).map(completion);
       return ns;
     }
-    // Postgres: schema → table → columns, so `auth.` completes auth's tables.
+    // Schema → table → columns, so `auth.` completes auth's tables.
     const ns: Record<string, Record<string, ReturnType<typeof completion>[]>> = {};
     for (const table of conn.tables) {
-      const schemaName = table.schema ?? defaultSchemaName;
+      const schemaName = written(table.schema ?? defaultSchemaName);
       ns[schemaName] ??= {};
-      ns[schemaName][table.table ?? table.name] = (columnsByTable.get(table.name) ?? []).map(completion);
+      ns[schemaName][written(table.table ?? table.name)] = (columnsByTable.get(table.name) ?? []).map(completion);
     }
     return ns;
   }, [conn.tables, columnsByTable, pg, dialect, defaultSchemaName]);
@@ -999,11 +1005,13 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
         const body = sql.replace(/;\s*$/, '');
         const result = await client.query(dialect === 'sqlite' ? `EXPLAIN QUERY PLAN ${body}` : `EXPLAIN ${body}`, { readOnly: true });
         plan =
-          dialect === 'postgres'
+          dialect === 'postgres' || dialect === 'oracle'
             ? result.rows.map((r) => String(r[0] ?? '')).join('\n')
-            : dialect === 'mysql'
-              ? result.rows.map((r) => result.columns.map((c, i) => `${c}: ${r[i] ?? 'NULL'}`).join(', ')).join('\n')
-              : result.rows.map((r) => String(r[r.length - 1] ?? '')).join('\n');
+            : dialect === 'mssql'
+              ? readMsSqlPlan(result.rows).text
+              : dialect === 'mysql'
+                ? result.rows.map((r) => result.columns.map((c, i) => `${c}: ${r[i] ?? 'NULL'}`).join(', ')).join('\n')
+                : result.rows.map((r) => String(r[r.length - 1] ?? '')).join('\n');
       } catch {
         plan = null;
       }
@@ -1301,7 +1309,7 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
               }}
               dialect={dialect}
               schema={schema}
-              defaultSchema={pg?.defaultSchema ?? undefined}
+              defaultSchema={(dialect === 'oracle' ? completionName(defaultSchemaName, dialect) : defaultSchemaName) || undefined}
               catalog={catalog}
               placeholder={
                 tablesForPlaceholder

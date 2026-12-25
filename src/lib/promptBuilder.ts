@@ -5,6 +5,7 @@
 
 import { selectExemplars } from './fewShot';
 import type { DatabaseSchema, SqlDialect } from './schemaTypes';
+import { DIALECT_IN_PROMPT, DIALECT_NOTE, quoteName } from './sqlDialect';
 
 export interface ChatMessage {
     role: 'system' | 'user' | 'assistant';
@@ -31,7 +32,8 @@ const ANTI_SUBSTITUTION_RULES = `  <guidance>
 
 /** Identifier quote character for a dialect. */
 export function quoteCharFor(dialect: SqlDialect): string {
-    return dialect === 'postgres' ? '"' : '`';
+    if (dialect === 'mssql') return '[]';
+    return dialect === 'postgres' || dialect === 'oracle' ? '"' : '`';
 }
 
 /**
@@ -69,8 +71,15 @@ export interface PromptOptions {
     fewShot?: number;
 }
 
+/** The dialect, and what to watch for in it, as the schema's first lines. */
+export function dialectLines(dialect: SqlDialect): string {
+    const note = DIALECT_NOTE[dialect];
+    return `  <dialect>${DIALECT_IN_PROMPT[dialect]}</dialect>${note ? `\n  <dialect_note>${note}</dialect_note>` : ''}`;
+}
+
 export function serializeSchema(schema: DatabaseSchema, qualifyColumns = false): string {
     const quote = quoteCharFor(schema.dialect);
+    const quoted = (name: string) => (schema.dialect === 'mssql' ? quoteName(name, 'mssql') : `${quote}${name}${quote}`);
     const lines: string[] = [];
     for (const table of schema.tables) {
         const cols = table.columns
@@ -86,7 +95,7 @@ export function serializeSchema(schema: DatabaseSchema, qualifyColumns = false):
                 return `${name} ${c.type}${pk}${nn}${samples}`.trim();
             })
             .join(', ');
-        lines.push(`table ${table.sqlName ?? `${quote}${table.name}${quote}`}: ${cols}`);
+        lines.push(`table ${table.sqlName ?? quoted(table.name)}: ${cols}`);
     }
     return lines.join('\n');
 }
@@ -127,7 +136,7 @@ ${options.antiSubstitution ? ANTI_SUBSTITUTION_RULES : ''}</system_instructions>
         messages.push({
             role: 'system',
             content: `<database_context>
-  <dialect>${schema.dialect}</dialect>
+${dialectLines(schema.dialect)}
   <quote_char>${quoteCharFor(schema.dialect)}</quote_char>
   <schema>
 ${serializeSchema(schema, options.qualifyColumns)}
@@ -212,6 +221,7 @@ const SQL_START = new Set([
     'select', 'with', 'insert', 'update', 'delete', 'replace', 'merge', 'upsert', 'values', 'table',
     'create', 'alter', 'drop', 'truncate', 'rename', 'comment', 'grant', 'revoke',
     'explain', 'analyze', 'analyse', 'pragma', 'vacuum', 'reindex', 'attach', 'detach',
+    'exec', 'execute', 'declare', 'flashback', 'purge',
     'begin', 'start', 'commit', 'end', 'rollback', 'savepoint', 'release',
     'show', 'describe', 'set', 'reset', 'call', 'do', 'copy', 'refresh', 'cluster', 'listen', 'notify', 'lock',
 ]);
@@ -262,7 +272,7 @@ function schemaContext(schema: DatabaseSchema | null): ChatMessage[] {
         {
             role: 'system',
             content: `<database_context>
-  <dialect>${schema.dialect}</dialect>
+${dialectLines(schema.dialect)}
   <schema>
 ${serializeSchema(schema)}
   </schema>

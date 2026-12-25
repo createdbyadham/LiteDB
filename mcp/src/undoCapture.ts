@@ -65,6 +65,8 @@ export interface CaptureOptions {
     inserted?: { columns: string[]; rows: unknown[][] };
     /** The host runs the `around` reads in the write's transaction. */
     around?: boolean;
+    /** That transaction is the user's own, which may stay open for long: nothing is to be locked for its sake. */
+    open?: boolean;
 }
 
 export interface CaptureResult {
@@ -265,14 +267,14 @@ export async function prepareUndoFor(
     if (statements.every(leavesNothing)) return { undo: null, reason: null };
     let refused: string;
     try {
-        const image = await imageFor(db, statements, options.inserted);
+        const image = await imageFor(db, statements, { imported: options.inserted, lock: options.around === true && !options.open });
         if (!image) return { undo: null, reason: null };
         return { reason: null, undo: await imageUndo(db, image, statements, connectionId, write, options.around === true) };
     } catch (error) {
         refused = error instanceof CannotUndo ? error.message : 'LiteDB could not read what it changes beforehand.';
     }
     // A table too large to picture: one statement may still say which rows.
-    const only = statements.length === 1 ? statements[0] : null;
+    const only = statements.length === 1 && db.dialect !== 'mssql' && db.dialect !== 'oracle' ? statements[0] : null;
     if (!only || !['INSERT', 'UPDATE', 'DELETE'].includes(only.verb) || !/too many/.test(refused)) return { undo: null, reason: refused };
     const precise = await statementUndo(db, only, connectionId, write, options);
     if (!precise.undo) return { undo: null, reason: refused };
@@ -317,8 +319,8 @@ async function imageUndo(
             return null;
         }
     };
-    // MySQL commits at TRUNCATE, so its pictures cannot share a transaction with it.
-    const apart = db.dialect === 'mysql' && statements.some((s) => s.verb === 'TRUNCATE');
+    // MySQL and Oracle commit at TRUNCATE, so its pictures cannot share a transaction with it.
+    const apart = (db.dialect === 'mysql' || db.dialect === 'oracle') && statements.some((s) => s.verb === 'TRUNCATE');
     if (around && image.queries.length && !apart) {
         return { around: { queries: image.queries, taken: keep }, save: async () => null, reason: () => why };
     }
@@ -340,10 +342,18 @@ async function imageUndo(
 
 /** What lets a transaction's two pictures differ by its own work alone. */
 export const isolationFor = (dialect: Database['dialect']): string[] =>
-    dialect === 'postgres' ? ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'] : [];
+    dialect === 'postgres' ? ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'] : dialect === 'oracle' ? ['SET TRANSACTION ISOLATION LEVEL SERIALIZABLE'] : [];
 
-/** Postgres refused because someone changed the same row meanwhile. Nothing ran. */
-export const isSerializationFailure = (message: string): boolean => /could not serialize access/i.test(message);
+/**
+ * How often such a write is tried again. The last time, Oracle goes without:
+ * it also refuses the first rows of a new table that way, with nobody about.
+ */
+export const ISOLATED_TRIES = 4;
+export const isolationOf = (isolation: string[], attempt: number, dialect: Database['dialect']): string[] =>
+    dialect === 'oracle' && attempt >= ISOLATED_TRIES ? ['SET TRANSACTION READ WRITE'] : isolation;
+
+/** The server refused because someone changed the same row meanwhile, or two waited for each other. Nothing ran. */
+export const isSerializationFailure = (message: string): boolean => /could not serialize access|can't serialize access|ORA-08177|deadlock victim/i.test(message);
 
 /**
  * Run statements with their pictures around them, all in one transaction.
@@ -356,17 +366,17 @@ export async function runPictured(
     options?: Parameters<Database['writeAll']>[1],
 ): Promise<{ results: QueryResult[]; link: string | null }> {
     const { queries, taken } = around;
-    const isolation = isolationFor(db.dialect);
-    const all = [...isolation, ...queries, ...sqls, ...queries];
-    const from = isolation.length;
     for (let attempt = 0; ; attempt++) {
+        const isolation = isolationOf(isolationFor(db.dialect), attempt, db.dialect);
+        const all = [...isolation, ...queries, ...sqls, ...queries];
+        const from = isolation.length;
         try {
             const results = await db.writeAll(all, options);
             const rows = (start: number) => results.slice(start, start + queries.length).map((r) => r.rows);
             const link = await taken(rows(from), rows(from + queries.length + sqls.length));
             return { results: results.slice(from + queries.length, from + queries.length + sqls.length), link };
         } catch (error) {
-            if (attempt >= 4 || !isSerializationFailure(error instanceof Error ? error.message : '')) throw error;
+            if (attempt >= ISOLATED_TRIES || !isSerializationFailure(error instanceof Error ? error.message : '')) throw error;
         }
     }
 }

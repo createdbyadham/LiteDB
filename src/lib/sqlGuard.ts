@@ -10,6 +10,10 @@
 // write (read-only SQLite connection, BEGIN READ ONLY in Postgres). The guard
 // can in principle be out-thought; the engine layer catches what it misses.
 
+import type { SqlDialect } from './schemaTypes';
+import { classifyStatement } from './sqlClassifier';
+import { splitStatements } from './sqlTokenizer';
+
 export type GuardVerdict =
     | { ok: true; sql: string }
     | { ok: false; reason: string };
@@ -50,9 +54,25 @@ function stripNoise(sql: string): string {
         .replace(/"(?:[^"]|"")*"/g, '""');
 }
 
-export function guardReadOnly(rawSql: string): GuardVerdict {
+/**
+ * The same for SQL Server and Oracle, by reading the statement as they do: a
+ * second one needs no `;` before it in SQL Server, and a search for words
+ * would take the N'...' and q'[...]' strings of either for SQL.
+ */
+function guardByReading(sql: string, dialect: 'mssql' | 'oracle'): GuardVerdict {
+    const statements = splitStatements(sql, { dialect });
+    if (statements.length === 0) return { ok: false, reason: 'no executable statement' };
+    if (statements.length > 1) return { ok: false, reason: `expected a single statement, found ${statements.length}` };
+    const { kind, verb, reason } = classifyStatement(statements[0].sql, dialect);
+    if (verb !== 'SELECT' && verb !== 'WITH') return { ok: false, reason: `must start with SELECT or WITH (got "${verb.toLowerCase()}")` };
+    if (kind !== 'read') return { ok: false, reason };
+    return { ok: true, sql: statements[0].sql };
+}
+
+export function guardReadOnly(rawSql: string, dialect?: SqlDialect): GuardVerdict {
     const trimmed = rawSql.trim();
     if (!trimmed) return { ok: false, reason: 'empty statement' };
+    if (dialect === 'mssql' || dialect === 'oracle') return guardByReading(trimmed, dialect);
 
     const stripped = stripNoise(trimmed);
 

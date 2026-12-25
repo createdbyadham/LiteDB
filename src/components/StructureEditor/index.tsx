@@ -21,7 +21,7 @@ import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import type { OpenConnection } from '@/lib/db/connections';
 import {
   draftOf,
-  FK_ACTIONS,
+  fkActions,
   hasChanges,
   indexName,
   newColumn,
@@ -73,6 +73,8 @@ const TYPES: Record<OpenConnection['dialect'], string[]> = {
   sqlite: ['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB', 'BOOLEAN', 'DATE', 'DATETIME'],
   postgres: ['text', 'varchar(255)', 'integer', 'bigint', 'smallint', 'numeric(10,2)', 'real', 'double precision', 'boolean', 'date', 'timestamp', 'timestamptz', 'uuid', 'jsonb', 'bytea'],
   mysql: ['varchar(255)', 'text', 'int', 'bigint', 'tinyint(1)', 'decimal(10,2)', 'double', 'boolean', 'date', 'datetime', 'timestamp', 'json', 'blob', 'char(36)'],
+  mssql: ['nvarchar(255)', 'nvarchar(max)', 'varchar(255)', 'int', 'bigint', 'smallint', 'tinyint', 'bit', 'decimal(10,2)', 'money', 'float', 'date', 'datetime2', 'datetimeoffset', 'time', 'uniqueidentifier', 'varbinary(max)', 'xml'],
+  oracle: ['VARCHAR2(255)', 'NVARCHAR2(255)', 'CLOB', 'NUMBER', 'NUMBER(10,2)', 'NUMBER(19)', 'BINARY_DOUBLE', 'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'CHAR(1)', 'RAW(16)', 'BLOB'],
 };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -786,25 +788,28 @@ export default function StructureEditor({ conn, table, schema, revision, modeSwi
                     <span className="truncate">On delete: {keyForm.onDelete.toLowerCase()}</span>
                   </SelectTrigger>
                   <SelectContent>
-                    {FK_ACTIONS.map((action) => (
+                    {fkActions(dialect, 'delete').map((action) => (
                       <SelectItem key={action} value={action} className="text-xs">
                         {action}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
-                <Select value={keyForm.onUpdate} onValueChange={(onUpdate) => setKeyForm({ ...keyForm, onUpdate })}>
-                  <SelectTrigger className="h-7 w-44 text-xs" aria-label="On update">
-                    <span className="truncate">On update: {keyForm.onUpdate.toLowerCase()}</span>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {FK_ACTIONS.map((action) => (
-                      <SelectItem key={action} value={action} className="text-xs">
-                        {action}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {/* Oracle does nothing on an update, so there is nothing to choose. */}
+                {fkActions(dialect, 'update').length > 1 && (
+                  <Select value={keyForm.onUpdate} onValueChange={(onUpdate) => setKeyForm({ ...keyForm, onUpdate })}>
+                    <SelectTrigger className="h-7 w-44 text-xs" aria-label="On update">
+                      <span className="truncate">On update: {keyForm.onUpdate.toLowerCase()}</span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {fkActions(dialect, 'update').map((action) => (
+                        <SelectItem key={action} value={action} className="text-xs">
+                          {action}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
                 <Button size="sm" className="h-7 text-xs" onClick={addKey} disabled={!keyForm.column || !keyForm.refTable || !keyForm.refColumn}>
                   Add
                 </Button>
