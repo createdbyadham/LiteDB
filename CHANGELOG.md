@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - On Postgres and MySQL, an agent that listed tables got "unknown size" for the ones in another schema or database. It now gets their row counts.
+- When a connection failed, the reason was at the end of the form, below what you could see. It is now right above the buttons.
+- Each failed Connect left another copy of the connection in the saved list. Trying again now updates the one that is there.
 
 ## [2.15.1] - 2026-12-24
 

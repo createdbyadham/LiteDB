@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -202,6 +202,8 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
   const [urlNote, setUrlNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<'test' | 'save' | 'connect' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** What Connect saved before it failed: the next try is the same connection, not another one. */
+  const savedId = useRef<string | undefined>(undefined);
   const isSqlite = initial?.kind === 'sqlite';
   const editing = !!initial;
   const server = SERVERS[form.engine];
@@ -222,6 +224,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
 
   useEffect(() => {
     if (!open) return;
+    savedId.current = undefined;
     setError(null);
     setUrlNote(null);
     setUrl('');
@@ -335,7 +338,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
     const sshSecret = form.sshAuth === 'password' ? form.sshPassword : form.sshPassphrase;
     const saved = await saveConnection(
       {
-        id: initial?.id,
+        id: initial?.id ?? savedId.current,
         kind: form.engine,
         name: form.name.trim() || defaultName,
         color: form.color,
@@ -364,6 +367,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
         sshSecret: form.sshEnabled && form.saveSshSecret && form.sshAuth !== 'agent' ? (sshSecret ? sshSecret : undefined) : null,
       },
     );
+    savedId.current = saved.id;
     // Turning the tag on should mean read-only now, not whatever was chosen before.
     if (form.production && !initial?.production) {
       clearPolicyFor(serverConnectionId(form.engine, { host: saved.host!, port: saved.port!, database: saved.database ?? '', username: saved.username ?? '', instance: saved.instance }));
@@ -718,14 +722,15 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
               </div>
             </>
           )}
-
-          {error && (
-            <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive whitespace-pre-wrap break-words">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
         </div>
+
+        {/* Outside the scrolling part: at its end, below the fields, nobody saw it. */}
+        {error && (
+          <div role="alert" className="mx-6 mb-4 flex max-h-32 shrink-0 gap-2 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive whitespace-pre-wrap break-words">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span className="min-w-0">{error}</span>
+          </div>
+        )}
 
         <DialogFooter className="px-6 py-4 border-t gap-2 sm:justify-between">
           {!isSqlite ? (
