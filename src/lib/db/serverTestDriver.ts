@@ -1,7 +1,7 @@
 // SQL Server and Oracle for the self-tests, answering as the app's Rust
 // drivers do (src-tauri/src/db/mssql.rs, oracle.rs), through the drivers their
-// makers publish for Node. The TypeScript around the database is what these
-// tests are about; the Rust drivers have tests of their own.
+// makers publish for Node. With LITEDB_DRIVERS_PORT set it is the Rust drivers
+// themselves, served on that port by src-tauri/src/db/bridge.rs.
 //
 // Named by EVAL_MSSQL_URL and EVAL_ORACLE_URL, in any form the connection
 // dialog reads: mssql://sa:pw@localhost:1433/master, oracle://me:pw@localhost:1521/FREEPDB1.
@@ -9,7 +9,7 @@
 import { isPlsql } from '../plsql';
 import { tokenize } from '../sqlTokenizer';
 import type { RunError, RunOptions, RunResponse, StatementResult } from './native';
-import { parseServerUrl } from './serverUrls';
+import { parseServerUrl, SERVERS } from './serverUrls';
 
 export interface TestServer {
     run(statements: string[], options?: RunOptions): Promise<RunResponse>;
@@ -40,6 +40,12 @@ interface Session {
     inTransaction(): Promise<boolean>;
     close(): Promise<void>;
 }
+
+const rowsOver = (run: TestServer['run']): TestServer['rows'] => async (sql) => {
+    const { results, errors } = await run([sql]);
+    if (errors.length) throw new Error(errors[0].message);
+    return results[results.length - 1]?.rows ?? [];
+};
 
 function serverOf(session: Session, dialect: 'mssql' | 'oracle'): TestServer {
     const runNow = async (statements: string[], options: RunOptions = {}): Promise<RunResponse> => {
@@ -76,15 +82,43 @@ function serverOf(session: Session, dialect: 'mssql' | 'oracle'): TestServer {
         last = next.catch(() => undefined);
         return next;
     };
-    return {
-        run,
-        rows: async (sql) => {
-            const { results, errors } = await run([sql]);
-            if (errors.length) throw new Error(errors[0].message);
-            return results[results.length - 1]?.rows ?? [];
-        },
-        close: () => session.close(),
+    return { run, rows: rowsOver(run), close: () => session.close() };
+}
+
+/** The app's own drivers, over the port they are served on. */
+async function throughRust(engine: 'mssql' | 'oracle', config: Record<string, unknown>): Promise<TestServer | null> {
+    const port = Number(process.env.LITEDB_DRIVERS_PORT);
+    if (!port) return null;
+    const { connect } = await import('node:net');
+    const { createInterface } = await import('node:readline');
+    const socket = connect(port, '127.0.0.1');
+    type Reply = { id: number; ok?: unknown; error?: string };
+    const waiting = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+    const ended = (why: string) => {
+        for (const { reject } of waiting.values()) reject(new Error(why));
+        waiting.clear();
     };
+    socket.on('error', (error) => ended(error.message));
+    socket.on('close', () => ended('The drivers closed the connection.'));
+    createInterface({ input: socket }).on('line', (line) => {
+        const { id, ok, error } = JSON.parse(line) as Reply;
+        const asked = waiting.get(id);
+        waiting.delete(id);
+        if (error === undefined) asked?.resolve(ok);
+        else asked?.reject(new Error(error));
+    });
+    let last = 0;
+    const ask = (message: object, id: number) =>
+        new Promise<unknown>((resolve, reject) => {
+            waiting.set(id, { resolve, reject });
+            socket.write(`${JSON.stringify(message)}\n`);
+        });
+    await ask({ engine, config }, 0);
+    const run: TestServer['run'] = (statements, options = {}) => {
+        const id = ++last;
+        return ask({ id, statements, options }, id) as Promise<RunResponse>;
+    };
+    return { run, rows: rowsOver(run), close: async () => void socket.end() };
 }
 
 /** `2026-01-02 03:04:05.5`: no zeros at the end that say nothing. */
@@ -93,6 +127,9 @@ const time = (text: string) => text.replace(/(\.\d*?)0+(?=$| )/, '$1').replace(/
 export async function openMsSqlForTests(url: string, database?: string): Promise<TestServer> {
     const at = parseServerUrl(url);
     if (at?.engine !== 'mssql') throw new Error('EVAL_MSSQL_URL is not a SQL Server connection string.');
+    const { host, port, username, password } = at;
+    const rust = await throughRust('mssql', { host, port, username, password, database: database ?? at.database, sslMode: at.sslMode ?? SERVERS.mssql.sslMode });
+    if (rust) return rust;
     const { Connection, Request } = await import('tedious');
     const connection = new Connection({
         server: at.host,
@@ -178,6 +215,9 @@ export async function openMsSqlForTests(url: string, database?: string): Promise
 export async function openOracleForTests(url: string, as?: { username: string; password: string }): Promise<TestServer> {
     const at = parseServerUrl(url);
     if (at?.engine !== 'oracle') throw new Error('EVAL_ORACLE_URL is not an Oracle connection string.');
+    const { host, port, username, password } = at;
+    const rust = await throughRust('oracle', { host, port, username, password, database: at.database, sslMode: at.sslMode ?? SERVERS.oracle.sslMode, ...as });
+    if (rust) return rust;
     const oracledb = (await import('oracledb')).default;
     const connection = await oracledb.getConnection({ user: as?.username ?? at.username, password: as?.password ?? at.password, connectString: `${at.host}:${at.port}/${at.database}` });
     // What the app's driver sets on each connection, so dates read the same whatever the server's country.

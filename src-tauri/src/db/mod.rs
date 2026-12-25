@@ -10,6 +10,8 @@
 //! stays on the connection that will see the `COMMIT`. MySQL and MariaDB
 //! (mysql.rs), SQL Server (mssql.rs) and Oracle (oracle.rs) work the same way.
 
+#[cfg(test)]
+mod bridge;
 pub mod datafile;
 pub mod mssql;
 pub mod mysql;

@@ -375,3 +375,30 @@ jobs:
       # on a real one.
       - name: Test
         run: cargo test
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+        working-directory: .
+
+      # The app's own SQL and Undo, through the drivers the app ships
+      # (src/db/bridge.rs), on both servers at once.
+      - name: Grid, structure editor, masking, agents and Undo through these drivers
+        working-directory: .
+        env:
+          LITEDB_DRIVERS_PORT: 7431
+          EVAL_ORACLE_SYSTEM_URL: oracle://system:litedb@127.0.0.1:1521/FREEPDB1
+        run: |
+          (cd src-tauri && exec cargo test serve_the_typescript_tests -- --ignored) > drivers.txt 2>&1 &
+          for i in $(seq 60); do (echo > /dev/tcp/127.0.0.1/7431) 2> /dev/null && break; sleep 1; done
+          EVAL_ORACLE_URL= npm run test:servers > mssql.txt 2>&1 & mssql=$!
+          EVAL_MSSQL_URL= npm run test:servers > oracle.txt 2>&1 & oracle=$!
+          failed=0
+          wait $mssql || failed=1
+          wait $oracle || failed=1
+          cat mssql.txt oracle.txt drivers.txt
+          exit $failed
