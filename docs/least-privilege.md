@@ -195,6 +195,94 @@ Each of these is refused with `... command denied to user ...`:
 | `agent_write` | `TRUNCATE orders` | `DROP command denied` |
 | `agent_write` | `ALTER TABLE orders ADD COLUMN note text` | `ALTER command denied` |
 
+## SQL Server
+
+Run these as an administrator, with `shop` as the database:
+
+```sql
+USE shop;
+
+CREATE LOGIN agent_read WITH PASSWORD = 'Change-me-1';
+CREATE USER agent_read FOR LOGIN agent_read;
+GRANT SELECT ON SCHEMA::dbo TO agent_read;
+
+CREATE LOGIN agent_write WITH PASSWORD = 'Change-me-1';
+CREATE USER agent_write FOR LOGIN agent_write;
+GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.orders TO agent_write;
+GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.order_items TO agent_write;
+```
+
+`SCHEMA::dbo` covers every table in `dbo`, including tables made later. Keep
+both accounts out of the fixed roles, `db_owner` and `db_datawriter` most of
+all. TRUNCATE needs ALTER on the table, so the writer cannot do that either.
+
+SQL Server has no read-only session, so LiteDB alone checks that an agent's
+read is a plain `SELECT`. An account that can only read is the server's own
+answer to that.
+
+### Columns it may not read
+
+A column can be denied on top of the grant, and the denial wins:
+
+```sql
+DENY SELECT ON dbo.users (email, password_hash) TO agent_read;
+```
+
+`SELECT id, name FROM users` still runs, and `SELECT *` is refused. As on
+Postgres, keep column limits to tables the agent only reads.
+
+### Check it
+
+| As | Statement | SQL Server says |
+| --- | --- | --- |
+| `agent_read` | `DELETE FROM orders WHERE id = 1` | `The DELETE permission was denied on the object 'orders'` |
+| `agent_read` | `SELECT * FROM users` | `The SELECT permission was denied on the column 'email'` |
+| `agent_write` | `UPDATE products SET price = 0 WHERE id = 1` | `The SELECT permission was denied on the object 'products'` |
+| `agent_write` | `TRUNCATE TABLE orders` | `Cannot find the object "orders" because it does not exist or you do not have permissions` |
+| `agent_write` | `CREATE TABLE notes (id int)` | `CREATE TABLE permission denied in database 'shop'` |
+
+## Oracle
+
+A user in Oracle is also a schema. Run these as an administrator, with `shop`
+as the user that owns the tables:
+
+```sql
+CREATE USER agent_read IDENTIFIED BY "Change-me-1";
+GRANT CREATE SESSION TO agent_read;
+GRANT READ ON shop.orders TO agent_read;
+GRANT READ ON shop.order_items TO agent_read;
+GRANT READ ON shop.products TO agent_read;
+
+CREATE USER agent_write IDENTIFIED BY "Change-me-1";
+GRANT CREATE SESSION TO agent_write;
+GRANT SELECT, INSERT, UPDATE, DELETE ON shop.orders TO agent_write;
+GRANT SELECT, INSERT, UPDATE, DELETE ON shop.order_items TO agent_write;
+```
+
+READ is SELECT without the right to lock rows. The agent writes `shop.orders`,
+with the schema, since its own schema is empty. Do not grant the roles `DBA`,
+`RESOURCE` or `DB_DEVELOPER_ROLE`, or any privilege with `ANY` in its name.
+
+### Columns it may not read
+
+Oracle has no SELECT or READ for single columns. Give the agent a view instead
+of the table:
+
+```sql
+CREATE VIEW shop.users_public AS SELECT id, name, country, created_at FROM shop.users;
+GRANT READ ON shop.users_public TO agent_read;
+```
+
+### Check it
+
+| As | Statement | Oracle says |
+| --- | --- | --- |
+| `agent_read` | `DELETE FROM shop.orders WHERE id = 1` | `missing DELETE privilege` or `insufficient privileges` |
+| `agent_read` | `SELECT * FROM shop.users` | `table or view ... does not exist` |
+| `agent_write` | `UPDATE shop.products SET price = 0 WHERE id = 1` | `table or view ... does not exist` |
+| `agent_write` | `TRUNCATE TABLE shop.orders` | `insufficient privileges` |
+| `agent_write` | `CREATE TABLE notes (id INT)` | `insufficient privileges` |
+
 ## SQLite
 
 SQLite has no accounts. Whoever can open the file can change anything in it,
@@ -255,7 +343,7 @@ SELECT on every column of those tables. With less:
   denied` when the role holds a privilege on the whole table, such as INSERT
   or DELETE. When the role holds only column privileges there, Undo saves only
   the columns it can read and puts rows back without the others, and nothing
-  says so.
+  says so. A column denied on SQL Server is left out the same way.
 - **A table it cannot read at all** lets the write run without Undo, and
   LiteDB says why. But MySQL and MariaDB do not show a role a table it holds
   no privilege on, so a cascade into one is left out of Undo, and nothing says
@@ -263,10 +351,15 @@ SELECT on every column of those tables. With less:
 - **Triggers.** On MySQL and MariaDB a role sees what a table's triggers do
   only with the TRIGGER privilege on that table, which also lets it drop them.
   Without it, Undo leaves out what they write to other tables, and nothing says
-  so. On Postgres every role sees them.
+  so. On Postgres every role sees them. On SQL Server and Oracle an account
+  sees that a trigger is there, but not its code, and LiteDB says that Undo
+  leaves out what it writes elsewhere. On SQL Server,
+  `GRANT VIEW DEFINITION ON dbo.orders TO agent_write` lets it read the code,
+  and it still needs SELECT on the table the trigger writes to.
 
 Undo runs as the account the window is signed in as, so that account needs
 INSERT, UPDATE and DELETE on each table the change reached. On Postgres, Undo
 also switches a table's triggers off while its rows go back, which only the
-table's owner may do. Undo such a change signed in as the owner: the audit
+table's owner may do, and the same on SQL Server, which takes ALTER on the
+table. Undo such a change signed in as the owner: the audit
 history follows the database, not the account, so the change is there.

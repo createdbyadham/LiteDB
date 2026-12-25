@@ -56,6 +56,8 @@ body:
         - PostgreSQL
         - MySQL
         - MariaDB
+        - SQL Server
+        - Oracle
         - Supabase
         - A CSV, Excel or JSON file
         - Not database specific

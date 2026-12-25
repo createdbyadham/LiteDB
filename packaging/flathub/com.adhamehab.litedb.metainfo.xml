@@ -15,7 +15,7 @@
   <url type="bugtracker">https://github.com/createdbyadham/LiteDB/issues</url>
   <url type="vcs-browser">https://github.com/createdbyadham/LiteDB</url>
   <description>
-    <p>LiteDB desktop is a database client for SQLite, PostgreSQL, MySQL and MariaDB that lets AI agents in without letting them loose.</p>
+    <p>LiteDB desktop is a database client for SQLite, PostgreSQL, MySQL, MariaDB, SQL Server and Oracle that lets AI agents in without letting them loose.</p>
     <p>When Claude Code, Cursor or any MCP agent wants to change your data, the write waits in LiteDB with the statement, the exact row count and the rows it changes. Nothing runs until you approve it, and changes, an agent's or your own, can be undone from the audit log. Connections tagged production open read-only.</p>
     <p>It is also an everyday client: a SQL editor with Text to SQL (with a cloud model, or a local one through Ollama), inline editing, SSH tunnels, CSV and Excel files, and a schema diagram.</p>
   </description>

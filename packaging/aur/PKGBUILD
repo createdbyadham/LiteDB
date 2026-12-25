@@ -3,7 +3,7 @@
 pkgname=litedb-bin
 pkgver=2.7.0
 pkgrel=1
-pkgdesc="SQLite, PostgreSQL and MySQL client where AI agents' writes wait for approval"
+pkgdesc="SQL database client where AI agents' writes wait for approval"
 arch=('x86_64')
 url="https://github.com/createdbyadham/LiteDB"
 license=('MIT')

@@ -127,6 +127,9 @@ app's SSL setting says. In a URL, `ssl-mode` (`DISABLED`, `PREFERRED`,
 the app. A URL without `ssl-mode` goes to mysql2 as it stands, which means
 plain TCP unless it carries mysql2's own `ssl` option.
 
+**SQL Server and Oracle** are served by the app only: this package has no driver
+for them. Point the agent at `LiteDB --mcp`.
+
 **Following the app.** Connect in LiteDB and the agent uses that database. The
 status-bar dropdown is the policy. SQLite is the file on disk, not the
 editor's unsaved buffer, save first if you have been editing. An in-memory

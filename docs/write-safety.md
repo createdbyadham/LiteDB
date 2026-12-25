@@ -209,14 +209,16 @@ the audit entry says why under **can't undo**:
   another schema, a changed generated or identity column, partitioned tables
   that are dropped, virtual tables, temporary objects, and `PRAGMA`. A table
   dropped and made again on Postgres does not get its permissions back.
-- On MySQL, another database than the open one. MySQL commits each `CREATE`,
-  `ALTER` and `DROP` by itself, so undoing one takes several steps, and a
-  failure part way is reported as such.
+- On MySQL and SQL Server, another database than the open one. MySQL and Oracle
+  commit each `CREATE`, `ALTER` and `DROP` by themselves, so undoing one takes
+  several steps, and a failure part way is reported as such.
+- On SQL Server and Oracle, what a trigger writes when the account may not read
+  its code. The dialog names the trigger.
 - What a function writes when a `SELECT` calls it, or through dynamic SQL in a
   trigger, since the tables are not named where LiteDB can see them. Triggers
-  are switched off while rows go back on SQLite and Postgres (which takes
-  owning the table). MySQL has no way to, so a log its trigger writes gains
-  entries.
+  are switched off while rows go back on SQLite, Postgres (which takes owning
+  the table) and SQL Server (which takes ALTER on it). On MySQL and Oracle they
+  run, so a log a trigger writes gains entries.
 - An editor script of more than 200 statements, which runs in one go.
 - For a write LiteDB brackets with two looks outside its own transaction (DDL,
   and a transaction you opened yourself), another program's change to the same

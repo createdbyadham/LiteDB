@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SQL Server and Oracle.** Choose either in the connection form, or paste the connection string you have: a URL, `Server=...;Database=...`, JDBC, or `user/password@host/service`. Azure SQL, named instances, Windows sign-in, SIDs and SYSDBA are there too, with SSL and SSH tunnels. Nothing else to install: no Oracle client and no ODBC driver. They work as the other databases do: the grid, the SQL editor with plans, the structure editor, import and export, scripts with `GO` or `/`, Text to SQL, Ask Star and masking. A change is counted and shown before it runs, and can be undone, created and dropped tables included. T-SQL and PL/SQL have readers of their own, so a `DELETE` right after a `SELECT` with no `;` between them, or inside a block, is seen for what it is. Tested on SQL Server 2022 and Oracle 26ai.
+- **Agents on SQL Server and Oracle**, through `LiteDB --mcp`. The npm package `litedb-mcp` has no driver for them, and says to use the app instead.
+- [Least privilege for agents](docs/least-privilege.md) has the accounts to make on both.
+
+### Fixed
+
+- On Postgres and MySQL, an agent that listed tables got "unknown size" for the ones in another schema or database. It now gets their row counts.
+
 ## [2.15.1] - 2026-12-24
 
 ### Added

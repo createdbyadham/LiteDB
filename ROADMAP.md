@@ -11,7 +11,8 @@ order changes: if something here matters to you, say so there.
 - **Undo for every change**, from the audit log: agents' writes, your own
   statements and grid edits, imports, and created or dropped tables.
 - **Inline suggestions** in the SQL editor, from a local or hosted model.
-- **MySQL and MariaDB**, through the same safety layer, approval and Undo.
+- **MySQL, MariaDB, SQL Server and Oracle**, through the same safety layer,
+  approval and Undo.
 - **MCP without Node.** The app is the server: agents start `LiteDB --mcp`,
   so *Add to Claude Desktop* points at a file that is guaranteed to exist, and
   approval is a call inside the app instead of a file handshake.
@@ -25,7 +26,8 @@ order changes: if something here matters to you, say so there.
   `npm run eval:leaderboard` ranks models by GPU memory ("best for 8 GB"). Next:
   score the models people run, rerun when a big open model ships, and let
   Settings → AI provider recommend one.
-- **MySQL in the benchmark.** Its cases run on SQLite and Postgres today.
+- **MySQL, SQL Server and Oracle in the benchmark.** Its cases run on SQLite and
+  Postgres today.
 
 ## Later
 
