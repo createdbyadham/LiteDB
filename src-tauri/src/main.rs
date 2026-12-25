@@ -723,6 +723,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // sqlx still calls it
     fn tls_verifiers_have_a_crypto_provider() {
         // What sqlx does for "Verify CA": a verifier built without naming a
         // provider. It panics when the default was never installed.

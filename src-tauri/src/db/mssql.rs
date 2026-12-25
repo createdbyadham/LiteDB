@@ -195,13 +195,13 @@ impl Login {
             let port = tcp.peer_addr().map_or(self.port, |addr| addr.port());
             match Client::connect(config, tcp.compat_write()).await {
                 Ok(client) => return Ok((client, port)),
-                Err(tiberius::Error::Routing { host, port }) if self.real_host.is_some() => {
+                Err(tiberius::error::Error::Routing { host, port }) if self.real_host.is_some() => {
                     return Err(format!(
                         "The server sends connections on to {host}:{port}, which the SSH tunnel \
                          does not lead to. Use that host in the connection."
                     ));
                 }
-                Err(tiberius::Error::Routing { host, port }) => routed = Some((host, port)),
+                Err(tiberius::error::Error::Routing { host, port }) => routed = Some((host, port)),
                 Err(e) => return Err(message(&e)),
             }
         }
@@ -220,11 +220,13 @@ fn no_instance(instance: &str, host: &str, detail: &str) -> String {
 }
 
 /// The text of an error, without the driver's label in front of it.
-fn message(e: &tiberius::Error) -> String {
+fn message(e: &tiberius::error::Error) -> String {
     match e {
-        tiberius::Error::Server(token) => token.message().to_string(),
-        tiberius::Error::Io { message, .. } => message.clone(),
-        tiberius::Error::Protocol(text) | tiberius::Error::Conversion(text) => text.to_string(),
+        tiberius::error::Error::Server(token) => token.message().to_string(),
+        tiberius::error::Error::Io { message, .. } => message.clone(),
+        tiberius::error::Error::Protocol(text) | tiberius::error::Error::Conversion(text) => {
+            text.to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -545,7 +547,7 @@ struct Outcome {
     broken: bool,
 }
 
-async fn quiet(client: &mut SqlClient, sql: &str) -> Result<(), tiberius::Error> {
+async fn quiet(client: &mut SqlClient, sql: &str) -> Result<(), tiberius::error::Error> {
     client
         .batch(sql.to_string())
         .await?
@@ -561,7 +563,10 @@ async fn ping(client: &mut SqlClient) -> bool {
     )
 }
 
-async fn first_row(client: &mut SqlClient, sql: &str) -> Result<Vec<Value>, tiberius::Error> {
+async fn first_row(
+    client: &mut SqlClient,
+    sql: &str,
+) -> Result<Vec<Value>, tiberius::error::Error> {
     let rows = client
         .batch(sql.to_string())
         .await?
@@ -601,9 +606,9 @@ fn refusal(statement: usize, code: &str, message: &str) -> RunError {
 }
 
 /// `sql` is the text the line number in the error counts in, empty for the app's own.
-fn run_error(statement: usize, sql: &str, e: &tiberius::Error) -> RunError {
+fn run_error(statement: usize, sql: &str, e: &tiberius::error::Error) -> RunError {
     let (code, position) = match e {
-        tiberius::Error::Server(token) => {
+        tiberius::error::Error::Server(token) => {
             // Inside a procedure the line is the procedure's, not this text's,
             // unless this text is what defines it.
             let ours = !sql.is_empty() && (token.procedure().is_empty() || defines_module(sql));
@@ -664,7 +669,7 @@ async fn run_batch(
     };
 
     let attention = client.attention();
-    let mut error: Option<tiberius::Error> = None;
+    let mut error: Option<tiberius::error::Error> = None;
     let mut cancelling = false;
     let mut stopping = false;
     let mut finished = false;
@@ -778,7 +783,7 @@ async fn run_batch(
         // one that ends the connection. After any other, where the next answer would
         // start is not known.
         out.broken |= match e {
-            tiberius::Error::Server(token) => token.class() >= 20,
+            tiberius::error::Error::Server(token) => token.class() >= 20,
             _ => true,
         };
     }
@@ -952,7 +957,7 @@ async fn run_statements(
             return ran;
         }
         if let Err(e) = quiet(client, "BEGIN TRANSACTION").await {
-            ran.broken = !matches!(e, tiberius::Error::Server(_));
+            ran.broken = !matches!(e, tiberius::error::Error::Server(_));
             ran.response.errors.push(run_error(0, "", &e));
             return ran;
         }
@@ -1027,7 +1032,7 @@ async fn finish(client: &mut SqlClient, ran: &mut Ran, last: usize) {
         if open == Some(1) {
             match quiet(client, "COMMIT TRANSACTION").await {
                 Ok(()) => return,
-                Err(e) if matches!(e, tiberius::Error::Server(_)) => {
+                Err(e) if matches!(e, tiberius::error::Error::Server(_)) => {
                     ran.response.errors.push(run_error(last, "", &e));
                 }
                 Err(e) => {
