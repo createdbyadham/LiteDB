@@ -5,7 +5,7 @@ import type { DbClient } from './client';
 import { MsSqlClient } from './mssqlClient';
 import type { RunOptions } from './native';
 import { OracleClient } from './oracleClient';
-import { openMsSqlForTests, openOracleForTests, type TestServer } from './serverTestDriver';
+import type { TestServer } from './serverTestDriver';
 import { draftOf, newColumn, newForeignKey, newIndex, newTableDraft, planStructure, type TableDraft } from './structure';
 
 type Check = (name: string, condition: boolean, detail?: string) => void;
@@ -59,7 +59,7 @@ async function must(server: TestServer, statements: string[]): Promise<void> {
 
 const said = (work: Promise<unknown>) => work.then(() => 'saved', (e: Error) => e.message);
 
-async function gridChecks(check: Check, server: TestServer, dialect: 'mssql' | 'oracle'): Promise<void> {
+export async function gridChecks(check: Check, server: TestServer, dialect: 'mssql' | 'oracle'): Promise<void> {
     const ora = dialect === 'oracle';
     /** A name as the catalog keeps it. */
     const N = (name: string) => (ora ? name.toUpperCase() : name);
@@ -224,24 +224,4 @@ async function structureChecks(check: Check, server: TestServer, client: DbClien
     const renamed = await apply(MADE, (d) => ({ ...d, name: 'litedb_import2' }));
     check('a table is renamed', renamed === 'saved' && client.tables.some((t) => t.name === N('litedb_import2')), renamed);
     await dropTables(server, dialect, [N('litedb_import2')]);
-}
-
-export async function serverClientChecks(check: Check): Promise<void> {
-    for (const [dialect, name, variable, open] of [
-        ['mssql', 'SQL Server', 'EVAL_MSSQL_URL', openMsSqlForTests],
-        ['oracle', 'Oracle', 'EVAL_ORACLE_URL', openOracleForTests],
-    ] as const) {
-        process.stdout.write(`\n${name} grid client\n`);
-        const url = process.env[variable];
-        if (!url) {
-            process.stdout.write(`  skip set ${variable} to run these against a server\n`);
-            continue;
-        }
-        const server = await open(url);
-        try {
-            await gridChecks(check, server, dialect);
-        } finally {
-            await server.close();
-        }
-    }
 }

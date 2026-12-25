@@ -127,7 +127,8 @@ export async function openMsSqlForTests(url: string, database?: string): Promise
             let columns: Column[] = [];
             const request = new Request(sql, (error) => {
                 if (error) {
-                    const { message, number } = error as Error & { number?: number };
+                    // Several at once come wrapped in one that says nothing.
+                    const { message, number } = ((error as Error & { errors?: Error[] }).errors?.[0] ?? error) as Error & { number?: number };
                     resolve({ error: message, code: number === undefined ? null : String(number) });
                 } else resolve({ results: results.length ? results : [none()] });
             });

@@ -2,7 +2,7 @@
   "name": "LiteDB",
   "private": true,
   "version": "2.15.1",
-  "description": "Desktop client for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your approval, and any change can be undone",
+  "description": "Desktop client for SQLite, PostgreSQL, MySQL, SQL Server and Oracle where an AI agent's writes wait for your approval, and any change can be undone",
   "repository": {
     "type": "git",
     "url": "https://github.com/createdbyadham/LiteDB.git"
@@ -39,7 +39,8 @@
     "eval:ask": "tsx evals/src/ask.ts",
     "eval:schema": "tsx evals/src/dump-schema.ts",
     "eval:models": "tsx evals/src/index.ts --list-models",
-    "test:unit": "tsx src/lib/db/selftest.ts"
+    "test:unit": "tsx src/lib/db/selftest.ts",
+    "test:servers": "tsx src/lib/db/serverSelftest.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

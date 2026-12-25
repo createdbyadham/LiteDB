@@ -134,6 +134,7 @@ import {
 } from '../privacy/requests';
 import { askStarChecks } from '../askStar/selftest';
 import { asTheAppReads } from './mysqlAppRows';
+import { dialectChecks } from './dialectChecks';
 import { mysqlTextChecks } from './mysqlTextChecks';
 import { pgTypeChecks } from './pgTypeChecks';
 import { privacyServerChecks } from './privacyServerChecks';
@@ -2804,6 +2805,7 @@ void privacyChecks()
     .then(mysqlClientChecks)
     .then(() => mysqlTextChecks(check, equal))
     .then(() => pgTypeChecks(check, equal))
+    .then(() => dialectChecks(check))
     .then(() => structureChecks(check))
     .then(() => sampleGuideChecks(check, equal))
     .catch((error: unknown) => {
