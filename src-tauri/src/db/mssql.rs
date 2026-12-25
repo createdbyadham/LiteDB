@@ -1358,8 +1358,12 @@ fn leaves_nothing_behind(sql: &str) -> bool {
         "STATISTICS",
         "USE",
     ];
+    // Empty too where a string or comment does not end.
     let all = tokens(sql);
-    if !first_token(sql).is_some_and(|t| t.kind == Kind::Word && t.is_any(PLAIN)) {
+    if !all
+        .first()
+        .is_some_and(|t| t.kind == Kind::Word && t.is_any(PLAIN))
+    {
         return false;
     }
     if all
