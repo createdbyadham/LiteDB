@@ -24,7 +24,7 @@ import { classifyStatement } from '@/lib/sqlClassifier';
 import { assertWritable } from '@/lib/queryGate';
 import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
 import { dbClose, dbRun, QueryError, type RunOptions, type RunResponse, type StatementResult } from './native';
-import { sqlLiteral } from './sqlLiteral';
+import { formatRows, sqlLiteral } from './sqlLiteral';
 import { isolationFor, isSerializationFailure, ISOLATED_TRIES } from '../../../mcp/src/undoCapture';
 import { withReturning, type PreparedWrite, type UndoCollector } from './undoCapture';
 import { columnDefinition, definitionDefault, type ForeignKeyShape, type StructureContext, type TableShape } from './structure';
@@ -601,5 +601,25 @@ export abstract class DbClient {
             { fullBlobs: true },
         );
         return { columns: columns.map((c) => c.name), rows: rowsToObjects(result) };
+    }
+
+    /** Rows as INSERT statements that can be run again, here or in another tool. */
+    async insertScript(table: string, columns: string[], rows: RowData[]): Promise<string> {
+        const quoted = (names: string[]) => names.map((c) => quoteIdent(c, 'column', this.dialect));
+        const target = this.qualified(table);
+        if (!this.typedLiterals) {
+            return formatRows(columns, rows.map((row) => columns.map((c) => row[c])), 'insert', { dialect: this.dialect, table: target, quotedColumns: quoted(columns) });
+        }
+        const info = new Map((await this.getColumns(table)).map((c) => [c.name, c]));
+        // The table works these out itself, and refuses a value for them.
+        const given = columns.filter((c) => !info.get(c)?.computed);
+        const into = `INSERT INTO ${target} (${quoted(given).join(', ')})`;
+        const lines = rows.map((row) => `${this.finished(`${into} VALUES (${given.map((c) => this.literal(row[c], info.get(c))).join(', ')})`)};`);
+        return this.withOwnNumbers(table, given, [...info.values()], lines).join('\n');
+    }
+
+    /** Statements that insert `columns`, with what the engine needs around them to accept values for a column that counts by itself. */
+    protected withOwnNumbers(_table: string, _columns: string[], _info: ColumnInfo[], statements: string[]): string[] {
+        return statements;
     }
 }

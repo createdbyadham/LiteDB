@@ -1,6 +1,7 @@
 // The grid on SQL Server and Oracle: the catalog, a page of rows, edits,
 // imports and the structure editor, against real servers (serverTestDriver.ts).
 
+import { splitStatements } from '@/lib/sqlTokenizer';
 import type { DbClient } from './client';
 import { MsSqlClient } from './mssqlClient';
 import type { RunOptions } from './native';
@@ -179,6 +180,21 @@ export async function gridChecks(check: Check, server: TestServer, dialect: 'mss
         check('2,300 rows go in, with empty values among them', imported === '2300' && back[0].map(Number).join() === `2300,${rows.filter((r) => r[1]).length},1150,8100`, `${imported} ${JSON.stringify(back)} ${made.sql}`);
         const kept = await said(client.importRows(GRID, [N('id'), NAME], [[501, 'kept its number'], [502, 'this one too']]).then(() => undefined));
         check('an import may bring its own numbers for a key that counts', kept === 'saved' && (await show(501))?.[NAME] === 'kept its number', kept);
+
+        // --- export
+        // Written for any session, so it is read back by one that writes its dates another way.
+        const other = ora ? "ALTER SESSION SET NLS_DATE_FORMAT = 'DD-MON-RR' NLS_TIMESTAMP_FORMAT = 'DD-MON-RR' NLS_TIMESTAMP_TZ_FORMAT = 'DD-MON-RR'" : 'SET DATEFORMAT dmy';
+        const usual = ora ? "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'" : 'SET DATEFORMAT mdy';
+        const held = async () => {
+            const { columns: names, rows: all } = await client.exportTable(GRID);
+            const own = all.sort((a, b) => Number(a[N('id')]) - Number(b[N('id')]));
+            return { names, all, text: JSON.stringify(own.map((r) => names.filter((c) => c !== 'stamp').map((c) => (r[c] instanceof Uint8Array ? Array.from(r[c] as Uint8Array) : r[c])))) };
+        };
+        const exported = await held();
+        const script = await client.insertScript(GRID, exported.names, exported.all);
+        const again = await client.run([`DELETE FROM ${client.qualified(GRID)}`, other, ...splitStatements(script, dialect).map((s) => s.sql), usual], { transaction: true });
+        const restored = await held();
+        check('an export as INSERTs makes the same rows again, in a session with other settings', again.errors.length === 0 && exported.all.length === 4 && restored.text === exported.text, `${again.errors[0]?.message} ${exported.all.length} rows ${script.slice(0, 900)}`);
 
         await structureChecks(check, server, client, dialect, N);
     } finally {

@@ -8,8 +8,6 @@ import { toast } from '@/hooks/use-toast';
 import { tauriService } from '@/lib/tauri';
 import { csvRow, rowsToJson } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
-import { formatRows } from '@/lib/db/sqlLiteral';
-import { quoteIdent } from '@/lib/types';
 import { visibleTables, type OpenConnection } from '@/lib/db/connections';
 
 type DataFormat = 'csv' | 'json' | 'xlsx' | 'sql';
@@ -58,18 +56,8 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
           : JSON.stringify(Object.fromEntries(data.map((d) => [d.name, rowsToJson(d.rows)])), null, 2);
     } else if (format === 'sql') {
       extension = 'sql';
-      output = data
-        .map((d) =>
-          d.rows.length === 0
-            ? `-- ${d.name}: no rows`
-            : formatRows(
-                d.columns,
-                d.rows.map((r) => d.columns.map((c) => r[c])),
-                'insert',
-                { dialect: conn.dialect, table: conn.client.qualified(d.name), quotedColumns: d.columns.map((c) => quoteIdent(c, 'column', conn.dialect)) },
-              ),
-        )
-        .join('\n\n') + '\n';
+      const parts = await Promise.all(data.map((d) => (d.rows.length === 0 ? `-- ${d.name}: no rows` : conn.client.insertScript(d.name, d.columns, d.rows))));
+      output = parts.join('\n\n') + '\n';
     } else {
       // One table is plain CSV. Several go in one file, each under its name.
       output = data

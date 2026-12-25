@@ -255,11 +255,15 @@ export class MsSqlClient extends SchemaClient {
     }
 
     protected insertMany(table: string, columns: string[], rows: string[][], info: ColumnInfo[]): string {
-        const insert = super.insertMany(table, columns, rows, info);
-        // A value for a column that counts by itself is refused unless asked for, table by table.
-        const counts = info.some((c) => c.generated && !c.computed && columns.includes(c.name));
+        const statements = this.withOwnNumbers(table, columns, info, [super.insertMany(table, columns, rows, info)]);
+        return statements.map((sql) => sql.replace(/;$/, '')).join('; ');
+    }
+
+    /** A value for a column that counts by itself is refused unless asked for, table by table. */
+    protected withOwnNumbers(table: string, columns: string[], info: ColumnInfo[], statements: string[]): string[] {
+        if (!info.some((c) => c.generated && !c.computed && columns.includes(c.name))) return statements;
         const name = this.qualified(table);
-        return counts ? `SET IDENTITY_INSERT ${name} ON; ${insert}; SET IDENTITY_INSERT ${name} OFF` : insert;
+        return [`SET IDENTITY_INSERT ${name} ON;`, ...statements, `SET IDENTITY_INSERT ${name} OFF;`];
     }
 
     /** Counting a large table reads all of it, and its partitions already know. */
