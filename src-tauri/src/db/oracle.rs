@@ -20,8 +20,9 @@ use super::{
 };
 use futures_util::future::BoxFuture;
 use oracledb::{
-    Connection, DbType, ErrorKind, Interrupt, JsonValue, Lob, OracleIntervalDS, OracleIntervalYM,
-    OracleNumber, OracleTimestamp, Row, TlsVerifier, Vector, VectorData,
+    Connection, Cursor, DbType, ErrorKind, Interrupt, JsonValue, Lob, Metadata, OracleIntervalDS,
+    OracleIntervalYM, OracleNumber, OracleTimestamp, Row, Statement, TlsVerifier, Vector,
+    VectorData,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -694,22 +695,34 @@ fn perform(
 ) -> Result<(), Trouble> {
     // One more than asked for, to know whether there are more.
     let first = u32::try_from(max.saturating_add(1)).map_or(PAGE, |rows| rows.min(PAGE));
-    let mut statement = conn
-        .statement(sql)?
-        .prefetch_rows(first)
-        .fetch_array_size(PAGE)
-        .exclude_from_cache()
-        .build()?;
+    let mut statement = prepare(conn, sql, first)?;
     if !statement.is_query() {
         result.rows_affected = statement.execute(&[])?.rows_affected();
         return Ok(());
     }
 
-    let cursor = statement.query(&[])?;
+    let queried = match statement.query(&[]) {
+        Ok(cursor) => {
+            let columns = columns_of(cursor.columns());
+            if columns.iter().any(|(_, t)| is_xml(t)) {
+                drop(cursor);
+                None
+            } else {
+                Some((cursor, columns))
+            }
+        }
+        // Rows come with the first answer, so it may be this that meets the XML.
+        Err(e) if matches!(e.kind(), ErrorKind::UnsupportedDbType(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let (cursor, columns) = match queried {
+        Some(readable) => readable,
+        None => xml_as_text(conn, sql, first)?,
+    };
     let types: Vec<&'static DbType> = cursor.columns().iter().map(|c| c.db_type()).collect();
     result.returns_rows = true;
-    result.columns = cursor.columns().iter().map(|c| c.name().into()).collect();
-    result.column_types = types.iter().map(|t| type_name(t).into()).collect();
+    result.column_types = columns.iter().map(|(_, t)| type_name(t).into()).collect();
+    result.columns = columns.into_iter().map(|(name, _)| name).collect();
     // The server makes rows only as they are fetched, so leaving the loop is all it
     // takes to stop there.
     for row in cursor {
@@ -726,6 +739,70 @@ fn perform(
         result.rows.push(values?);
     }
     Ok(())
+}
+
+fn prepare(conn: &Connection, sql: &str, first: u32) -> Result<Statement, oracledb::Error> {
+    conn.statement(sql)?
+        .prefetch_rows(first)
+        .fetch_array_size(PAGE)
+        .exclude_from_cache()
+        .build()
+}
+
+type Column = (String, &'static DbType);
+
+fn columns_of(columns: &[Metadata]) -> Vec<Column> {
+    let column = |c: &Metadata| (c.name().to_string(), c.db_type());
+    columns.iter().map(column).collect()
+}
+
+fn is_xml(db_type: &DbType) -> bool {
+    type_name(db_type) == "XMLTYPE"
+}
+
+/// The rows of a query with XML in them, which the driver cannot read: the server
+/// writes it out as text. The columns are the query's own.
+fn xml_as_text(conn: &Connection, sql: &str, first: u32) -> Result<(Cursor, Vec<Column>), Trouble> {
+    let mut asked = prepare(conn, sql, first)?;
+    asked.ensure_fully_parsed()?;
+    let columns = columns_of(asked.out_metadata());
+    drop(asked);
+    let xml: Vec<bool> = columns.iter().map(|(_, t)| is_xml(t)).collect();
+    // A query that cannot stand inside another, such as one FOR UPDATE.
+    let refused = |e: oracledb::Error| match e.db_error_code() {
+        Some(900..=999 | 2014 | 2287 | 32031..=32049) => Trouble::Unreadable(
+            "This query returns XML, which has to be made text here. Write \
+             XMLSERIALIZE(CONTENT x AS CLOB) in the query, for the column x."
+                .into(),
+        ),
+        _ => Trouble::Driver(e),
+    };
+    let cursor = prepare(conn, &with_xml_as_text(sql, &xml), first)
+        .and_then(|statement| statement.query(&[]))
+        .map_err(refused)?;
+    Ok((cursor, columns))
+}
+
+/// The query inside another one that names its columns anew, since two of them may have
+/// the same name.
+fn with_xml_as_text(sql: &str, xml: &[bool]) -> String {
+    let names: Vec<String> = (1..=xml.len()).map(|n| format!("c{n}")).collect();
+    let read: Vec<String> = names
+        .iter()
+        .zip(xml)
+        .map(|(name, is_xml)| {
+            if *is_xml {
+                format!("XMLSERIALIZE(CONTENT {name} AS CLOB)")
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    format!(
+        "WITH litedb_q ({}) AS (\n{sql}\n)\nSELECT {} FROM litedb_q",
+        names.join(", "),
+        read.join(", ")
+    )
 }
 
 /// The plan of the statement after EXPLAIN, as text, one row a line.
@@ -1891,6 +1968,45 @@ mod tests {
             session: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_query_with_xml_is_read_through_another() {
+        assert_eq!(
+            with_xml_as_text("SELECT a, x, a FROM t -- all", &[false, true, false]),
+            "WITH litedb_q (c1, c2, c3) AS (\nSELECT a, x, a FROM t -- all\n)\n\
+             SELECT c1, XMLSERIALIZE(CONTENT c2 AS CLOB), c3 FROM litedb_q"
+        );
+    }
+
+    #[tokio::test]
+    async fn xml_is_read_as_text() {
+        let Some(conn) = open().await else { return };
+        let name = table(&conn, "xml").await;
+        rows(&conn, &format!("ALTER TABLE {name} ADD x XMLTYPE")).await;
+        let fill = format!("UPDATE {name} SET x = XMLTYPE('<a n=\"1\"/>') WHERE id > 1");
+        rows(&conn, &fill).await;
+
+        // The first row has none, so the driver stumbles after it has begun.
+        let sql = format!("SELECT t.*, id FROM {name} t ORDER BY id");
+        let response = run(&conn, &[&sql], RunOptions::default()).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let result = &response.results[0];
+        assert_eq!(result.columns, ["ID", "X", "ID"]);
+        assert_eq!(result.column_types, ["NUMBER", "XMLTYPE", "NUMBER"]);
+        let text = |at: usize| result.rows[at][1].as_str().map(str::trim_end);
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!([text(0), text(1)], [None, Some("<a n=\"1\"/>")]);
+
+        let none = format!("SELECT x FROM {name} WHERE id = 9");
+        let response = run(&conn, &[&none], RunOptions::default()).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(response.results[0].column_types, ["XMLTYPE"]);
+
+        let locked = format!("SELECT x FROM {name} WHERE id = 2 FOR UPDATE");
+        let response = run(&conn, &[&locked], RunOptions::default()).await;
+        assert!(response.errors[0].message.contains("XMLSERIALIZE"));
+        rows(&conn, &format!("DROP TABLE {name} PURGE")).await;
     }
 
     #[tokio::test]
