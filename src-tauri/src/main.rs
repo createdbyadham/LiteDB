@@ -515,6 +515,9 @@ fn main() {
                 .level_for("rustls", log::LevelFilter::Warn)
                 .level_for("tungstenite", log::LevelFilter::Warn)
                 .level_for("sqlx", log::LevelFilter::Warn)
+                // It writes down every error the server sends, and those can
+                // quote the values in a row.
+                .level_for("tiberius", log::LevelFilter::Off)
                 .build(),
         )
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -539,6 +542,8 @@ fn main() {
             db::db_open_file,
             db::db_open_postgres,
             db::db_open_mysql,
+            db::db_open_mssql,
+            db::db_open_oracle,
             db::db_close,
             db::db_run,
             db::db_cancel,

@@ -266,9 +266,34 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d litedb"
           --health-interval 5s --health-timeout 5s --health-retries 30
+      # Developer edition, which is free for tests.
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: LiteDB-test-1
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P LiteDB-test-1 -C -b -Q 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      oracle:
+        image: gvenzl/oracle-free:slim-faststart
+        env:
+          ORACLE_PASSWORD: litedb
+          APP_USER: litedb
+          APP_USER_PASSWORD: litedb
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd "healthcheck.sh"
+          --health-interval 5s --health-timeout 5s --health-retries 60
     env:
       EVAL_MYSQL_URL: mysql://root:litedb@127.0.0.1:3306/litedb
       EVAL_POSTGRES_URL: postgres://postgres:litedb@127.0.0.1:5432/litedb
+      EVAL_MSSQL_URL: mssql://sa:LiteDB-test-1@127.0.0.1:1433/master
+      EVAL_ORACLE_URL: oracle://litedb:litedb@127.0.0.1:1521/FREEPDB1
     defaults:
       run:
         working-directory: src-tauri
@@ -293,8 +318,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       # The native SQLite engine against real files: row limits, rollback,
-      # cancel, data_version. The MySQL and Postgres engines against the
-      # services above, since how a server sends a numeric, a date or an enum
-      # back only shows on a real one.
+      # cancel, data_version. The server engines against the services above,
+      # since how a server sends a numeric, a date or an enum back only shows
+      # on a real one.
       - name: Test
         run: cargo test

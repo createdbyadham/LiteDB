@@ -7,14 +7,18 @@
 //!
 //! Postgres keeps a small pool for the grid and metadata, plus one dedicated
 //! session per connection for the SQL editor, so a `BEGIN` typed in the editor
-//! stays on the connection that will see the `COMMIT`. MySQL and MariaDB work
-//! the same way (mysql.rs).
+//! stays on the connection that will see the `COMMIT`. MySQL and MariaDB
+//! (mysql.rs), SQL Server (mssql.rs) and Oracle (oracle.rs) work the same way.
 
 pub mod datafile;
+pub mod mssql;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
+mod scan;
 pub mod sqlite;
 pub mod ssh;
+mod tls;
 pub mod value;
 
 use serde::{Deserialize, Serialize};
@@ -45,13 +49,15 @@ pub struct RunOptions {
     pub stop_at_limit: bool,
     /// Send blobs whole rather than as a size (exports).
     pub full_blobs: bool,
-    /// Postgres: run on the editor's own session instead of the pool.
+    /// Servers: run on the editor's own session instead of the pool.
     pub session: bool,
     /// Change nothing, whatever the SQL says. SQLite refuses any statement
     /// that would write and sets `query_only` for the run; Postgres runs on
     /// the pool in a READ ONLY transaction that is always rolled back, one
     /// statement per string. For agents' reads, where the classifier that
-    /// decided this was a read is the thing being guarded against.
+    /// decided this was a read is the thing being guarded against. MySQL and
+    /// Oracle do as Postgres does. SQL Server has no READ ONLY transaction:
+    /// only a single SELECT gets past its scanner, and is rolled back.
     pub read_only: bool,
     /// With `transaction`: roll the run back if its INSERT, UPDATE and DELETE
     /// statements change more rows than this. The limit agents' direct writes
@@ -103,7 +109,8 @@ impl StatementResult {
 pub struct RunError {
     pub statement: usize,
     pub message: String,
-    /// SQLSTATE for Postgres, the extended result code name for SQLite.
+    /// SQLSTATE for Postgres, the extended result code name for SQLite, the
+    /// error number for SQL Server, and ORA-00942 and the like for Oracle.
     pub code: Option<String>,
     pub cancelled: bool,
     /// 1-based character offset of the error in the statement, when known.
@@ -141,6 +148,8 @@ pub enum Connection {
     Sqlite(sqlite::SqliteConn),
     Postgres(Box<postgres::PgConn>),
     MySql(Box<mysql::MyConn>),
+    MsSql(Box<mssql::MsConn>),
+    Oracle(Box<oracle::OraConn>),
 }
 
 /// What `db_cancel` needs to stop a run.
@@ -167,6 +176,18 @@ pub enum Canceller {
     MySql {
         pool: sqlx::MySqlPool,
         id: u64,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// SQL Server: the run is selecting on this notify, and asks the server to
+    /// stop on the connection it is reading from.
+    MsSql {
+        notify: Arc<tokio::sync::Notify>,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// Oracle: a break on the connection running it, sent by the thread that
+    /// waits for the answer.
+    Oracle {
+        stop: Arc<oracle::Stop>,
         cancelled: Arc<AtomicBool>,
     },
 }
@@ -244,6 +265,16 @@ impl DbState {
                 mysql::kill_query(&pool, id).await?;
                 Ok(true)
             }
+            Some(Canceller::MsSql { notify, cancelled }) => {
+                cancelled.store(true, Ordering::SeqCst);
+                notify.notify_one();
+                Ok(true)
+            }
+            Some(Canceller::Oracle { stop, cancelled }) => {
+                cancelled.store(true, Ordering::SeqCst);
+                stop.cancel();
+                Ok(true)
+            }
             Some(Canceller::PostgresDetach { notify, cancelled }) => {
                 // No server process is signalled. The run is selecting on this
                 // notify, including a statement that has not produced a row.
@@ -267,6 +298,8 @@ async fn close_connection(conn: Arc<Connection>) {
     match conn.as_ref() {
         Connection::Postgres(pg) => pg.close().await,
         Connection::MySql(my) => my.close().await,
+        Connection::MsSql(ms) => ms.close().await,
+        Connection::Oracle(ora) => ora.close().await,
         Connection::Sqlite(_) => {}
     }
     // SQLite closes when the last Arc drops; a query still running holds one.
@@ -473,6 +506,48 @@ pub async fn db_open_mysql(
 }
 
 #[tauri::command]
+pub async fn db_open_mssql(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    id: String,
+    config: mssql::MsSqlConnectConfig,
+) -> Result<OpenInfo, String> {
+    let known_hosts = app
+        .path()
+        .app_local_data_dir()
+        .map(|d| d.join("known_hosts"))
+        .map_err(|e| e.to_string())?;
+    let (conn, info) = mssql::MsConn::open(config, known_hosts).await?;
+    let info = OpenInfo {
+        id: id.clone(),
+        ..info
+    };
+    state.insert(id, Connection::MsSql(Box::new(conn))).await;
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn db_open_oracle(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    id: String,
+    config: oracle::OracleConnectConfig,
+) -> Result<OpenInfo, String> {
+    let known_hosts = app
+        .path()
+        .app_local_data_dir()
+        .map(|d| d.join("known_hosts"))
+        .map_err(|e| e.to_string())?;
+    let (conn, info) = oracle::OraConn::open(config, known_hosts).await?;
+    let info = OpenInfo {
+        id: id.clone(),
+        ..info
+    };
+    state.insert(id, Connection::Oracle(Box::new(conn))).await;
+    Ok(info)
+}
+
+#[tauri::command]
 pub async fn db_close(state: State<'_, DbState>, id: String) -> Result<(), String> {
     let removed = state.connections.write().await.remove(&id);
     if let Some(conn) = removed {
@@ -530,6 +605,20 @@ pub async fn db_run(
             state.unregister(&options.query_id);
             outcome?
         }
+        Connection::MsSql(ms) => {
+            let outcome = ms
+                .run(&state, &statements, &options, cancelled.clone())
+                .await;
+            state.unregister(&options.query_id);
+            outcome?
+        }
+        Connection::Oracle(ora) => {
+            let outcome = ora
+                .run(&state, &statements, &options, cancelled.clone())
+                .await;
+            state.unregister(&options.query_id);
+            outcome?
+        }
     };
     response.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(response)
@@ -542,12 +631,25 @@ pub async fn db_cancel(state: State<'_, DbState>, query_id: String) -> Result<bo
 }
 
 /// SQLite's `data_version`: changes when another connection writes the file.
-/// None for Postgres, and while a query holds the connection.
+/// None for the servers, and while a query holds the connection.
 #[tauri::command]
 pub async fn db_data_version(state: State<'_, DbState>, id: String) -> Result<Option<i64>, String> {
     let conn = state.get(&id).await?;
     match conn.as_ref() {
         Connection::Sqlite(sqlite) => Ok(sqlite.data_version()),
-        Connection::Postgres(_) | Connection::MySql(_) => Ok(None),
+        Connection::Postgres(_)
+        | Connection::MySql(_)
+        | Connection::MsSql(_)
+        | Connection::Oracle(_) => Ok(None),
     }
+}
+
+/// The password in a test server's address.
+#[cfg(test)]
+fn test_password(url: &url::Url) -> String {
+    let query = format!("password={}", url.password().unwrap_or_default());
+    url::form_urlencoded::parse(query.as_bytes())
+        .next()
+        .map(|(_, password)| password.into_owned())
+        .unwrap_or_default()
 }
