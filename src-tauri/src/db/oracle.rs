@@ -44,6 +44,10 @@ const PING_AFTER: Duration = Duration::from_secs(15);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 /// How long a goodbye, or a sign of life, may take.
 const GOODBYE_LIMIT: Duration = Duration::from_secs(5);
+/// Oracle keeps when a table was made or changed to the second or so, and a READ
+/// ONLY transaction that starts within it cannot read the table yet (ORA-01466).
+/// How long such a read is tried again.
+const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// Rows fetched at a time.
 const PAGE: u32 = 200;
 
@@ -806,12 +810,24 @@ fn run_read_only(link: &Link, job: &Job) -> Ran {
             // Its plan could not be written in a READ ONLY transaction.
             explain(link, index, sql, rest, job)
         } else {
-            if let Err(e) = link.conn.execute("SET TRANSACTION READ ONLY", &[]) {
-                ran.broken = true;
-                ran.response.errors.push(run_error(index, &e, |_| None));
-                break;
+            let asked = Instant::now();
+            loop {
+                if let Err(e) = link.conn.execute("SET TRANSACTION READ ONLY", &[]) {
+                    ran.broken = true;
+                    ran.response.errors.push(run_error(index, &e, |_| None));
+                    return ran;
+                }
+                let out = run_one(link, index, sql, job);
+                let code = out.failure.as_ref().and_then(|f| f.code.as_deref());
+                let again = code == Some("ORA-01466")
+                    && !out.broken
+                    && !job.is_cancelled()
+                    && asked.elapsed() < SETTLE_LIMIT;
+                if !again || link.conn.rollback().is_err() {
+                    break out;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            run_one(link, index, sql, job)
         };
         if !out.broken && link.conn.rollback().is_err() {
             out.broken = true;
@@ -2086,10 +2102,14 @@ mod tests {
             let refused = run(&conn, &[&sql], read_only()).await;
             assert_eq!(refused.errors[0].code.as_deref(), Some("ReadOnly"), "{sql}");
         }
+        // A table changed just now can be read at once.
         let read = format!("SELECT COUNT(*) FROM {t}");
-        let response = run(&conn, &[&read, &read], read_only()).await;
-        assert!(response.errors.is_empty(), "{:?}", response.errors);
-        assert_eq!(response.results[1].rows, [[json!(3)]]);
+        for i in 0..8 {
+            rows(&conn, &format!("ALTER TABLE {t} ADD c{i} INT")).await;
+            let response = run(&conn, &[&read, &read], read_only()).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert_eq!(response.results[1].rows, [[json!(3)]]);
+        }
         // The connection writes again afterwards.
         rows(&conn, &format!("DELETE FROM {t}")).await;
         assert_eq!(count(&conn, &t).await, json!(0));
