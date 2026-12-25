@@ -4,6 +4,7 @@
 
 import { ConfigError, loadConfig } from '../../../mcp/src/config';
 import { buildDiffQuery } from '../agentApproval';
+import { planText } from '../impactPreview';
 import { appOnlyMessage, parseHandoff } from '../mcpHandoff';
 import { BYTES_FUNCTION } from '../plsql';
 import { levelBy, type ColumnLevel } from '../privacy/columns';
@@ -319,6 +320,13 @@ export async function dialectChecks(check: Check): Promise<void> {
     ];
     const unlike = samples.filter(([dialect, sql, want]) => sample(dialect, sql) !== want).map(([dialect, sql]) => `${sql} -> ${sample(dialect, sql)}`);
     check('the rows a change touches are asked for in the dialect, and a sequence is left alone', !unlike.length, unlike.join('\n'));
+
+    // A plan in the editor: the XML of one read, the other's table kept as it is drawn.
+    const xml = '<ShowPlanXML><RelOp PhysicalOp="Nested Loops" EstimateRows="30"><RelOp PhysicalOp="Index Seek" EstimateRows="7.6"><Object Table="[orders]" Index="[a&amp;b]"/></RelOp></RelOp></ShowPlanXML>';
+    const drawn = [['| Id  | Operation |'], ['|   0 |  SELECT   |']];
+    check('a plan is shown as lines, set in by depth', planText('explain SELECT 1', [[xml]], 'mssql') === 'Nested Loops (rows=30)\n  Index Seek on [orders], index [a&b] (rows=8)', String(planText('explain SELECT 1', [[xml]], 'mssql')));
+    check('and a table drawn in text keeps its spaces', planText('EXPLAIN SELECT 1', drawn, 'oracle') === '| Id  | Operation |\n|   0 |  SELECT   |');
+    check('a column named plan is no plan, and other engines show theirs as before', planText('SELECT plan FROM t', [['gold']], 'oracle') === null && planText('EXPLAIN SELECT 1', [['Seq Scan']], 'postgres') === null);
 
     // The npm server has no driver for them, and says what has.
     const said = (work: () => unknown) => {

@@ -12,6 +12,7 @@ import { toast } from '@/hooks/use-toast';
 import type { RunError, StatementResult } from '@/lib/db/native';
 import type { SqlDialect } from '@/lib/schemaTypes';
 import { COPY_FORMATS, cellText, formatRows, type CopyFormat } from '@/lib/db/sqlLiteral';
+import { planText } from '@/lib/impactPreview';
 
 export interface RunOutcome {
   statements: string[];
@@ -88,6 +89,7 @@ export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError,
   }
 
   const current = resultSets[selected];
+  const plan = current ? planText(outcome.statements[current.statement] ?? '', current.rows, dialect) : null;
   const changed = outcome.results.reduce((n, r) => (outcome.writes[r.statement] ? n + r.rowsAffected : n), 0);
   const anyWrites = outcome.writes.some(Boolean);
   const error = outcome.errors[0];
@@ -176,7 +178,7 @@ export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError,
         <div className="ml-auto flex items-center gap-2">
           {current && (
             <span className="text-muted-foreground tabular-nums">
-              {plural(current.rows.length, 'row')}
+              {plan === null ? plural(current.rows.length, 'row') : 'Plan, nothing was run'}
               {current.truncated && outcome.limit !== null && (
                 <span className="ml-1 text-warning" title="Raise the row limit in the toolbar to see more">
                   (limit {outcome.limit.toLocaleString()} reached)
@@ -241,7 +243,9 @@ export function ResultPanel({ outcome, running, onCancel, onFix, onExplainError,
       )}
 
       <div className="min-h-0 flex-1">
-        {current ? (
+        {plan !== null ? (
+          <pre className="h-full select-text overflow-auto p-3 font-mono text-xs leading-relaxed">{plan}</pre>
+        ) : current ? (
           <DataGrid
             columns={current.columns.map((c, i) => ({ key: `${i}:${c}`, title: c, type: current.columnTypes[i] }))}
             rows={current.rows}

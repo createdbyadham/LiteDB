@@ -260,6 +260,17 @@ export function readMsSqlPlan(rows: Rows): { rows: number | null; text: string |
     return { rows: first, text: text || null };
 }
 
+/**
+ * What an EXPLAIN run in the editor shows on SQL Server and Oracle, as lines of
+ * fixed-width text, or null for a result that is no plan. The drivers answer it
+ * with a single column: XML on SQL Server, a table drawn in text on Oracle.
+ */
+export function planText(statement: string, rows: unknown[][], dialect: SqlDialect): string | null {
+    if ((dialect !== 'mssql' && dialect !== 'oracle') || !/^\s*EXPLAIN\b/i.test(statement)) return null;
+    if (rows.length === 0 || rows.some((row) => row.length !== 1)) return null;
+    return dialect === 'mssql' ? readMsSqlPlan(rows).text : rows.map((row) => String(row[0] ?? '')).join('\n');
+}
+
 /** Oracle's plan, which comes as a table drawn in text. Its first line is the whole statement, with the rows it expects. */
 export function readOraclePlan(rows: Rows): { rows: number | null; text: string | null } {
     if (!rows || rows.length === 0) return { rows: null, text: null };
