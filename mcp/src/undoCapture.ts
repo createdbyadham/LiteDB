@@ -19,6 +19,7 @@
 import { buildDiffQuery } from '../../src/lib/agentApproval';
 import { typeWords } from '../../src/lib/db/cellParse';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
+import { openTransaction } from '../../src/lib/sqlDialect';
 import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import {
     encodeValue,
@@ -341,16 +342,21 @@ async function imageUndo(
 }
 
 /** What lets a transaction's two pictures differ by its own work alone. */
-export const isolationFor = (dialect: Database['dialect']): string[] =>
-    dialect === 'postgres' ? ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'] : dialect === 'oracle' ? ['SET TRANSACTION ISOLATION LEVEL SERIALIZABLE'] : [];
+export function isolationFor(dialect: Database['dialect'], attempt = 0): string[] {
+    if (dialect === 'postgres') return ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'];
+    if (dialect !== 'oracle') return [];
+    return [attempt < ISOLATED_TRIES ? 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE' : 'SET TRANSACTION READ WRITE'];
+}
 
 /**
  * How often such a write is tried again. The last time, Oracle goes without:
  * it also refuses the first rows of a new table that way, with nobody about.
  */
 export const ISOLATED_TRIES = 4;
-export const isolationOf = (isolation: string[], attempt: number, dialect: Database['dialect']): string[] =>
-    dialect === 'oracle' && attempt >= ISOLATED_TRIES ? ['SET TRANSACTION READ WRITE'] : isolation;
+
+/** The statements that open a transaction for one write and its pictures. In Oracle the isolation is what opens it. */
+export const beginFor = (dialect: Database['dialect'], attempt: number): string[] =>
+    dialect === 'oracle' ? isolationFor(dialect, attempt) : [openTransaction(dialect), ...isolationFor(dialect, attempt)];
 
 /** The server refused because someone changed the same row meanwhile, or two waited for each other. Nothing ran. */
 export const isSerializationFailure = (message: string): boolean => /could not serialize access|can't serialize access|ORA-08177|deadlock victim/i.test(message);
@@ -367,7 +373,7 @@ export async function runPictured(
 ): Promise<{ results: QueryResult[]; link: string | null }> {
     const { queries, taken } = around;
     for (let attempt = 0; ; attempt++) {
-        const isolation = isolationOf(isolationFor(db.dialect), attempt, db.dialect);
+        const isolation = isolationFor(db.dialect, attempt);
         const all = [...isolation, ...queries, ...sqls, ...queries];
         const from = isolation.length;
         try {

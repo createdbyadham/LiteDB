@@ -12,6 +12,7 @@ import { emitAppCommand } from '@/lib/commands';
 import { mascot } from '@/lib/mascot';
 import { evaluateScript, type GateDecision } from '@/lib/sqlPolicy';
 import type { StatementKind } from '@/lib/sqlClassifier';
+import { DIALECT_NAMES } from '@/lib/sqlDialect';
 import { activePolicy, auditableStatements, recordDecision, ReadOnlyConnectionError } from '@/lib/queryGate';
 import { dbCancel, newQueryId, type RunError } from '@/lib/db/native';
 import { countsRows, statementOutcomes } from '@/lib/db/runWithUndo';
@@ -338,8 +339,10 @@ export function RunSqlFileDialog({ open, onOpenChange, conn, onRan }: RunSqlFile
     ? null
     : plan.asWritten === 'transactions'
       ? 'The file opens and closes transactions of its own, so it runs as written: if a statement fails, what the file committed before it stays.'
-      : plan.asWritten === 'mysql-commits'
-        ? 'MySQL commits at each CREATE, ALTER and DROP, so the file runs as written, a statement at a time: if one fails, what ran before it stays.'
+      : plan.asWritten === 'commits'
+        ? `${
+            conn.dialect === 'mssql' ? 'SQL Server refuses some of these statements inside a transaction' : `${DIALECT_NAMES[conn.dialect]} commits at each CREATE, ALTER and DROP`
+          }, so the file runs as written, a statement at a time: if one fails, what ran before it stays.`
         : 'Runs in one transaction: if a statement fails, nothing from the file is kept.';
   /** On SQLite's one connection the file could not start; elsewhere it would wait on the editor's locks. */
   const editorBusy = conn.inTransaction;

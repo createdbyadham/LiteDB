@@ -4,7 +4,7 @@
 // scripts written by hand.
 
 import type { SqlDialect } from './schemaTypes';
-import type { StatementClassification, StatementKind } from './sqlClassifier';
+import { notAtomic, type StatementClassification, type StatementKind } from './sqlClassifier';
 
 /** Larger files are for the database's own command-line tool, which streams them. */
 export const SQL_FILE_MAX_BYTES = 50 * 1024 * 1024;
@@ -14,9 +14,24 @@ export const SQL_FILE_MAX_BYTES = 50 * 1024 * 1024;
  */
 export const SQL_FILE_EDITOR_MAX_CHARS = 200_000;
 
-const TRANSACTION = /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|END|SAVEPOINT|RELEASE|ABORT)\b/i;
-const OPENS = /^\s*(BEGIN|START\s+TRANSACTION)\b/i;
-const CLOSES = /^\s*(COMMIT|END)\b/i;
+/** Statements about a transaction, and which of them open and close one. */
+const COMMON = {
+    any: /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|END|SAVEPOINT|RELEASE|ABORT)\b/i,
+    opens: /^\s*(BEGIN|START\s+TRANSACTION)\b/i,
+    closes: /^\s*(COMMIT|END)\b/i,
+};
+const CONTROL: Record<SqlDialect, typeof COMMON> = {
+    sqlite: COMMON,
+    postgres: COMMON,
+    mysql: COMMON,
+    // BEGIN alone starts a block in these two.
+    mssql: {
+        any: /^\s*(BEGIN\s+(DISTRIBUTED\s+)?TRAN(SACTION)?|COMMIT|ROLLBACK|SAVE\s+TRAN(SACTION)?)\b/i,
+        opens: /^\s*BEGIN\s+TRAN(SACTION)?\b/i,
+        closes: /^\s*COMMIT\b/i,
+    },
+    oracle: { any: /^\s*(SET\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT)\b/i, opens: /^\s*SET\s+TRANSACTION\b/i, closes: /^\s*COMMIT\b/i },
+};
 // What MySQL commits at on its own, as IMPLICIT_COMMIT in src-tauri/src/db/mysql.rs
 // has it, executable comments included: the engine refuses such a script as
 // one transaction, since its ROLLBACK could not undo what came before.
@@ -31,11 +46,11 @@ export interface SqlFilePlan {
     transaction: boolean;
     /**
      * Why it runs as written instead: the file opens and closes transactions
-     * of its own partway through, or it is for MySQL and holds statements
-     * MySQL commits at.
+     * of its own partway through, or it holds statements the engine commits
+     * at, or refuses inside a transaction.
      */
-    asWritten: 'transactions' | 'mysql-commits' | null;
-    /** The file's own BEGIN and COMMIT around everything, which LiteDB's transaction replaces. */
+    asWritten: 'transactions' | 'commits' | null;
+    /** The file's own BEGIN and COMMIT around everything, or COMMIT after it, which LiteDB's transaction replaces. */
     unwrapped: boolean;
 }
 
@@ -49,16 +64,19 @@ export interface SqlFilePlan {
  * is run as written: wrapping it would turn its COMMIT into an early end of
  * LiteDB's transaction, or an error, depending on the engine. So is a MySQL
  * file with a CREATE, ALTER or DROP in it, which MySQL commits at, as are
- * mysqldump's files with their executable comments.
+ * mysqldump's files with their executable comments, and an Oracle file with
+ * any of them. Oracle opens a transaction by itself, so a file for it that is
+ * one transaction has only the COMMIT at its end.
  */
 export function planSqlFile(text: string, statements: StatementClassification[], dialect: SqlDialect): SqlFilePlan {
-    const control = statements.flatMap((s, i) => (TRANSACTION.test(s.sql) ? [i] : []));
-    const [open, close] = control;
+    const about = CONTROL[dialect];
+    const control = statements.flatMap((s, i) => (about.any.test(s.sql) ? [i] : []));
+    const onlyCloses = dialect === 'oracle' && control.length === 1;
+    const [open, close] = onlyCloses ? [-1, control[0]] : control;
     const unwrapped =
-        control.length === 2 &&
-        OPENS.test(statements[open].sql) &&
-        CLOSES.test(statements[close].sql) &&
-        statements.slice(0, open).every((s) => s.kind === 'session') &&
+        (onlyCloses || (control.length === 2 && about.opens.test(statements[open].sql))) &&
+        about.closes.test(statements[close].sql) &&
+        statements.slice(0, Math.max(0, open)).every((s) => s.kind === 'session') &&
         statements.slice(close + 1).every((s) => s.kind === 'session');
 
     const offsets: number[] = [];
@@ -72,7 +90,11 @@ export function planSqlFile(text: string, statements: StatementClassification[],
     const keep = (_: unknown, i: number) => !unwrapped || (i !== open && i !== close);
     const run = statements.filter(keep);
     const asWritten =
-        control.length > 0 && !unwrapped ? 'transactions' : dialect === 'mysql' && run.some((s) => MYSQL_COMMITS.test(s.sql)) ? 'mysql-commits' : null;
+        control.length > 0 && !unwrapped
+            ? 'transactions'
+            : dialect === 'mysql'
+              ? run.some((s) => MYSQL_COMMITS.test(s.sql)) ? 'commits' : null
+              : notAtomic(run.map((s) => s.sql), dialect) ? 'commits' : null;
     // Run as written, a file keeps its BEGIN and COMMIT.
     if (asWritten) return { statements, offsets, transaction: false, asWritten, unwrapped: false };
     return { statements: run, offsets: offsets.filter(keep), transaction: true, asWritten, unwrapped };

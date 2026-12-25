@@ -33,6 +33,10 @@ export const DIALECT_NOTE: Partial<Record<SqlDialect, string>> = {
     oracle: "Limit rows with FETCH FIRST n ROWS ONLY. There is no LIMIT, no AS before a table alias, and an empty string is NULL. Write dates as DATE '2026-01-31'.",
 };
 
+/** What opens a transaction when each statement is sent by itself. */
+export const openTransaction = (dialect: SqlDialect): string =>
+    dialect === 'mssql' ? 'BEGIN TRANSACTION' : dialect === 'oracle' ? 'SET TRANSACTION READ WRITE' : 'BEGIN';
+
 /** A server, with schemas, sign-in and more than one database, rather than a file. */
 export const isServer = (dialect: SqlDialect): boolean => dialect !== 'sqlite';
 

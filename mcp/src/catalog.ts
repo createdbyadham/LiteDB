@@ -115,6 +115,8 @@ export interface Database {
     hasPgVector(): Promise<boolean>;
     /** Quote an identifier for this dialect. */
     quote(identifier: string): string;
+    /** A listed table as SQL: quoted, with its schema when it is not in the default one. */
+    tableSql(table: string): string;
     /**
      * Make committed writes visible to other processes watching the file.
      * Only does anything for SQLite in WAL mode, see SqliteDatabase.
@@ -287,6 +289,10 @@ export abstract class SqliteCatalog implements Database {
     quote(identifier: string): string {
         return quoteIdent(identifier);
     }
+
+    tableSql(table: string): string {
+        return quoteIdent(table);
+    }
 }
 
 /** Postgres's catalog, over whatever runs the SQL. */
@@ -443,6 +449,11 @@ export abstract class PostgresCatalog implements Database {
     quote(identifier: string): string {
         return quoteIdent(identifier);
     }
+
+    tableSql(table: string): string {
+        const at = this.locations.get(table);
+        return at ? `${quoteIdent(at.schema)}.${quoteIdent(at.table)}` : quoteIdent(table);
+    }
 }
 
 /** MySQL quotes names with backticks; double quotes are strings there. */
@@ -564,5 +575,10 @@ export abstract class MySqlCatalog implements Database {
 
     quote(identifier: string): string {
         return quoteMySqlIdent(identifier);
+    }
+
+    tableSql(table: string): string {
+        const at = this.locations.get(table);
+        return at ? `${quoteMySqlIdent(at.schema)}.${quoteMySqlIdent(at.table)}` : quoteMySqlIdent(table);
     }
 }

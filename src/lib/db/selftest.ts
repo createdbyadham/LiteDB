@@ -2075,7 +2075,19 @@ function sqlFileChecks(): void {
         'UNLOCK TABLES;',
     ].join('\n');
     const mysql = planOf(mysqlDump, 'mysql');
-    equal('a mysqldump file runs as written, since MySQL commits at its statements', [mysql.transaction, mysql.asWritten], [false, 'mysql-commits']);
+    equal('a mysqldump file runs as written, since MySQL commits at its statements', [mysql.transaction, mysql.asWritten], [false, 'commits']);
+    // SQL*Plus and sqlcmd files: Oracle needs no BEGIN, and a T-SQL BEGIN alone opens a block.
+    const shape = (text: string, dialect: SqlDialect) => {
+        const { transaction, asWritten, unwrapped, statements } = planOf(text, dialect);
+        return [transaction, asWritten, unwrapped, statements.length];
+    };
+    equal('an Oracle file of rows and a COMMIT is one transaction', shape("INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nCOMMIT;\n", 'oracle'), [true, null, true, 2]);
+    equal('one with tables runs as written, since Oracle commits at them', shape('CREATE TABLE t (a NUMBER);\nINSERT INTO t VALUES (1);\nCOMMIT;\n', 'oracle'), [false, 'commits', false, 3]);
+    equal('so does one that commits partway', shape('INSERT INTO t VALUES (1);\nCOMMIT;\nINSERT INTO t VALUES (2);\nCOMMIT;\n', 'oracle'), [false, 'transactions', false, 4]);
+    equal('a PL/SQL block is not the start of a transaction', shape("BEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\nINSERT INTO t VALUES (2);\n", 'oracle'), [true, null, false, 2]);
+    equal('a SQL Server file with tables is one transaction', shape('BEGIN TRANSACTION;\nCREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\nCOMMIT TRANSACTION;\nGO\n', 'mssql'), [true, null, true, 2]);
+    equal('a T-SQL block is not the start of one', shape('BEGIN\n  INSERT INTO t VALUES (1);\nEND\nGO\nINSERT INTO t VALUES (2);\n', 'mssql'), [true, null, false, 2]);
+    equal('CREATE DATABASE runs outside one', shape('CREATE DATABASE d;\nGO\nCREATE TABLE t (a INT);\n', 'mssql'), [false, 'commits', false, 2]);
     const drops = describeSqlFile(mysql.statements).find((g) => g.label.startsWith('Drops'));
     equal('its DROP reads as destructive, the table without its quotes', [drops?.label, drops?.kind, drops?.tables], ['Drops 1 table', 'destructive', ['t']]);
     equal('MySQL rows alone still run in one transaction', planOf('INSERT INTO t VALUES (1);\nUPDATE t SET a = 2 WHERE id = 1;', 'mysql').transaction, true);

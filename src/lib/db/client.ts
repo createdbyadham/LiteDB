@@ -25,7 +25,7 @@ import { assertWritable } from '@/lib/queryGate';
 import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
 import { dbClose, dbRun, QueryError, type RunOptions, type RunResponse, type StatementResult } from './native';
 import { sqlLiteral } from './sqlLiteral';
-import { isSerializationFailure } from '../../../mcp/src/undoCapture';
+import { isolationFor, isSerializationFailure, ISOLATED_TRIES } from '../../../mcp/src/undoCapture';
 import { withReturning, type PreparedWrite, type UndoCollector } from './undoCapture';
 import { columnDefinition, definitionDefault, type ForeignKeyShape, type StructureContext, type TableShape } from './structure';
 
@@ -416,11 +416,12 @@ export abstract class DbClient {
     private async runPictured(statements: string[], prepared?: PreparedWrite, options: RunOptions = {}): Promise<RunResponse> {
         const around = prepared?.around;
         if (!around) return this.run(statements, { ...options, transaction: true });
-        const { queries, isolation, pictures } = around;
-        const first = isolation.length + queries.length;
+        const { queries, dialect, pictures } = around;
         for (let attempt = 0; ; attempt++) {
+            const isolation = isolationFor(dialect, attempt);
+            const first = isolation.length + queries.length;
             const response = await this.run([...isolation, ...queries, ...statements, ...queries], { ...options, transaction: true, maxRows: UNDO_MAX_ROWS * 2 });
-            if (attempt < 4 && response.errors.some((e) => isSerializationFailure(e.message))) continue;
+            if (attempt < ISOLATED_TRIES && response.errors.some((e) => isSerializationFailure(e.message))) continue;
             const rows = (from: number) => queries.map((_, i) => response.results.filter((r) => r.statement === from + i).pop()?.rows ?? []);
             const own = (n: number) => Math.min(Math.max(n - first, 0), statements.length - 1);
             if (response.errors.length === 0) await pictures(rows(isolation.length), rows(first + statements.length));

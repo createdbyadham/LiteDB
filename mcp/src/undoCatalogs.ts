@@ -6,6 +6,7 @@
 
 import { isBytesType, isClrType, isNumberType, isOldDateType } from '../../src/lib/db/mssqlTypes';
 import { oracleKind, oracleTypeName } from '../../src/lib/db/oracleTypes';
+import { textLiteral } from '../../src/lib/sqlDialect';
 import type { ForeignKey, Table } from './undoModel';
 
 /** Where a catalog's rows go. A table not added is left out of everything that names it. */
@@ -55,65 +56,99 @@ export async function sqlServerModel(m: ModelBuilder): Promise<void> {
     )) m.of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
 }
 
+/** What Oracle's dictionary has about keys and indexes. Joined here: its views join slowly, the first time for seconds. */
+export async function oracleKeys(rows: ModelBuilder['rows'], owners: string) {
+    const lists = (found: unknown[][]) => {
+        const out = new Map<string, string[]>();
+        for (const r of found) out.set(`${str(r[0])}.${str(r[1])}`, [...(out.get(`${str(r[0])}.${str(r[1])}`) ?? []), str(r[2])]);
+        return (owner: unknown, name: unknown) => out.get(`${str(owner)}.${str(name)}`) ?? [];
+    };
+    const [constraints, columns, indexes, indexed] = await Promise.all([
+        rows(`SELECT c.owner, c.table_name, c.constraint_name, c.constraint_type, c.r_owner, c.r_constraint_name, c.delete_rule, c.status, c.index_name, c.generated, c.search_condition_vc
+              FROM all_constraints c WHERE ${owners.replace(/@/g, 'c.owner')} AND c.constraint_type IN ('P', 'U', 'R', 'C') AND c.table_name NOT LIKE 'BIN$%'`),
+        rows(`SELECT k.owner, k.constraint_name, k.column_name FROM all_cons_columns k WHERE ${owners.replace(/@/g, 'k.owner')} ORDER BY k.owner, k.constraint_name, k.position`),
+        rows(`SELECT i.table_owner, i.table_name, i.owner, i.index_name, i.uniqueness, i.index_type FROM all_indexes i WHERE ${owners.replace(/@/g, 'i.table_owner')} AND i.table_name NOT LIKE 'BIN$%'`),
+        rows(`SELECT k.index_owner, k.index_name, k.column_name FROM all_ind_columns k WHERE ${owners.replace(/@/g, 'k.table_owner')} ORDER BY k.index_owner, k.index_name, k.column_position`),
+    ]);
+    const names = lists(columns);
+    const all = constraints.map((r) => ({
+        owner: str(r[0]), table: str(r[1]), name: str(r[2]), type: str(r[3]), parentOwner: str(r[4]), parentKey: str(r[5]), deleteRule: str(r[6]), enabled: str(r[7]) === 'ENABLED', index: str(r[8]),
+        madeUp: str(r[9]) === 'GENERATED NAME', condition: str(r[10]), columns: names(r[0], r[2]),
+    }));
+    const byName = new Map(all.map((c) => [`${c.owner}.${c.name}`, c]));
+    return {
+        constraints: all.map((c) => ({ ...c, parent: byName.get(`${c.parentOwner}.${c.parentKey}`) })),
+        indexes: indexes.map((r) => ({ owner: str(r[0]), table: str(r[1]), schema: str(r[2]), name: str(r[3]), unique: str(r[4]) === 'UNIQUE', type: str(r[5]), columns: lists(indexed)(r[2], r[3]) })),
+    };
+}
+
+/** A line of code from the catalog. Oracle leaves a NUL at the end of a trigger it has renamed, which it then refuses to read back. */
+export const sourceLine = (text: unknown): string => str(text).replace(/\0/g, '');
+
 export async function oracleModel(m: ModelBuilder): Promise<void> {
-    const own = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')";
     // The schemas people made. Oracle's own hold thousands of tables nobody's statement means.
-    const users = (column: string) => `(${column} = ${own} OR ${column} IN (SELECT username FROM all_users WHERE oracle_maintained = 'N'))`;
-    for (const r of await m.rows(
-        `SELECT t.owner, t.table_name, CASE WHEN v.mview_name IS NULL THEN 'T' ELSE 'V' END, CASE WHEN t.owner = ${own} THEN 1 ELSE 0 END, v.query_len
-         FROM all_tables t LEFT JOIN all_mviews v ON v.owner = t.owner AND v.mview_name = t.table_name
-         WHERE ${users('t.owner')} AND t.nested = 'NO' AND t.secondary = 'N' AND t.dropped = 'NO' AND (t.iot_type IS NULL OR t.iot_type = 'IOT')`,
-    )) m.add(str(r[0]), str(r[1]), str(r[2]) === 'V' ? 'view' : 'table', yes(r[3]));
-    for (const r of await m.rows(`SELECT v.owner, v.view_name, CASE WHEN v.owner = ${own} THEN 1 ELSE 0 END, v.text_vc FROM all_views v WHERE ${users('v.owner')}`)) {
-        m.add(str(r[0]), str(r[1]), 'view', yes(r[2]), str(r[3]));
-    }
-    for (const r of await m.rows(
-        `SELECT s.synonym_name, s.table_owner, s.table_name FROM all_synonyms s WHERE s.owner IN (${own}, 'PUBLIC') AND s.db_link IS NULL AND ${users('s.table_owner')}
-         ORDER BY CASE WHEN s.owner = 'PUBLIC' THEN 1 ELSE 0 END`,
-    )) m.alias(str(r[0]), r[1], r[2]);
-    for (const r of await m.rows(
-        `SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.virtual_column
-         FROM all_tab_cols c WHERE ${users('c.owner')} AND c.hidden_column = 'NO' AND c.table_name NOT LIKE 'BIN$%' ORDER BY c.owner, c.table_name, c.column_id`,
-    )) {
+    // Named one by one: as a query inside each of these it takes a second a time.
+    const [schemas, [[current, charset]]] = await Promise.all([
+        m.rows("SELECT u.username FROM all_users u WHERE u.oracle_maintained = 'N' ORDER BY u.username"),
+        m.rows("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), p.value FROM nls_database_parameters p WHERE p.parameter = 'NLS_CHARACTERSET'"),
+    ]);
+    const own = textLiteral(str(current), 'oracle');
+    const users = `(@ IN (${[...new Set([str(current), ...schemas.map((r) => str(r[0]))])].slice(0, 999).map((name) => textLiteral(name, 'oracle')).join(', ')}))`;
+    const of = (column: string) => users.replace('@', column);
+    const [tables, copies, views, synonyms, columns, identities, keys, source, triggers] = await Promise.all([
+        m.rows(`SELECT t.owner, t.table_name FROM all_tables t WHERE ${of('t.owner')} AND t.nested = 'NO' AND t.secondary = 'N' AND t.dropped = 'NO' AND (t.iot_type IS NULL OR t.iot_type = 'IOT')`),
+        m.rows(`SELECT v.owner, v.mview_name FROM all_mviews v WHERE ${of('v.owner')}`),
+        m.rows(`SELECT v.owner, v.view_name, v.text_vc FROM all_views v WHERE ${of('v.owner')}`),
+        m.rows(`SELECT s.synonym_name, s.table_owner, s.table_name, s.owner FROM all_synonyms s WHERE ${of('s.table_owner')} AND s.owner IN (${own}, 'PUBLIC') AND s.db_link IS NULL`),
+        m.rows(`SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.virtual_column
+                FROM all_tab_cols c WHERE ${of('c.owner')} AND c.hidden_column = 'NO' AND c.table_name NOT LIKE 'BIN$%' ORDER BY c.owner, c.table_name, c.column_id`),
+        // Only GENERATED ALWAYS refuses a value of one's own.
+        m.rows(`SELECT i.owner, i.table_name, i.column_name FROM all_tab_identity_cols i WHERE ${of('i.owner')} AND i.generation_type = 'ALWAYS'`),
+        oracleKeys(m.rows, users),
+        // The body itself is a LONG, which no expression takes; the source has it line by line.
+        m.rows(`SELECT s.owner, s.name, s.text FROM all_source s WHERE ${of('s.owner')} AND s.type = 'TRIGGER' ORDER BY s.owner, s.name, s.line`),
+        m.rows(`SELECT t.table_owner, t.table_name, t.owner, t.trigger_name FROM all_triggers t WHERE ${of('t.table_owner')} AND t.status = 'ENABLED' AND t.base_object_type IN ('TABLE', 'VIEW')`),
+    ]);
+    const copied = new Set(copies.map((r) => `${str(r[0])}.${str(r[1])}`));
+    const visible = (owner: unknown) => str(owner) === str(current);
+    for (const r of tables) m.add(str(r[0]), str(r[1]), copied.has(`${str(r[0])}.${str(r[1])}`) ? 'view' : 'table', visible(r[0]));
+    for (const r of views) m.add(str(r[0]), str(r[1]), 'view', visible(r[0]), str(r[2]));
+    for (const mine of [true, false]) for (const r of synonyms) if (visible(r[3]) === mine) m.alias(str(r[0]), r[1], r[2]);
+    for (const r of columns) {
         const type = oracleTypeName({
             type: str(r[3]), owner: str(r[4]), length: Number(r[5] ?? 0), chars: Number(r[6] ?? 0), charUsed: str(r[7]),
             precision: r[8] === null ? null : Number(r[8]), scale: r[9] === null ? null : Number(r[9]),
         });
+        // Every statement is sent in the database's own characters, so there national ones would be lost on the way back.
+        const national = /^(NCHAR|NVARCHAR2|NCLOB)/.test(type) && !/UTF/.test(str(charset));
         // An XML column is stored apart, which the catalog calls virtual. It can be written.
-        m.of(r[0], r[1])?.columns.push({ name: str(r[2]), type, generated: yes(r[10]) && !['xml', 'other'].includes(oracleKind(type)) });
+        m.of(r[0], r[1])?.columns.push({ name: str(r[2]), type: national ? `national text in a ${str(charset)} database` : type, generated: yes(r[10]) && !['xml', 'other'].includes(oracleKind(type)) });
     }
-    // Only GENERATED ALWAYS refuses a value of one's own.
-    for (const r of await m.rows(`SELECT i.owner, i.table_name, i.column_name FROM all_tab_identity_cols i WHERE i.generation_type = 'ALWAYS' AND ${users('i.owner')}`)) {
+    for (const r of identities) {
         const table = m.of(r[0], r[1]);
         if (table) table.identity = str(r[2]);
     }
-    for (const r of await m.rows(
-        `SELECT p.owner, p.table_name, p.constraint_name, k.column_name, CASE WHEN p.constraint_type = 'P' THEN 1 ELSE 0 END
-         FROM all_constraints p JOIN all_cons_columns k ON k.owner = p.owner AND k.constraint_name = p.constraint_name
-         WHERE p.constraint_type IN ('P', 'U') AND p.status = 'ENABLED' AND ${users('p.owner')} ORDER BY p.constraint_type, p.owner, p.constraint_name, k.position`,
-    )) m.key(m.of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
-    for (const r of await m.rows(
-        `SELECT i.table_owner, i.table_name, i.index_name, k.column_name FROM all_indexes i JOIN all_ind_columns k ON k.index_owner = i.owner AND k.index_name = i.index_name
-         WHERE i.uniqueness = 'UNIQUE' AND i.index_type = 'NORMAL' AND ${users('i.table_owner')}
-           AND NOT EXISTS (SELECT 1 FROM all_constraints c WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name AND c.constraint_type IN ('P', 'U'))
-         ORDER BY i.owner, i.index_name, k.column_position`,
-    )) m.key(m.of(r[0], r[1]), `index ${str(r[2])}`, str(r[3]));
-    for (const r of await m.rows(
-        `SELECT f.owner, f.table_name, f.constraint_name, p.owner, p.table_name, a.column_name, b.column_name, f.delete_rule
-         FROM all_constraints f JOIN all_constraints p ON p.owner = f.r_owner AND p.constraint_name = f.r_constraint_name
-         JOIN all_cons_columns a ON a.owner = f.owner AND a.constraint_name = f.constraint_name
-         JOIN all_cons_columns b ON b.owner = p.owner AND b.constraint_name = p.constraint_name AND b.position = a.position
-         WHERE f.constraint_type = 'R' AND ${users('f.owner')} ORDER BY f.owner, f.constraint_name, a.position`,
-    )) m.fk(m.of(r[0], r[1]), str(r[2]), m.of(r[3], r[4]), str(r[5]), str(r[6]), /CASCADE|SET/i.test(str(r[7])));
-    // The body itself is a LONG, which no expression takes; the source has it line by line.
-    const bodies = new Map<string, string>();
-    for (const r of await m.rows(`SELECT s.owner, s.name, s.text FROM all_source s WHERE s.type = 'TRIGGER' AND ${users('s.owner')} ORDER BY s.owner, s.name, s.line`)) {
-        const id = `${str(r[0])}.${str(r[1])}`;
-        bodies.set(id, (bodies.get(id) ?? '') + str(r[2]));
+    const keyed = new Set<string>();
+    for (const type of ['P', 'U']) {
+        for (const c of keys.constraints) {
+            if (c.type !== type) continue;
+            keyed.add(`${c.owner}.${c.index}`);
+            if (c.enabled) for (const column of c.columns) m.key(m.of(c.owner, c.table), c.name, column, type === 'P');
+        }
     }
-    for (const r of await m.rows(
-        `SELECT t.table_owner, t.table_name, t.owner, t.trigger_name FROM all_triggers t WHERE t.status = 'ENABLED' AND t.base_object_type IN ('TABLE', 'VIEW') AND ${users('t.table_owner')}`,
-    )) m.of(r[0], r[1])?.triggers.push({ name: str(r[3]), sql: '', body: bodies.get(`${str(r[2])}.${str(r[3])}`) ?? '' });
+    for (const i of keys.indexes) {
+        if (i.unique && i.type === 'NORMAL' && !keyed.has(`${i.owner}.${i.name}`)) for (const column of i.columns) m.key(m.of(i.owner, i.table), `index ${i.name}`, column);
+    }
+    for (const c of keys.constraints) {
+        if (c.type !== 'R' || !c.parent) continue;
+        for (const [i, column] of c.columns.entries()) m.fk(m.of(c.owner, c.table), c.name, m.of(c.parent.owner, c.parent.table), column, c.parent.columns[i], /CASCADE|SET/i.test(c.deleteRule));
+    }
+    const bodies = new Map<string, string>();
+    for (const r of source) {
+        const id = `${str(r[0])}.${str(r[1])}`;
+        bodies.set(id, (bodies.get(id) ?? '') + sourceLine(r[2]));
+    }
+    for (const r of triggers) m.of(r[0], r[1])?.triggers.push({ name: str(r[3]), sql: '', body: bodies.get(`${str(r[2])}.${str(r[3])}`) ?? '' });
 }
 
 /**
@@ -122,7 +157,8 @@ export async function oracleModel(m: ModelBuilder): Promise<void> {
  */
 export function sqlServerLiteral(c: string, type: string): string | null {
     const quoted = (value: string) => `'''' + ${value} + ''''`;
-    const bytes = `CONVERT(varchar(max), CONVERT(varbinary(max), ${c}), 1)`;
+    // Style 1 writes the 0x itself, but not for a value of no bytes.
+    const bytes = `'0x' + CONVERT(varchar(max), CONVERT(varbinary(max), ${c}), 2)`;
     // A width-insensitive collation finds a full-width apostrophe where a plain one is asked for.
     const text = (value: string) => `N'N''' + REPLACE(${value} COLLATE Latin1_General_BIN2, N'''', N'''''') + N''''`;
     let value: string;
@@ -156,7 +192,7 @@ export function oracleLiteral(c: string, type: string): string | null {
     const dated = (value: string, call: string, format: string) => quoted(`TO_CHAR(${value}, '${format}')`, `${call}(`, `, '${format}')`);
     /** Text that may be longer than a VARCHAR2 holds. NULL has to be of the same type. */
     const long = (value: string) => `CASE WHEN ${c} IS NULL THEN TO_CLOB('NULL') ELSE ${value} END`;
-    const short = (value: string) => `CASE WHEN ${c} IS NULL THEN 'NULL' ELSE ${value} END`;
+    const short = (value: string, none = "'NULL'") => `CASE WHEN ${c} IS NULL THEN ${none} ELSE ${value} END`;
     switch (kind) {
         case 'number':
             return short(`TO_CHAR(${c}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`);
@@ -169,7 +205,7 @@ export function oracleLiteral(c: string, type: string): string | null {
         case 'ntext': {
             const n = kind === 'ntext' ? 'N' : '';
             // Every quote in it may double, and what comes out must fit in 4,000 bytes.
-            return oracleBytesOf(type) * 2 + 3 <= 4000 ? short(quoted(doubled(c), n)) : long(quoted(doubled(`TO_CLOB(${c})`), n));
+            return oracleBytesOf(type) * 2 + 3 <= 4000 ? short(quoted(doubled(c), n), `${n}'NULL'`) : long(quoted(doubled(`TO_CLOB(${c})`), n));
         }
         case 'clob':
             return `CASE WHEN ${c} IS NULL THEN TO_CLOB('NULL') WHEN DBMS_LOB.GETLENGTH(${c}) = 0 THEN TO_CLOB('EMPTY_CLOB()') ELSE ${quoted(doubled(`TO_CLOB(${c})`), 'TO_CLOB(', ')')} END`;

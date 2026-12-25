@@ -2,6 +2,7 @@
 // write left it, and put back what can be put back. The file format and the
 // plan are in src/lib/undoWrite.ts; what gets saved, src/lib/db/undoCapture.ts.
 
+import { DIALECT_NAMES } from '@/lib/sqlDialect';
 import {
     currentStateQueries,
     existsAnswer,
@@ -56,7 +57,7 @@ export async function planUndoFor(conn: OpenConnection, record: UndoRecord): Pro
 }
 
 /**
- * Run the plan in one transaction (see `undoSteps` for MySQL), through the connection's safety mode, log
+ * Run the plan in one transaction (see `undoSteps` for MySQL and Oracle), through the connection's safety mode, log
  * it, and mark the file so the same write cannot be undone twice.
  */
 export async function runUndo(
@@ -77,16 +78,17 @@ export async function runUndo(
             // Only a table this undo has just made is taken away again.
             if (!always && cleanup && i > 0) await conn.client.execute([cleanup], {}).catch(() => undefined);
             const message = response.errors[0].message;
-            throw new Error(record.dialect === 'mysql' && always && i > 0 && !step.transaction ? `It stopped after ${i} of ${steps.length} steps, because MySQL commits each one: ${message}` : message);
+            throw new Error((record.dialect === 'mysql' || record.dialect === 'oracle') && always && i > 0 && (record.dialect === 'oracle' || !step.transaction) ? `It stopped after ${i} of ${steps.length} steps, because ${DIALECT_NAMES[record.dialect]} commits each one: ${message}` : message);
         }
     } finally {
         if (restore) await conn.client.execute([restore], {}).catch(() => undefined);
+        for (const sql of plan.after ?? []) await conn.client.execute([sql], {}).catch(() => undefined);
     }
     const schema = record.kind === 'create' || record.kind === 'drop' || !!record.change?.schema;
     // The undo is a change too: undoing it does the change again.
     // The log keeps the first of its statements, and says how many there were:
     // an UPDATE per row shown alone reads as if it changed one row.
-    const data = plan.statements.filter((s) => !/^(PRAGMA|ALTER TABLE .* DISABLE TRIGGER USER$|DROP TRIGGER)/.test(s));
+    const data = plan.statements.filter((s) => !/^(PRAGMA|ALTER TABLE .* DISABLE TRIGGER |ALTER TABLE .* AS IDENTITY$|DROP TRIGGER)/.test(s));
     const own = data[0] ?? plan.statements[0];
     const note = [...(schema ? [] : [`${plan.restore} rows`]), ...(data.length > 1 ? [`first of ${data.length} statements`] : [])];
     const sql = `${own} /* undo of ${entryId}${note.length ? `: ${note.join(', ')}` : ''} */`;

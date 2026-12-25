@@ -16,8 +16,10 @@
 // LiteDB's tools, including hosts that run them without asking; it is not a
 // sandbox.
 
+import { rowSource } from './impactPreview';
 import type { SqlDialect } from './schemaTypes';
 import type { StatementClassification } from './sqlClassifier';
+import { DIALECT_NAMES, firstRows } from './sqlDialect';
 import type { SafetyPolicy } from './sqlPolicy';
 import { tokenize, type SqlToken } from './sqlTokenizer';
 
@@ -144,7 +146,7 @@ export function parseRequest(text: string): ApprovalRequest | null {
     if (r.version !== REQUEST_VERSION) return null;
     if (!isString(r.token) || !isString(r.createdAt) || !isString(r.expiresAt)) return null;
     if (!isString(r.connection) || !isString(r.connectionId)) return null;
-    if (r.dialect !== 'sqlite' && r.dialect !== 'postgres' && r.dialect !== 'mysql') return null;
+    if (!isString(r.dialect) || !Object.keys(DIALECT_NAMES).includes(r.dialect)) return null;
     if (!Array.isArray(r.statements) || r.statements.length === 0) return null;
     const statements: ApprovalStatement[] = [];
     for (const value of r.statements) {
@@ -173,7 +175,7 @@ export function parseRequest(text: string): ApprovalRequest | null {
         client: isString(r.client) ? r.client : null,
         connection: r.connection,
         connectionId: r.connectionId,
-        dialect: r.dialect,
+        dialect: r.dialect as SqlDialect,
         policy: (isString(r.policy) && POLICIES.has(r.policy) ? r.policy : 'guarded') as SafetyPolicy,
         reason: isString(r.reason) ? r.reason : '',
         destructive: r.destructive === true,
@@ -237,6 +239,21 @@ function splitOnCommas(tokens: SqlToken[], from: number, to: number, depth: numb
     return parts;
 }
 
+/** SQL Server and Oracle, which want more said in a SELECT than the others. */
+const served = (dialect: SqlDialect): dialect is 'mssql' | 'oracle' => dialect === 'mssql' || dialect === 'oracle';
+
+/** Whether a statement takes a number from a sequence, which reading it would use up. */
+const takesNumber = (tokens: SqlToken[]): boolean =>
+    tokens.some((t, i) => t.kind === 'word' && (t.value === 'NEXTVAL' || (t.value === 'NEXT' && tokens[i + 1]?.value === 'VALUE')));
+
+/** `o.*` for `orders o`. Oracle takes no bare `*` with more beside it. */
+function everyColumn(target: SqlToken[], sql: string): string | null {
+    if (target.some((t) => t.kind !== 'word' && t.kind !== 'ident' && !isPunct(t, '.'))) return null;
+    const last = target[target.length - 1];
+    const aliased = target.length > 1 && !isPunct(target[target.length - 2], '.');
+    return `${sql.slice(aliased ? last.start : target[0].start, last.end)}.*`;
+}
+
 /**
  * `UPDATE t [AS] a SET x = e, … WHERE p` becomes
  * `SELECT *, (e) AS __litedb_new_0, … FROM t [AS] a WHERE p`: every row it
@@ -244,6 +261,7 @@ function splitOnCommas(tokens: SqlToken[], from: number, to: number, depth: numb
  */
 function updateQuery(statement: StatementClassification, take: number): DiffQuery | null {
     const { sql } = statement;
+    const dialect = statement.dialect ?? 'sqlite';
     const tokens = tokenize(sql, statement.dialect);
     const setAt = tokens.findIndex((t) => isWord(t, 'SET'));
     if (setAt < 2) return null;
@@ -255,7 +273,7 @@ function updateQuery(statement: StatementClassification, take: number): DiffQuer
 
     let end = tokens.length;
     for (let i = setAt + 1; i < tokens.length; i++) {
-        if (isWord(tokens[i], 'FROM', 'WHERE', 'RETURNING', 'ORDER', 'LIMIT')) {
+        if (isWord(tokens[i], 'FROM', 'WHERE', 'RETURNING', 'ORDER', 'LIMIT') || (served(dialect) && isWord(tokens[i], 'OUTPUT', 'OPTION', 'LOG'))) {
             end = i;
             break;
         }
@@ -266,26 +284,36 @@ function updateQuery(statement: StatementClassification, take: number): DiffQuer
     const assigned: string[] = [];
     const values: string[] = [];
     for (const [from, to] of splitOnCommas(tokens, setAt + 1, end, 0)) {
-        const name = tokens[from];
+        // `o.x = e`, as T-SQL and Oracle scripts often have it: one table, so the name says enough.
+        const at = served(dialect) && isPunct(tokens[from + 1], '.') ? from + 2 : from;
+        const name = tokens[at];
         // `x = e` only; a tuple, `(a, b) = (…)`, or `t.x = e` is left unsampled.
-        if (!name || (name.kind !== 'word' && name.kind !== 'ident') || !isPunct(tokens[from + 1], '=') || from + 2 >= to) {
+        if (!name || (name.kind !== 'word' && name.kind !== 'ident') || !isPunct(tokens[at + 1], '=') || at + 2 >= to) {
             return null;
         }
         assigned.push(name.kind === 'ident' ? name.value : sql.slice(name.start, name.end));
-        values.push(sql.slice(tokens[from + 2].start, tokens[to - 1].end));
+        values.push(sql.slice(tokens[at + 2].start, tokens[to - 1].end));
     }
     if (assigned.length === 0) return null;
-    const computed = values.map((value, i) => `(${value}) AS __litedb_new_${i}`).join(', ');
     const where = statement.predicate ? ` WHERE ${statement.predicate}` : '';
+    if (served(dialect)) {
+        // DEFAULT is no value outside SET, and a sequence would give its next one away.
+        if (rowSource(statement) === null || takesNumber(tokens) || values.some((v) => /^default$/i.test(v))) return null;
+        const all = dialect === 'mssql' ? '*' : everyColumn(tokens.slice(start, setAt), sql);
+        if (!all) return null;
+        const columns = [all, ...values.map((value, i) => `(${value}) AS litedb_new_${i}`)].join(', ');
+        return { mode: 'update', sql: firstRows({ columns, from: `FROM ${target}${where}` }, take, dialect), assigned };
+    }
+    const computed = values.map((value, i) => `(${value}) AS __litedb_new_${i}`).join(', ');
     return { mode: 'update', sql: `SELECT *, ${computed} FROM ${target}${where} LIMIT ${take}`, assigned };
 }
 
-/** `INSERT INTO t (a, b) VALUES …` or `… SELECT …`: the rows it would add, from its source. */
 /**
- * The rows of a MySQL `VALUES (…), (…)` as a SELECT. VALUES is a table there
- * only as `VALUES ROW(…)`, which MariaDB and MySQL before 8.0.19 refuse.
+ * The rows of `VALUES (…), (…)` as a SELECT, for the engines where VALUES is
+ * no table by itself. In MySQL it is one only as `VALUES ROW(…)`, which
+ * MariaDB and MySQL before 8.0.19 refuse.
  */
-function mysqlRows(sql: string, tokens: SqlToken[], valuesAt: number, take: number): string | null {
+function listedRows(sql: string, tokens: SqlToken[], valuesAt: number, take: number, dialect: SqlDialect): string | null {
     const rows: string[] = [];
     let i = valuesAt + 1;
     while (rows.length < take) {
@@ -302,7 +330,8 @@ function mysqlRows(sql: string, tokens: SqlToken[], valuesAt: number, take: numb
         }
         if (j >= tokens.length || j === from) return null;
         cells.push(sql.slice(tokens[from].start, tokens[j - 1].end));
-        rows.push(`SELECT ${cells.map((cell, n) => (rows.length ? cell : `${cell} AS column${n + 1}`)).join(', ')}`);
+        if (served(dialect) && cells.some((cell) => /^default$/i.test(cell))) return null;
+        rows.push(`SELECT ${cells.map((cell, n) => (rows.length ? cell : `${cell} AS column${n + 1}`)).join(', ')}${dialect === 'oracle' ? ' FROM dual' : ''}`);
         i = j + 1;
         if (!tokens[i] || !isPunct(tokens[i], ',')) break;
         i++;
@@ -310,22 +339,29 @@ function mysqlRows(sql: string, tokens: SqlToken[], valuesAt: number, take: numb
     return rows.length ? rows.join(' UNION ALL ') : null;
 }
 
+/** `INSERT INTO t (a, b) VALUES …` or `… SELECT …`: the rows it would add, from its source. */
 function insertQuery(statement: StatementClassification, take: number): DiffQuery | null {
     const { sql } = statement;
-    const mysql = statement.dialect === 'mysql';
+    const dialect = statement.dialect ?? 'sqlite';
+    const mysql = dialect === 'mysql';
     const tokens = tokenize(sql, statement.dialect);
-    const intoAt = tokens.findIndex((t) => isWord(t, 'INTO'));
+    if (served(dialect) && (takesNumber(tokens) || isWord(tokens[1], 'TOP', 'ALL', 'FIRST'))) return null;
+    // T-SQL may leave INTO out.
+    const intoAt = dialect === 'mssql' && !isWord(tokens[1], 'INTO') ? 0 : tokens.findIndex((t) => isWord(t, 'INTO'));
     if (intoAt < 0) return null;
     let sourceAt = -1;
     let insertColumns: string[] | undefined;
     for (let i = intoAt + 1; i < tokens.length; i++) {
         const t = tokens[i];
         if (t.depth !== 0) continue;
+        // In T-SQL a WITH here is a table hint.
+        if (dialect === 'mssql' && isWord(t, 'WITH')) return null;
         if (isWord(t, 'VALUES', 'SELECT', 'WITH') || (mysql && i > intoAt + 1 && isWord(t, 'VALUE'))) {
             sourceAt = i;
             break;
         }
         if (isWord(t, 'DEFAULT')) return null; // DEFAULT VALUES: nothing to show
+        if (dialect === 'mssql' && isWord(t, 'OUTPUT')) insertColumns ??= [];
         if (isPunct(t, '(') && !insertColumns) {
             insertColumns = [];
             for (let j = i + 1; j < tokens.length && tokens[j].depth > 0; j++) {
@@ -339,14 +375,30 @@ function insertQuery(statement: StatementClassification, take: number): DiffQuer
     if (sourceAt < 0) return null;
     let end = tokens.length;
     for (let i = sourceAt + 1; i < tokens.length; i++) {
-        if (isWord(tokens[i], 'RETURNING') || (isWord(tokens[i], 'ON') && isWord(tokens[i + 1], 'CONFLICT', 'DUPLICATE'))) {
+        if (
+            isWord(tokens[i], 'RETURNING') ||
+            (isWord(tokens[i], 'ON') && isWord(tokens[i + 1], 'CONFLICT', 'DUPLICATE')) ||
+            (dialect === 'oracle' && isWord(tokens[i], 'LOG') && isWord(tokens[i + 1], 'ERRORS')) ||
+            // A query in FROM has no order there, and no hints.
+            (dialect === 'mssql' && (isWord(tokens[i], 'OPTION') || (isWord(tokens[i], 'ORDER') && !isWord(tokens[sourceAt + 1], 'TOP') && !tokens.slice(i).some((t) => isWord(t, 'OFFSET')))))
+        ) {
             end = i;
             break;
         }
     }
-    const listed = mysql && isWord(tokens[sourceAt], 'VALUES', 'VALUE');
-    const source = listed ? mysqlRows(sql, tokens, sourceAt, take) : sql.slice(tokens[sourceAt].start, tokens[end - 1].end);
+    const listed = (mysql || served(dialect)) && isWord(tokens[sourceAt], 'VALUES', 'VALUE');
+    const source = listed ? listedRows(sql, tokens, sourceAt, take, dialect) : sql.slice(tokens[sourceAt].start, tokens[end - 1].end);
     if (!source) return null;
+    if (served(dialect)) {
+        // Named by the INSERT's list: the query's own names may be missing, or the same twice.
+        const names = !listed && insertColumns?.length ? ` (${insertColumns.map((_, i) => `column${i + 1}`).join(', ')})` : '';
+        const from = `FROM litedb_source`;
+        return {
+            mode: 'insert',
+            sql: `WITH litedb_source${names} AS (\n${source}\n) ${firstRows({ columns: '*', from }, take, dialect)}`,
+            ...(insertColumns?.length ? { insertColumns } : {}),
+        };
+    }
     return {
         mode: 'insert',
         sql: `SELECT * FROM (${source}) AS __litedb_source LIMIT ${take}`,
@@ -362,13 +414,17 @@ function insertQuery(statement: StatementClassification, take: number): DiffQuer
  */
 export function buildDiffQuery(statement: StatementClassification, limit = DIFF_ROWS): DiffQuery | null {
     const { table, verb, predicate } = statement;
+    const dialect = statement.dialect ?? 'sqlite';
     if (!table) return null;
     const take = limit + 1;
     switch (verb) {
-        case 'DELETE':
-            return { mode: 'delete', sql: `SELECT * FROM ${table}${predicate ? ` WHERE ${predicate}` : ''} LIMIT ${take}` };
+        case 'DELETE': {
+            if (!served(dialect)) return { mode: 'delete', sql: `SELECT * FROM ${table}${predicate ? ` WHERE ${predicate}` : ''} LIMIT ${take}` };
+            const from = rowSource(statement);
+            return from === null ? null : { mode: 'delete', sql: firstRows({ columns: '*', from: `FROM ${from}${predicate ? ` WHERE ${predicate}` : ''}` }, take, dialect) };
+        }
         case 'TRUNCATE':
-            return { mode: 'truncate', sql: `SELECT * FROM ${table} LIMIT ${take}` };
+            return { mode: 'truncate', sql: firstRows({ columns: '*', from: `FROM ${table}` }, take, dialect) };
         case 'UPDATE':
             return updateQuery(statement, take);
         case 'INSERT':

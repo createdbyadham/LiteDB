@@ -13,6 +13,7 @@
 
 import { attachSampleValues } from '../../../src/lib/schemaSamples';
 import type { DatabaseSchema } from '../../../src/lib/schemaTypes';
+import { countUpTo, DIALECT_NAMES, DIALECT_NOTE } from '../../../src/lib/sqlDialect';
 import { record, type AuditScope } from '../audit';
 import type { Database } from '../catalog';
 import { formatCount } from '../render';
@@ -47,12 +48,18 @@ async function logRead(scope: AuditScope, sql: string, durationMs: number): Prom
     });
 }
 
+/** Which SQL to write, for the engines a model would otherwise write another's for. */
+function dialectNote({ dialect }: Database): string[] {
+    const note = DIALECT_NOTE[dialect];
+    return note ? [`This is ${DIALECT_NAMES[dialect]}. ${note}`] : [];
+}
+
 async function probeRowCount(
     db: Database,
     table: string,
 ): Promise<{ count: number; capped: boolean }> {
     const { rows } = await db.read(
-        `SELECT COUNT(*) FROM (SELECT 1 FROM ${db.quote(table)} LIMIT ${ROW_COUNT_PROBE}) sub`,
+        countUpTo(db.tableSql(table), ROW_COUNT_PROBE, db.dialect),
     );
     const count = Number(rows[0]?.[0] ?? 0);
     return { count, capped: count >= ROW_COUNT_PROBE };
@@ -75,7 +82,7 @@ export async function listTables(ctx: ToolContext): Promise<ToolResult> {
             const { count, capped } = await probeRowCount(ctx.db, name);
             size = capped ? `${formatCount(ROW_COUNT_PROBE)}+ rows` : `${formatCount(count)} rows`;
         } catch {
-            // A permission problem, or an object that will not take a LIMIT.
+            // A permission problem, or an object that cannot be counted.
             // The table is still worth listing; only its size is unknown.
         }
         const keys = columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
@@ -92,6 +99,7 @@ export async function listTables(ctx: ToolContext): Promise<ToolResult> {
             '',
             ...lines,
             '',
+            ...dialectNote(ctx.db),
             'Call describe_table for columns, foreign keys, indexes and the values a ' +
                 'column actually holds.',
         ].join('\n'),
@@ -184,6 +192,7 @@ export async function renderSchema(ctx: ToolContext): Promise<string> {
     const parts: string[] = [
         `${ctx.db.dialect} database ${ctx.config.connectionId}`,
         `policy: ${ctx.config.policy}`,
+        ...dialectNote(ctx.db),
         '',
     ];
     for (const name of names) {

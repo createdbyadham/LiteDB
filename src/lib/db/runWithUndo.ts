@@ -8,9 +8,10 @@
 // the end), other scripts carry on past a failed statement, Cancel stops the
 // run, and the response looks as if the whole script had been sent at once.
 
-import { mysqlNotAtomic, type StatementClassification } from '@/lib/sqlClassifier';
+import { notAtomic, type StatementClassification } from '@/lib/sqlClassifier';
+import { openTransaction } from '@/lib/sqlDialect';
 import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
-import { isSerializationFailure } from '../../../mcp/src/undoCapture';
+import { beginFor, isSerializationFailure, ISOLATED_TRIES } from '../../../mcp/src/undoCapture';
 import type { RunOptions, RunResponse, StatementResult } from './native';
 import type { PreparedWrite, UndoCollector } from './undoCapture';
 
@@ -121,7 +122,7 @@ async function pictured(
         return { ...r, errors: r.errors.map((e) => ({ ...e, statement: 0 })), results: r.results.filter((x) => x.statement === 0 && x.columns.length === 0) };
     };
     for (let attempt = 0; ; attempt++) {
-        const first = inTransaction ? [] : ['BEGIN', ...around.isolation];
+        const first = inTransaction ? [] : beginFor(around.dialect, attempt);
         const before = await look(first);
         if (before.errors.length) return { ...(await back(before)), results: [] };
         const response = await send([sql], extra);
@@ -129,7 +130,7 @@ async function pictured(
             response.errors.push(tooMany(changedBy(response, cap.rewritten), cap.limit));
         }
         if (response.errors.length) {
-            const again = !inTransaction && attempt < 4 && response.errors.some((e) => isSerializationFailure(e.message));
+            const again = !inTransaction && attempt < ISOLATED_TRIES && response.errors.some((e) => isSerializationFailure(e.message));
             const failed = await back(response);
             if (again) continue;
             return failed;
@@ -140,7 +141,7 @@ async function pictured(
             const done = await send(['COMMIT']);
             if (done.errors.length) {
                 const failed = await back(done);
-                if (attempt < 4 && done.errors.some((e) => isSerializationFailure(e.message))) continue;
+                if (attempt < ISOLATED_TRIES && done.errors.some((e) => isSerializationFailure(e.message))) continue;
                 return { ...failed, results: [] };
             }
             response.inTransaction = done.inTransaction;
@@ -167,15 +168,16 @@ export async function runScriptWithUndo(
 
     // Inside a transaction the user opened, the statements simply run in it.
     const wrap = options.transaction && !options.inTransaction;
-    if (wrap && statements[0]?.dialect === 'mysql') {
-        const refused = mysqlNotAtomic(statements.map((s) => s.sql));
+    const dialect = statements[0]?.dialect ?? 'sqlite';
+    if (wrap) {
+        const refused = notAtomic(statements.map((s) => s.sql), dialect);
         if (refused) {
             merged.errors.push({ ...refused, code: null, cancelled: false, position: null });
             return merged;
         }
     }
     if (wrap) {
-        const begun = await send(['BEGIN']);
+        const begun = await send([openTransaction(dialect)]);
         if (begun.errors.length > 0) {
             merged.errors.push({ ...begun.errors[0], statement: 0 });
             return merged;

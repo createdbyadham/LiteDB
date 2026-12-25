@@ -160,7 +160,7 @@ export async function openMsSqlForTests(url: string, database?: string): Promise
             send: (sql) => batch(ended(sql)),
             explain: async (sql) => {
                 await quiet('SET SHOWPLAN_XML ON');
-                const plan = await batch(sql);
+                const plan = await batch(ended(sql));
                 await quiet('SET SHOWPLAN_XML OFF');
                 return 'error' in plan ? plan : { results: [{ ...none(), columns: ['plan'], columnTypes: ['xml'], rows: plan.results.flatMap((r) => r.rows), returnsRows: true }] };
             },
@@ -187,7 +187,7 @@ export async function openOracleForTests(url: string, as?: { username: string; p
     let open = false;
 
     type Meta = { name: string; dbTypeName?: string; precision?: number; scale?: number };
-    const texts = new Set(['NUMBER', 'CLOB', 'NCLOB', 'ROWID', 'INTERVAL DAY TO SECOND', 'INTERVAL YEAR TO MONTH']);
+    const texts = new Set(['NUMBER', 'CLOB', 'NCLOB', 'ROWID']);
     const fetchTypeHandler = (meta: Meta) => {
         if (meta.dbTypeName === 'BLOB') return { type: oracledb.BUFFER };
         return texts.has(meta.dbTypeName ?? '') ? { type: oracledb.STRING } : undefined;
@@ -200,6 +200,13 @@ export async function openOracleForTests(url: string, as?: { username: string; p
             if (/TIME ZONE/.test(meta.dbTypeName ?? '')) return `${time(raw.toISOString().slice(0, 23).replace('T', ' '))} +00:00`;
             const local = new Date(raw.getTime() - raw.getTimezoneOffset() * 60_000);
             return time(local.toISOString().slice(0, 23).replace('T', ' '));
+        }
+        if (/^INTERVAL/.test(meta.dbTypeName ?? '')) {
+            const parts = raw as Record<string, number>;
+            const two = (n: number) => String(Math.abs(n)).padStart(2, '0');
+            const sign = Object.values(parts).some((n) => n < 0) ? '-' : '+';
+            if ('years' in parts) return `${sign}${two(parts.years)}-${two(parts.months)}`;
+            return `${sign}${two(parts.days)} ${two(parts.hours)}:${two(parts.minutes)}:${two(parts.seconds)}${time(`.${String(Math.abs(parts.fseconds)).padStart(9, '0')}`)}`;
         }
         if (typeof raw !== 'string') return raw;
         // Whole numbers JavaScript holds exactly are numbers; the rest keep every digit as text.

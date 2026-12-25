@@ -165,6 +165,65 @@ export function written(literal: string, dialect: SqlDialect): string {
     return literal;
 }
 
+/** Literals a CASE can choose between, all of them short. */
+const PLAIN_VALUE = /^(NULL$|-?[\d.]|N?'|TO_DATE\(|TO_TIMESTAMP|TO_[DY]\w+INTERVAL\(|HEXTORAW\(|UTL_RAW\.)/;
+
+/**
+ * The UPDATEs that set columns of single rows, `where` being their keys. One
+ * by one is a trip to the server each, which for thousands of rows is minutes
+ * on SQL Server and Oracle: one gets several statements at once, the other
+ * one statement for several rows.
+ */
+export function updateRows(name: string, rows: { set: [string, string][]; where: string }[], dialect: SqlDialect): string[] {
+    const quote = (c: string) => (dialect === 'sqlite' && c === 'rowid' ? c : quoteName(c, dialect));
+    const one = (r: (typeof rows)[number]) => withBytesHint(`UPDATE ${name} SET ${r.set.map(([c, v]) => `${quote(c)} = ${written(v, dialect)}`).join(', ')} WHERE ${r.where}`);
+    if (dialect !== 'oracle') return rows.map(one);
+    const alone: string[] = [];
+    const alike = new Map<string, typeof rows>();
+    for (const r of rows) {
+        const columns = r.set.map(([c]) => c).join(SEP);
+        if (r.set.every(([, v]) => PLAIN_VALUE.test(v) && written(v, dialect) === v)) alike.set(columns, [...(alike.get(columns) ?? []), r]);
+        else alone.push(one(r));
+    }
+    for (const list of alike.values()) {
+        for (const part of chunks(list)) {
+            if (part.length === 1) alone.push(one(part[0]));
+            else {
+                const set = part[0].set.map(([c, first], i) => {
+                    // The same for all of them, NULL among others, of which a CASE cannot tell the type.
+                    const same = part.every((r) => r.set[i][1] === first);
+                    return `${quote(c)} = ${same ? first : `CASE ${part.map((r) => `WHEN ${r.where} THEN ${r.set[i][1]}`).join(' ')} END`}`;
+                });
+                alone.push(`UPDATE ${name} SET ${set.join(', ')} WHERE ${part.map((r) => (r.where.includes(' AND ') ? `(${r.where})` : r.where)).join(' OR ')}`);
+            }
+        }
+    }
+    return alone;
+}
+
+/** SQL Server takes many statements in one trip. */
+function inBatches(statements: string[]): string[] {
+    const out: string[] = [];
+    let held: string[] = [];
+    let size = 0;
+    const flush = () => {
+        if (held.length) out.push(held.join(';\n'));
+        held = [];
+        size = 0;
+    };
+    for (const sql of statements) {
+        const short = /^(UPDATE|DELETE TOP) /.test(sql) && sql.length < 100_000;
+        if (!short || held.length >= CHUNK || size + sql.length > 500_000) flush();
+        if (!short) out.push(sql);
+        else {
+            held.push(sql);
+            size += sql.length;
+        }
+    }
+    flush();
+    return out;
+}
+
 /** The INSERTs that make `rows`. */
 export function insertRows(t: Pick<TableShape, 'name' | 'identity'>, columns: string[], rows: Row[], dialect: SqlDialect): string[] {
     const names = columns.map((c) => (dialect === 'sqlite' && c === 'rowid' ? c : quoteName(c, dialect))).join(', ');
@@ -197,7 +256,14 @@ export function stateQueries(change: Change, dialect: SqlDialect): StateQuery[] 
     change.tables.forEach((t, table) => {
         const rows = [...t.added, ...t.removed, ...t.changed.map((c) => c.after)];
         if (t.key.length === 0) {
-            for (const row of rows) out.push({ sql: `SELECT ${t.exprs.join(', ')} FROM ${t.name} WHERE ${wholeRow(t, row, dialect)}`, table, kind: 'rows', index: 0 });
+            // Several at a time where a trip to the server is long, each kind of row once.
+            const size = dialect === 'mssql' || dialect === 'oracle' ? 50 : 1;
+            const asked = size === 1 ? rows : [...new Map(rows.map((row) => [row.join(SEP), row])).values()];
+            for (let i = 0; i < asked.length; i += size) {
+                const where = asked.slice(i, i + size).map((row) => wholeRow(t, row, dialect));
+                const sql = `SELECT ${t.exprs.join(', ')} FROM ${t.name} WHERE ${where.length === 1 ? where[0] : where.map((w) => `(${w})`).join(' OR ')}`;
+                out.push({ sql, table, kind: 'rows', index: 0 });
+            }
             return;
         }
         for (const part of chunks(rows)) {
@@ -298,7 +364,10 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         if (!t.key.length) {
             // Each copy of a row was asked for once per copy saved.
             for (const [q, query] of queries.entries()) {
-                if (query.kind === 'rows' && query.table === i && results[q].length) spare.set(results[q][0].map(String).join(SEP), results[q].length);
+                if (query.kind !== 'rows' || query.table !== i) continue;
+                const found = new Map<string, number>();
+                for (const row of results[q]) found.set(row.map(String).join(SEP), (found.get(row.map(String).join(SEP)) ?? 0) + 1);
+                for (const [row, copies] of found) spare.set(row, copies);
             }
         }
         const keep = <T,>(list: T[], still: (item: T) => boolean) =>
@@ -359,8 +428,7 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
 
     const where = (t: TableChange, row: Row) =>
         t.key.length ? t.key.map((k) => `${ident(k)} = ${row[t.columns.indexOf(k)]}`).join(' AND ') : wholeRow(t, row, dialect);
-    const set = (t: TableChange, from: Row, to: Row) =>
-        t.columns.flatMap((c, i) => (from[i] === to[i] ? [] : [`${ident(c)} = ${written(to[i], dialect)}`])).join(', ');
+    const differing = (t: TableChange, from: Row, to: Row) => t.columns.flatMap((c, i): [string, string][] => (from[i] === to[i] ? [] : [[c, to[i]]]));
 
     // A row whose key was changed: changed back as one row, so that what
     // refers to it follows rather than being orphaned or deleted.
@@ -379,7 +447,7 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
             if (same.length !== 1 || twins.length !== 1) continue;
             pairs.added.add(same[0]);
             pairs.removed.add(gone);
-            statements.push(withBytesHint(`UPDATE ${t.name} SET ${set(t, same[0], gone)} WHERE ${where(t, same[0])}`));
+            statements.push(...updateRows(t.name, [{ set: differing(t, same[0], gone), where: where(t, same[0]) }], dialect));
         }
     }
 
@@ -420,16 +488,14 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         }
     }
     for (const t of order) {
-        for (const c of t.changed) statements.push(withBytesHint(`UPDATE ${t.name} SET ${set(t, c.after, c.before)} WHERE ${where(t, c.after)}`));
+        statements.push(...updateRows(t.name, t.changed.map((c) => ({ set: differing(t, c.after, c.before), where: where(t, c.after) })), dialect));
     }
     // Where triggers ran: rows they changed on the way are set to what they
     // were once more, now that nothing else is to come.
     if (triggersRun && live.some((t) => t.triggers.length)) {
         for (const t of live.filter((x) => !x.triggers.length)) {
-            for (const c of t.changed) {
-                const all = t.columns.flatMap((n, i) => (n === t.identityColumn ? [] : [`${ident(n)} = ${written(c.before[i], dialect)}`]));
-                statements.push(withBytesHint(`UPDATE ${t.name} SET ${all.join(', ')} WHERE ${where(t, c.after)}`));
-            }
+            const all = (c: { before: Row }) => t.columns.flatMap((n, i): [string, string][] => (n === t.identityColumn ? [] : [[n, c.before[i]]]));
+            statements.push(...updateRows(t.name, t.changed.map((c) => ({ set: all(c), where: where(t, c.after) })), dialect));
         }
     }
 
@@ -448,7 +514,8 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         if (skipped > 0) return refuse('Rows it touched have changed since, so undoing it would overwrite newer work.');
         statements.push(...schema.statements);
     }
-    return { statements: restore || schema ? statements : [], restore: restore + (schema ? 1 : 0), skipped, counts, ...(after.length ? { after } : {}), applied: { tables: live, ...(schema ? { schema } : {}) } };
+    const run = dialect === 'mssql' ? inBatches(statements) : statements;
+    return { statements: restore || schema ? run : [], restore: restore + (schema ? 1 : 0), skipped, counts, ...(after.length ? { after } : {}), applied: { tables: live, ...(schema ? { schema } : {}) } };
 }
 
 /** A guard's result as text. */

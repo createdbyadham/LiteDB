@@ -8,7 +8,7 @@
 // rows as that transaction has them.
 
 import { MySqlCatalog, PostgresCatalog, SqliteCatalog, type QueryResult } from '../../../mcp/src/catalog';
-import { isolationFor, prepareUndoFor, withReturning, type CaptureOptions } from '../../../mcp/src/undoCapture';
+import { prepareUndoFor, withReturning, type CaptureOptions, type UndoSource } from '../../../mcp/src/undoCapture';
 import { classifyStatement, type StatementClassification } from '@/lib/sqlClassifier';
 import { serializeUndo, UNDO_FOLDER, UNDO_MAX_ROWS, UNDO_TOGETHER, type UndoNote, type UndoRecord } from '@/lib/undoWrite';
 import { UNDO_DONE } from '@/lib/undoEvents';
@@ -107,8 +107,10 @@ class CaptureMySql extends MySqlCatalog {
     async close(): Promise<void> {}
 }
 
-function sourceFor(conn: OpenConnection, route: CaptureRoute) {
+function sourceFor(conn: OpenConnection, route: CaptureRoute): UndoSource {
     const run = reader(conn.client.id, route, conn.dialect);
+    // Their catalogs are read in mcp/src/undoCatalogs.ts, and columns only where rows are named one by one, which they never are.
+    if (conn.dialect === 'mssql' || conn.dialect === 'oracle') return { dialect: conn.dialect, read: run, columns: async () => [] };
     if (conn.dialect === 'mysql') return new CaptureMySql(run);
     return conn.dialect === 'postgres' ? new CapturePostgres(run) : new CaptureSqlite(run);
 }
@@ -164,10 +166,10 @@ async function transactionEnded(connectionId: string, rolledBack: boolean): Prom
 export interface PreparedWrite {
     /**
      * Reads to run right before and right after the write, in its own
-     * transaction, `isolation` first when that transaction is only for this.
+     * transaction, with the isolation `dialect` needs when that is only for this.
      * Their rows go to `saved` through `pictures`.
      */
-    around?: { queries: string[]; isolation: string[]; pictures(before: unknown[][][], after: unknown[][][]): Promise<void> };
+    around?: { queries: string[]; dialect: OpenConnection['dialect']; pictures(before: unknown[][][], after: unknown[][][]): Promise<void> };
     /** The SQL to run: the statement, or the statement with RETURNING added. */
     sql: string;
     /** Whether `sql` is not the statement as written (the result rows are LiteDB's, not the user's). */
@@ -244,7 +246,7 @@ export class UndoCollector {
             all.length > 1 ? all.map((s) => classifyStatement(s, this.conn.dialect)) : statement,
             this.conn.id,
             saveUndoRecord,
-            options,
+            { ...options, open: this.route.inTransaction && this.open },
         ).catch(() => ({
             undo: null,
             reason: 'LiteDB could not read what it changes beforehand.',
@@ -262,7 +264,7 @@ export class UndoCollector {
         return {
             around: undo.around && {
                 queries: undo.around.queries,
-                isolation: isolationFor(this.conn.dialect),
+                dialect: this.conn.dialect,
                 pictures: async (before, after) => settle((await undo.around?.taken(before, after).catch(() => null)) ?? null),
             },
             sql: run,

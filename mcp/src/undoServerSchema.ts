@@ -8,14 +8,14 @@
 // step, knows columns by name only, and keeps dropped tables in a recycle bin,
 // from where they come back whole however large they are.
 
-import { mssqlTypeName, withoutOuterBrackets } from '../../src/lib/db/mssqlTypes';
+import { mssqlTypeName } from '../../src/lib/db/mssqlTypes';
 import { oracleTypeName } from '../../src/lib/db/oracleTypes';
+import { oracleKeys, sourceLine } from './undoCatalogs';
 import { isPlsql } from '../../src/lib/plsql';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
 import { textLiteral } from '../../src/lib/sqlDialect';
 import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
-import { answerOf, diffRows, isEmpty, quoteName, written, type Row, type SchemaChange } from '../../src/lib/undoChange';
-import { withBytesHint } from '../../src/lib/db/sqlLiteral';
+import { answerOf, diffRows, isEmpty, quoteName, updateRows, type Row, type SchemaChange } from '../../src/lib/undoChange';
 import {
     allRows, CannotUndo, insertAll, literalExpr, loadModel, mentioned, reach, rowsGuard, shapeOf, sqlName, str, summarise, yes,
     type Image, type ImageSource, type Model, type Table,
@@ -221,12 +221,13 @@ async function oracleThings(read: Read, words: Set<string>): Promise<Pick<Look, 
     const mine = `owner = ${textLiteral(owner, d)}`;
     const n = (name: unknown) => quoteName(str(name), d);
     const ids = new Map<string, string>();
+    const valid = new Set<string>();
     const KINDS: Record<string, Kind> = {
         TABLE: 'table', VIEW: 'view', INDEX: 'index', SEQUENCE: 'sequence', SYNONYM: 'synonym', TRIGGER: 'trigger', FUNCTION: 'function', PROCEDURE: 'procedure', PACKAGE: 'package', 'PACKAGE BODY': 'package body', TYPE: 'type',
         'MATERIALIZED VIEW': 'materialized view',
     };
     for (const r of await read(
-        `SELECT o.object_id, o.object_type, o.object_name FROM all_objects o WHERE o.${mine} AND o.generated = 'N' AND o.secondary = 'N' AND o.object_name NOT LIKE 'BIN$%'
+        `SELECT o.object_id, o.object_type, o.object_name, o.status FROM all_objects o WHERE o.${mine} AND o.generated = 'N' AND o.secondary = 'N' AND o.object_name NOT LIKE 'BIN$%'
            AND o.object_type IN (${Object.keys(KINDS).map((k) => `'${k}'`).join(', ')})`,
     )) {
         const kind = KINDS[str(r[1])];
@@ -234,13 +235,14 @@ async function oracleThings(read: Read, words: Set<string>): Promise<Pick<Look, 
         const thing: Thing = { kind, id: str(r[0]), schema: owner, bare, owner: '', def: '', drop: `DROP ${kind.toUpperCase()} ${full(d, { schema: owner, bare })}`, columns: [], sort: '' };
         things.set(thing.id, thing);
         ids.set(`${kind} ${bare}`, thing.id);
+        if (str(r[3]) === 'VALID') valid.add(thing.id);
     }
     const find = (kind: Kind, name: unknown) => things.get(ids.get(`${kind} ${str(name)}`) ?? '');
     // Definitions only of what the statement names: reading them all would take seconds in a schema of any size.
     const wanted = (t: Thing) => words.has(t.bare.toLowerCase()) || (t.owner !== '' && words.has(things.get(t.owner)?.bare.toLowerCase() ?? ''));
 
     for (const r of await read(
-        `SELECT c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable, c.data_default, c.virtual_column, i.generation_type
+        `SELECT c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.data_default, c.virtual_column, i.generation_type
          FROM all_tab_cols c LEFT JOIN all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name
          WHERE c.${mine} AND c.hidden_column = 'NO' AND c.table_name NOT LIKE 'BIN$%' ORDER BY c.table_name, c.column_id`,
     )) {
@@ -250,58 +252,54 @@ async function oracleThings(read: Read, words: Set<string>): Promise<Pick<Look, 
             type: str(r[2]), owner: str(r[3]), length: Number(r[4] ?? 0), chars: Number(r[5] ?? 0), charUsed: str(r[6]),
             precision: r[7] === null ? null : Number(r[7]), scale: r[8] === null ? null : Number(r[8]),
         });
-        const identity = str(r[12]) ? `GENERATED ${str(r[12])} AS IDENTITY` : '';
-        const virtual = yes(r[11]) || str(r[11]) === 'YES';
-        const written_ = str(r[10]).trim();
+        const identity = str(r[11]) ? `GENERATED ${str(r[11])} AS IDENTITY` : '';
+        const virtual = yes(r[10]);
+        const expression = str(r[9]).trim();
         const list = columns.get(on.id) ?? [];
-        list.push({ id: str(r[1]), name: str(r[1]), type, notNull: str(r[9]) === 'N', def: identity || virtual ? '' : written_, defName: '', identity, computed: virtual && !/XMLTYPE$/.test(type) ? written_ : '' });
+        list.push({ id: str(r[1]), name: str(r[1]), type, notNull: false, def: identity || virtual ? '' : expression, defName: '', identity, computed: virtual && !/XMLTYPE$/.test(type) ? expression : '' });
         columns.set(on.id, list);
     }
-    const keyed = new Map<string, { thing: Thing; row: unknown[]; columns: string[]; refs: string[] }>();
-    for (const r of await read(
-        `SELECT c.constraint_name, c.table_name, c.constraint_type, c.search_condition_vc, c.generated, c.delete_rule, p.owner, p.table_name, a.column_name, b.column_name, c.index_name, c.status
-         FROM all_constraints c JOIN all_cons_columns a ON a.owner = c.owner AND a.constraint_name = c.constraint_name
-         LEFT JOIN all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name LEFT JOIN all_cons_columns b ON b.owner = p.owner AND b.constraint_name = p.constraint_name AND b.position = a.position
-         WHERE c.${mine} AND c.constraint_type IN ('P', 'U', 'R', 'C') AND c.table_name NOT LIKE 'BIN$%' ORDER BY c.constraint_name, a.position`,
-    )) {
-        const on = find('table', r[1]);
-        // NOT NULL is a check of the server's own; the column says it already.
-        if (!on || (str(r[2]) === 'C' && /^"[^"]+" IS NOT NULL$/.test(str(r[3])))) continue;
-        let entry = keyed.get(str(r[0]));
-        if (!entry) {
-            const sort = { P: 'PRIMARY KEY', U: 'UNIQUE', R: 'FOREIGN KEY', C: 'CHECK' }[str(r[2])] ?? '';
-            const thing: Thing = { kind: 'constraint', id: `constraint ${str(r[0])}`, schema: owner, bare: str(r[0]), owner: on.id, def: '', drop: `ALTER TABLE ${full(d, on)} DROP CONSTRAINT ${n(r[0])}`, columns: [], sort };
-            entry = { thing, row: r, columns: [], refs: [] };
-            keyed.set(str(r[0]), entry);
-            things.set(thing.id, thing);
-        }
-        entry.columns.push(str(r[8]));
-        entry.refs.push(str(r[9]));
-    }
+    const keys = await oracleKeys(read, `(@ = ${textLiteral(owner, d)})`);
     const backing = new Set<string>();
-    for (const { thing, row, columns: from, refs } of keyed.values()) {
-        const on = things.get(thing.owner) as Thing;
-        const list = from.map(n).join(', ');
-        const parent = { schema: str(row[6]), bare: str(row[7]) };
+    for (const c of keys.constraints) {
+        const on = find('table', c.table);
+        if (!on) continue;
+        const only = c.type === 'C' ? /^"([^"]+)" IS NOT NULL$/.exec(c.condition) : null;
+        if (only) {
+            // From here rather than from the column, which a primary key also makes NOT NULL.
+            const column = columns.get(on.id)?.find((x) => x.name === only[1]);
+            if (column) column.notNull = true;
+            continue;
+        }
+        const sort = { P: 'PRIMARY KEY', U: 'UNIQUE', R: 'FOREIGN KEY', C: 'CHECK' }[c.type] ?? '';
+        const list = c.columns.map(n).join(', ');
         const body =
-            thing.sort === 'CHECK' ? `CHECK (${str(row[3])})`
-            : thing.sort === 'FOREIGN KEY' ? `FOREIGN KEY (${list}) REFERENCES ${full(d, parent)} (${refs.map(n).join(', ')})${/CASCADE|SET/.test(str(row[5])) ? ` ON DELETE ${str(row[5])}` : ''}`
-            : `${thing.sort} (${list})`;
+            sort === 'CHECK' ? `CHECK (${c.condition})`
+            : sort !== 'FOREIGN KEY' ? `${sort} (${list})`
+            : c.parent ? `FOREIGN KEY (${list}) REFERENCES ${full(d, { schema: c.parent.owner, bare: c.parent.table })} (${c.parent.columns.map(n).join(', ')})${/CASCADE|SET/.test(c.deleteRule) ? ` ON DELETE ${c.deleteRule}` : ''}`
+            : '';
         // A name Oracle made up is free again for it to make another.
-        const name = str(row[4]) === 'GENERATED NAME' ? '' : `CONSTRAINT ${n(thing.bare)} `;
-        thing.columns = from;
-        thing.def = `ALTER TABLE ${full(d, on)} ADD ${name}${body}${str(row[11]) === 'DISABLED' ? ' DISABLE' : ''}`;
-        if (row[10] && thing.sort !== 'FOREIGN KEY') backing.add(str(row[10]));
+        const name = c.madeUp ? '' : `CONSTRAINT ${n(c.name)} `;
+        const id = `constraint ${c.name}`;
+        things.set(id, {
+            kind: 'constraint', id, schema: owner, bare: c.name, owner: on.id, sort, columns: c.columns, drop: `ALTER TABLE ${full(d, on)} DROP CONSTRAINT ${n(c.name)}`,
+            def: body && `ALTER TABLE ${full(d, on)} ADD ${name}${body}${c.enabled ? '' : ' DISABLE'}`,
+        });
+        if (c.index && sort !== 'FOREIGN KEY') backing.add(c.index);
     }
-    for (const r of await read(`SELECT i.index_name, i.table_name, i.index_type, i.uniqueness FROM all_indexes i WHERE i.${mine} AND i.table_name NOT LIKE 'BIN$%'`)) {
-        const thing = find('index', r[0]);
-        const on = find('table', r[1]);
+    for (const i of keys.indexes) {
+        const thing = find('index', i.name);
+        const on = find('table', i.table);
         if (!thing) continue;
         // One that came with a constraint goes and comes with it.
-        if (backing.has(thing.bare) || !on) things.delete(thing.id);
-        else Object.assign(thing, { owner: on.id, sort: str(r[2]) });
+        if (backing.has(thing.bare) || !on) {
+            things.delete(thing.id);
+            continue;
+        }
+        Object.assign(thing, { owner: on.id, sort: i.type, columns: i.columns });
+        // Any other kind has more to it than its columns, and is asked for below.
+        if (i.type === 'NORMAL' || i.type === 'BITMAP') thing.def = `CREATE ${i.unique ? 'UNIQUE ' : ''}${i.type === 'BITMAP' ? 'BITMAP ' : ''}INDEX ${full(d, thing)} ON ${full(d, on)} (${i.columns.map(n).join(', ')})`;
     }
-    for (const r of await read(`SELECT k.index_name, k.column_name FROM all_ind_columns k WHERE k.index_${mine} ORDER BY k.index_name, k.column_position`)) find('index', r[0])?.columns.push(str(r[1]));
     for (const r of await read(`SELECT t.trigger_name, t.table_name FROM all_triggers t WHERE t.${mine}`)) {
         const thing = find('trigger', r[0]);
         const on = find('table', r[1]) ?? find('view', r[1]);
@@ -311,14 +309,15 @@ async function oracleThings(read: Read, words: Set<string>): Promise<Pick<Look, 
     const source = new Map<string, string>();
     for (const r of await read(`SELECT s.type, s.name, s.text FROM all_source s WHERE s.${mine} ORDER BY s.type, s.name, s.line`)) {
         const id = `${str(r[0]).toLowerCase()} ${str(r[1])}`;
-        source.set(id, (source.get(id) ?? '') + str(r[2]));
+        source.set(id, (source.get(id) ?? '') + sourceLine(r[2]));
     }
     for (const thing of things.values()) {
         const text = source.get(`${thing.kind} ${thing.bare}`);
         if (text) thing.def = `CREATE OR REPLACE ${text.trim()}`;
-        else if (['view', 'sequence', 'synonym', 'index'].includes(thing.kind) && wanted(thing)) {
+        else if (!thing.def && ['view', 'sequence', 'synonym', 'index'].includes(thing.kind) && wanted(thing)) {
             const [row] = await read(`SELECT DBMS_METADATA.GET_DDL('${thing.kind.toUpperCase()}', ${textLiteral(thing.bare, d)}, ${textLiteral(owner, d)}) FROM dual`);
-            thing.def = str(row?.[0]).trim();
+            // FORCE makes a view of anything, and leaves it unread until it is first used.
+            thing.def = str(row?.[0]).trim().replace(/^(CREATE OR REPLACE) FORCE\b/, valid.has(thing.id) ? '$1' : '$&');
         }
     }
     const bin = (await read('SELECT r.object_name, r.original_name, r.type, r.base_object, r.can_undrop, t.object_name FROM user_recyclebin r LEFT JOIN user_recyclebin t ON t.related = r.base_object AND t.type = \'TABLE\'').catch(() => [])).map(
@@ -593,10 +592,8 @@ async function compareLooks(db: ImageSource, dialect: Dialect, x: Look, y: Look,
         const cols = fill.map((c) => shape.columns.indexOf(c)).filter((i) => i >= 0);
         if (!before.length || !cols.length) continue;
         if (shape.key.length && !shape.key.some((k) => fill.includes(k))) {
-            for (const row of before) {
-                const set = cols.map((i) => `${n(shape.columns[i])} = ${written(row[i], dialect)}`).join(', ');
-                early.push(withBytesHint(`UPDATE ${shape.name} SET ${set} WHERE ${shape.key.map((k) => `${n(k)} = ${row[shape.columns.indexOf(k)]}`).join(' AND ')}`));
-            }
+            const set = (row: Row) => cols.map((i): [string, string] => [shape.columns[i], row[i]]);
+            early.push(...updateRows(shape.name, before.map((row) => ({ set: set(row), where: shape.key.map((k) => `${n(k)} = ${row[shape.columns.indexOf(k)]}`).join(' AND ') })), dialect));
         } else if (shape.identityColumn && dialect === 'oracle') throw new CannotUndo(`${t.bare} has no key to find its rows by.`);
         // No key to match the rows by: all of them again, as they were.
         else early.push(`DELETE FROM ${shape.name}`, ...insertAll(shape, before, dialect));
@@ -627,7 +624,7 @@ async function compareLooks(db: ImageSource, dialect: Dialect, x: Look, y: Look,
                 `SELECT c.constraint_name, c.constraint_type, c.search_condition_vc, (SELECT LISTAGG(k.column_name, ',') WITHIN GROUP (ORDER BY k.position) FROM user_cons_columns k WHERE k.constraint_name = c.constraint_name)
                  FROM user_constraints c WHERE c.table_name = ${textLiteral(binned.name, dialect)}`,
             )).rows;
-            for (const c of gone.filter((g) => g.kind === 'constraint' && g.owner === t.id && g.sort !== 'FOREIGN KEY' && g.def.includes(' ADD CONSTRAINT '))) {
+            for (const c of gone.filter((g) => g.kind === 'constraint' && g.owner === t.id && g.sort !== 'FOREIGN KEY')) {
                 const type = c.sort === 'PRIMARY KEY' ? 'P' : c.sort === 'UNIQUE' ? 'U' : 'C';
                 const same = constraints.find((r) => str(r[1]) === type && (type === 'C' ? c.def.includes(`CHECK (${str(r[2])})`) : str(r[3]) === c.columns.join(',')));
                 if (same) create.push(`ALTER TABLE ${at(t)} RENAME CONSTRAINT ${n(str(same[0]))} TO ${n(c.bare)}`);
@@ -672,4 +669,3 @@ async function compareLooks(db: ImageSource, dialect: Dialect, x: Look, y: Look,
     return { tables: tables.filter((t) => touched.some((x_) => sqlName(x_, dialect) === t.name)), schema, ...(partial ? { partial } : {}) };
 }
 
-export { withoutOuterBrackets };

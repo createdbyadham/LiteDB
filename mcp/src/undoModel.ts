@@ -464,6 +464,8 @@ export function shapeOf(model: Model, t: Table, dialect: SqlDialect): TableShape
         ...(t.identity ? { identity: true } : {}),
         ...(typeof t.identity === 'string' ? { identityColumn: t.identity } : {}),
     };
+    // A computed column is not saved, so rows cannot be told apart by it.
+    if (shape.key.some((k) => !shape.columns.includes(k))) shape.key = [];
     // SQLite allows NULLs in a primary key that is not the rowid, so the rowid it is.
     const alias = shape.key.length === 1 && /^integer$/i.test(t.columns.find((c) => c.name === shape.key[0])?.type ?? '');
     if (dialect === 'sqlite' && !t.withoutRowid && !alias) {

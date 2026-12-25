@@ -148,6 +148,7 @@ export class MaskSession {
      * comment is put back as text.
      */
     unmaskSql(sql: string, dialect: SqlDialect): string {
+        if (dialect === 'oracle') sql = withoutOwnQuotes(sql);
         const matches = [...sql.matchAll(STAND_IN)];
         if (!matches.length) return sql;
         const tokens = tokenize(sql, dialect);
@@ -237,6 +238,25 @@ export class MaskSession {
 
 function isQuoted(raw: string): boolean {
     return raw[0] === "'" || raw[0] === '"';
+}
+
+/** The text inside Oracle's `q'[ ... ]'`, a string between quotes of its own choosing, and where it starts. */
+function ownQuotes(token: SqlToken): { from: number; text: string } | null {
+    const from = /^n?q'./i.exec(token.value)?.[0].length;
+    return from ? { from, text: token.value.slice(from, token.unterminated ? undefined : -2) } : null;
+}
+
+/**
+ * Such strings as ordinary ones, where they hold a stand-in: the value it
+ * stands for could have the closing quotes in it, and end the string early.
+ */
+function withoutOwnQuotes(sql: string): string {
+    let out = sql;
+    for (const token of tokenize(sql, 'oracle').reverse()) {
+        const own = token.kind === 'string' && token.value.search(STAND_IN) >= 0 ? ownQuotes(token) : null;
+        if (own) out = `${out.slice(0, token.start)}${/^n/i.test(token.value) ? 'N' : ''}'${own.text.replace(/'/g, "''")}'${out.slice(token.end)}`;
+    }
+    return out;
 }
 
 function escapeIn(value: string, quote: string, backslash: boolean): string {
@@ -413,6 +433,13 @@ export async function maskSql(sql: string, session: MaskSession, ctx: MaskContex
             literals.push({
                 token, index, contentStart: token.start + tag.length, contentEnd: token.start + tag.length + inner.length,
                 raw: inner, plain: inner, quote: null, column: null,
+            });
+        }
+        const own = ctx.dialect === 'oracle' ? ownQuotes(token) : null;
+        if (own) {
+            literals.push({
+                token, index, contentStart: token.start + own.from, contentEnd: token.start + own.from + own.text.length,
+                raw: own.text, plain: own.text, quote: null, column: columnOf(index),
             });
         }
         // Anything else is a SQLite parameter (:name), which stands for a value it does not show.

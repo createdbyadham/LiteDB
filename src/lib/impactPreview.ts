@@ -65,7 +65,36 @@ export interface ImpactEstimate {
  */
 export function buildCountQuery(statement: StatementClassification): string | null {
     if (!canPreviewExactly(statement)) return null;
-    return `SELECT COUNT(*) FROM ${statement.table} WHERE ${statement.predicate}`;
+    const from = rowSource(statement);
+    return from && `SELECT COUNT(*) FROM ${from} WHERE ${statement.predicate}`;
+}
+
+const isTop = (t: SqlToken | undefined, ...words: string[]) => !!t && t.kind === 'word' && t.depth === 0 && words.includes(t.value);
+
+/**
+ * What an UPDATE or DELETE changes, as a FROM would have it: `orders o` for
+ * SQL Server's `DELETE o FROM orders o`, whose WHERE goes by the alias. Null
+ * when the WHERE alone does not say which rows: TOP takes fewer, and a join
+ * picks them by another table.
+ */
+export function rowSource(statement: StatementClassification): string | null {
+    const { sql, table, dialect, verb } = statement;
+    if ((dialect !== 'mssql' && dialect !== 'oracle') || (verb !== 'UPDATE' && verb !== 'DELETE')) return table;
+    const tokens = tokenize(sql, dialect);
+    if (dialect === 'mssql' && isTop(tokens[1], 'TOP')) return null;
+    const start = isTop(tokens[1], 'FROM') ? 2 : 1;
+    const until = (from: number, ...words: string[]) => {
+        const at = tokens.findIndex((t, i) => i > from && isTop(t, ...words));
+        return at < 0 ? tokens.length : at;
+    };
+    const set = verb === 'UPDATE' ? until(start, 'SET') : start;
+    const sources = until(set, 'FROM');
+    const inFrom = sources < until(set, 'WHERE');
+    const [from, to] = inFrom ? [sources + 1, until(sources + 1, 'WHERE', 'OPTION', 'RETURNING', 'LOG')] : [start, verb === 'UPDATE' ? set : until(start, 'OUTPUT', 'WHERE', 'OPTION', 'RETURNING', 'LOG')];
+    const named = tokens.slice(from, to);
+    if (!named.length || named.some((t) => isTop(t, 'JOIN', 'APPLY', 'PIVOT', 'UNPIVOT') || (t.depth === 0 && t.kind === 'punct' && t.value === ','))) return null;
+    const source = sql.slice(named[0].start, named[named.length - 1].end);
+    return !inFrom || (table && source.startsWith(table)) ? source : null;
 }
 
 /**
@@ -113,7 +142,10 @@ function buildInsertCountQuery({ sql, dialect }: StatementClassification): strin
     const target = into >= 0 ? into : dialect === 'mssql' ? word('INSERT') : -1;
     if (from < 0 || target < 0 || from < target || word('VALUES') >= 0) return null;
     if (dialect === 'mssql' && top[word('INSERT') + 1]?.value === 'TOP') return null;
-    const source = sql.slice(top[from].start, end > from ? top[end].start : undefined).replace(/[\s;]+$/, '');
+    // SQL Server allows a query in FROM no order of its own, which counts nothing here anyway.
+    const ordered = dialect === 'mssql' && !['TOP', 'DISTINCT'].includes(top[from + 1]?.value) && word('OFFSET') < 0 ? word('ORDER') : -1;
+    const stop = Math.max(end, ordered);
+    const source = sql.slice(top[from].start, stop > from ? top[stop].start : undefined).replace(/[\s;]+$/, '');
     // On its own line: a comment at its end must not swallow the bracket.
     if (dialect === 'oracle') return `SELECT COUNT(*) FROM (\n${source}\n) litedb_rows`;
     return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows${dialect === 'mssql' ? derivedColumns(sql, top.slice(target, from)) : ''}`;
@@ -134,6 +166,8 @@ const addsAll = ({ sql, dialect }: StatementClassification): boolean =>
  */
 export function buildTableCountQuery(statement: StatementClassification): string | null {
     if (!statement.table) return null;
+    // T-SQL deletes from a query named in WITH, which is no table to count.
+    if (statement.dialect === 'mssql' && statement.verb === 'WITH') return null;
     if (statement.dialect === 'mssql' || statement.dialect === 'oracle') return countUpTo(statement.table, ROW_PROBE_LIMIT, statement.dialect);
     return `SELECT COUNT(*) FROM (SELECT 1 FROM ${statement.table} LIMIT ${ROW_PROBE_LIMIT}) sub`;
 }
@@ -226,7 +260,7 @@ export function readMsSqlPlan(rows: Rows): { rows: number | null; text: string |
     return { rows: first, text: text || null };
 }
 
-/** Oracle's plan, which is a table in text. Its first line is the whole statement, with the rows it expects. */
+/** Oracle's plan, which comes as a table drawn in text. Its first line is the whole statement, with the rows it expects. */
 export function readOraclePlan(rows: Rows): { rows: number | null; text: string | null } {
     if (!rows || rows.length === 0) return { rows: null, text: null };
     const lines = rows.map((row) => String((Array.isArray(row) ? row[0] : Object.values(row)[0]) ?? ''));
@@ -236,7 +270,14 @@ export function readOraclePlan(rows: Rows): { rows: number | null; text: string 
     const whole = lines.find((l) => /^\|\*?\s*0\s*\|/.test(l));
     const count = at >= 0 && whole ? /^(\d+)([KMGT]?)$/.exec(cells(whole)[at] ?? '') : null;
     const units: Record<string, number> = { '': 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12 };
-    return { rows: count ? Number(count[1]) * units[count[2]] : null, text: lines.join('\n').trim() || null };
+    // A line a step, set in as the others' plans are, by the spaces before its operation.
+    const steps = lines.filter((l) => /^\|\*?\s*\d+\s*\|/.test(l)).map((l) => {
+        const [, , operation = '', name = ''] = l.split('|');
+        const expected = at >= 0 ? cells(l)[at] : '';
+        const depth = Math.max(0, operation.length - operation.trimStart().length - 1);
+        return `${'  '.repeat(depth)}${operation.trim()}${name.trim() ? ` ${name.trim()}` : ''}${expected ? ` (rows=${expected})` : ''}`;
+    });
+    return { rows: count ? Number(count[1]) * units[count[2]] : null, text: (steps.length ? steps : lines).join('\n').trim() || null };
 }
 
 interface PlanNode {
@@ -371,6 +412,7 @@ export async function previewStatement(
     // a capped 200 would invent an exact number we never measured.
     if (
         statement.unbounded &&
+        rowSource(statement) !== null &&
         estimate.exactRows === null &&
         estimate.tableRows !== null &&
         !estimate.tableRowsCapped

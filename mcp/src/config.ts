@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path';
 import { APPROVALS_DIR } from '../../src/lib/agentApproval';
 import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '../../src/lib/connectionId';
 import {
+    appOnlyMessage,
     HANDOFF_FILENAME,
     HandoffError,
     mcpPolicyFromApp,
@@ -26,6 +27,7 @@ import {
     parseHandoff,
     postgresTarget,
 } from '../../src/lib/mcpHandoff';
+import { parseServerUrl } from '../../src/lib/db/serverUrls';
 import type { Masking } from '../../src/lib/privacy/columns';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { SafetyPolicy } from '../../src/lib/sqlPolicy';
@@ -286,6 +288,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // Mostly for a database given here, which has no app to say what is private in it.
     const masking = parseMask(given(env.LITEDB_MASK));
 
+    const appOnly = databaseUrl && !/^(postgres|mysql|mariadb)/i.test(databaseUrl) ? parseServerUrl(databaseUrl)?.engine : undefined;
+    if (appOnly === 'mssql' || appOnly === 'oracle') throw new ConfigError(appOnlyMessage(appOnly));
     if (databaseUrl && /^(mysql|mariadb):\/\//i.test(databaseUrl)) {
         const url = databaseUrl.replace(/^mariadb:/i, 'mysql:');
         return fromEnv('mysql', url, describeMySql(url), shared, masking);
@@ -332,6 +336,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
             ...inApp,
         };
     }
+
+    // This package has no driver for them; the app does.
+    if (handoff.dialect === 'mssql' || handoff.dialect === 'oracle') throw new ConfigError(appOnlyMessage(handoff.dialect), true);
 
     // MySQL is followed as Postgres is: the policy floor, approvals in the
     // window and the direct-write limit above apply to both.

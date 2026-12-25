@@ -16,6 +16,8 @@ export const isYes = (value: unknown): boolean => value === true || value === 1 
 
 export abstract class SchemaClient extends DbClient {
     abstract defaultSchema: string;
+    /** Reads what the connection opened, before anything else is asked of it. */
+    abstract init(): Promise<void>;
     /** The schemas a table was found in, the default one first. */
     schemas: string[] = [];
     private locations = new Map<string, { schema: string; table: string }>();
