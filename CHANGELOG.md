@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The query history shows how long ago each of today's queries ran**, such as "5 minutes ago" or "3 hours ago". Queries from earlier days keep their time of day under their day heading.
+
 ## [2.16.0] - 2026-12-26
 
 ### Added

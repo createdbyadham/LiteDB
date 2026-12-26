@@ -25,6 +25,7 @@ import {
     savedCopyPath,
     type NewFileSystem,
 } from './dataFiles';
+import { relativeTime, timeLabel } from '../../components/SqlEditor/panelDays';
 import { evaluateScript } from '../sqlPolicy';
 import { recordDecision, setDefaultPolicy, setReadOnlyLock } from '../queryGate';
 import { canValidate } from '../sqlValidator';
@@ -2111,6 +2112,21 @@ function sqlFileChecks(): void {
 }
 
 /** Stands in for the name model: finds the names it is given, as the model would. */
+function panelDaysChecks(): void {
+    const now = new Date(2026, 5, 15, 12, 0, 0);
+    const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+    const MIN = 60_000;
+    const yesterday = new Date(2026, 5, 14, 23, 0).toISOString();
+    const threeDays = new Date(2026, 5, 12, 9, 0).toISOString();
+    equal('history: a query from seconds ago reads just now', relativeTime(ago(10_000), now), 'just now');
+    equal('history: five minutes ago reads in English', relativeTime(ago(5 * MIN), now), '5 minutes ago');
+    equal('history: three hours ago reads in English', relativeTime(ago(3 * 60 * MIN), now), '3 hours ago');
+    equal('history: yesterday keeps its time, not the word yesterday', relativeTime(yesterday, now), timeLabel(yesterday));
+    equal('history: an older day keeps its time', relativeTime(threeDays, now), timeLabel(threeDays));
+    check('history: yesterday does not say yesterday', relativeTime(yesterday, now) !== 'yesterday');
+    equal('history: an unreadable time is shown as it is', relativeTime('not a date', now), 'not a date');
+}
+
 function stubNames(names: string[]): (texts: string[]) => Promise<Detection[][]> {
     return async (texts) =>
         texts.map((text) => {
@@ -2823,6 +2839,7 @@ void privacyChecks()
         if (postgres) await scriptServerChecks(check, 'postgres', () => openPostgresForTests(postgres));
         if (mysql) await scriptServerChecks(check, 'mysql', () => openMySqlForTests(mysql));
     })
+    .then(() => panelDaysChecks())
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);

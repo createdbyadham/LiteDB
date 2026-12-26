@@ -21,7 +21,7 @@ import { cn } from '@/lib/utils';
 import { clearHistory, listHistory, onHistoryChanged, type HistoryEntry } from '@/lib/queryHistory';
 import { AuditLogView } from './AuditLogView';
 import { DayHeading, MetaLine, SqlPreview } from './panelParts';
-import { fullTimestamp, groupByDay, timeLabel } from './panelDays';
+import { fullTimestamp, groupByDay, relativeTime } from './panelDays';
 
 export interface SavedScript {
   name: string;
@@ -148,7 +148,7 @@ export function SidePanel({ tab, onTabChange, onClose, connectionId, onOpen, sav
                                 Failed
                               </span>
                             )}
-                            <span title={fullTimestamp(entry.at)}>{timeLabel(entry.at)}</span>
+                            <span title={fullTimestamp(entry.at)}>{relativeTime(entry.at)}</span>
                             {entry.rows !== null && <span>{entry.rows.toLocaleString()} {entry.rows === 1 ? 'row' : 'rows'}</span>}
                             <span>{entry.durationMs} ms</span>
                             {allConnections && <span>{entry.connectionName}</span>}

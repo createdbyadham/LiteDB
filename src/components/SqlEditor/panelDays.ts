@@ -7,6 +7,24 @@ export function timeLabel(iso: string): string {
     return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/**
+ * Today's entries read as "just now", "5 minutes ago" or "3 hours ago". Any
+ * other day keeps the time of day, since its heading already names the day.
+ */
+export function relativeTime(iso: string, now: Date = new Date()): string {
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return iso;
+    if (parsed.toDateString() !== now.toDateString()) return timeLabel(iso);
+    const elapsed = now.getTime() - parsed.getTime();
+    if (elapsed < MINUTE) return 'just now';
+    const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+    if (elapsed < HOUR) return rtf.format(-Math.floor(elapsed / MINUTE), 'minute');
+    return rtf.format(-Math.floor(elapsed / HOUR), 'hour');
+}
+
 export function fullTimestamp(iso: string): string {
     const parsed = new Date(iso);
     return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
