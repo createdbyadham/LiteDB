@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-26
+
 ### Added
 
 - **SQL Server and Oracle.** Choose either in the connection form, or paste the connection string you have: a URL, `Server=...;Database=...`, JDBC, or `user/password@host/service`. Azure SQL, named instances, Windows sign-in, SIDs and SYSDBA are there too, with SSL and SSH tunnels. Nothing else to install: no Oracle client and no ODBC driver. They work as the other databases do: the grid, the SQL editor with plans, the structure editor, import and export, scripts with `GO` or `/`, Text to SQL, Ask Star and masking. A change is counted and shown before it runs, and can be undone, created and dropped tables included. T-SQL and PL/SQL have readers of their own, so a `DELETE` right after a `SELECT` with no `;` between them, or inside a block, is seen for what it is. Tested on SQL Server 2022 and Oracle 26ai.
@@ -418,6 +420,7 @@ The npm server has the same approval fixes in litedb-mcp 0.3.0, so update it too
 
 - Download badge and release links updated to v2.1.0
 
+[2.16.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.16.0
 [2.15.1]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.15.1
 [2.14.0]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.14.0
 [2.13.2]: https://github.com/createdbyadham/LiteDB/releases/tag/v2.13.2
