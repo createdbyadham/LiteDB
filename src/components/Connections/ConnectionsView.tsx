@@ -23,9 +23,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plug, Plus, Search, Server, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
+import { FileSpreadsheet, FolderOpen, Loader2, MoreHorizontal, Plug, Plus, Search, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
+import { DatabaseIcon } from '@/components/DatabaseIcon';
 import icon from '/titlebaricon2.png';
 import { tauriService } from '@/lib/tauri';
 import { connectHint } from '@/lib/pgSslHint';
@@ -347,7 +348,7 @@ const ConnectionsView = () => {
             onClick={createDatabase}
             className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
           >
-            <span className="rounded-lg bg-secondary p-2"><FilePlus2 className="h-4 w-4" /></span>
+            <span className="rounded-lg bg-secondary p-1.5"><DatabaseIcon dialect="sqlite" className="h-5 w-5" /></span>
             <span>
               <span className="block text-sm font-medium">New SQLite database</span>
               <span className="block text-xs text-muted-foreground">an empty file</span>
@@ -360,7 +361,7 @@ const ConnectionsView = () => {
               onClick={() => setDialog({ initial: null, url: null, engine })}
               className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
             >
-              <span className="rounded-lg bg-secondary p-2"><Server className="h-4 w-4" /></span>
+              <span className="rounded-lg bg-secondary p-1.5"><DatabaseIcon dialect={engine} className="h-5 w-5" /></span>
               <span>
                 <span className="block text-sm font-medium">Connect to {SERVERS[engine].name}</span>
                 <span className="block text-xs text-muted-foreground">{note}</span>
@@ -398,7 +399,6 @@ const ConnectionsView = () => {
               {filtered.map((entry) => {
                 const swatch = colorSwatch(entry.color);
                 const isOpen = open.some((c) => c.profileId === entry.id);
-                const Icon = entry.kind !== 'sqlite' ? Server : entry.path && isDataFile(entry.path) ? FileSpreadsheet : HardDrive;
                 const busy = connecting === entry.id || connecting === entry.path;
                 return (
                   <li key={entry.id} className="group relative flex items-center gap-3 px-4 py-3 hover:bg-muted/40 transition-colors">
@@ -409,7 +409,11 @@ const ConnectionsView = () => {
                       disabled={busy}
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
                     >
-                      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      {entry.path && isDataFile(entry.path) ? (
+                        <FileSpreadsheet className="h-5 w-5 shrink-0 p-0.5 text-muted-foreground" />
+                      ) : (
+                        <DatabaseIcon dialect={entry.kind} titled className="h-5 w-5" />
+                      )}
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-2">
                           <span className="truncate text-sm font-medium">{entry.name}</span>

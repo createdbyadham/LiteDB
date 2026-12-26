@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Scripts of many writes are much faster**, both the check before you approve and the run, on all five databases. LiteDB asked the database about each statement one question at a time, more than 3,000 of them for a script of 150 `UPDATE`s. It now asks many at once and reads the tables, keys and triggers once for the whole script instead of before every statement. On Postgres, MySQL, SQL Server and Oracle someone else can change those while your script runs. LiteDB looks again before it commits, and if a table you write to has changed, it rolls the script back and runs it again, so every statement can still be undone. That needs Transaction to be on.
+- **The first screen shows each database's own icon**, on the cards to connect and in the list of saved connections, instead of the same server icon for all of them.
 
 ### Fixed
 
