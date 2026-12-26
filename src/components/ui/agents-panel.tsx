@@ -322,7 +322,8 @@ export function AgentsPanel() {
                         MariaDB connection open here it needs the password, which LiteDB then writes in
                         plain text to{' '}
                         <code className="font-mono">mcp-handoff.json</code> in its data folder until you
-                        disconnect. <code className="font-mono">LiteDB --mcp</code> works without it.
+                        disconnect. <code className="font-mono">LiteDB --mcp</code> works without it, and
+                        is the only way to SQL Server and Oracle.
                     </span>
                     {postgresOnly && (
                         <span className="block text-xs text-muted-foreground leading-relaxed">

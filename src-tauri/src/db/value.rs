@@ -52,8 +52,69 @@ pub fn blob_value(bytes: &[u8], full: bool) -> Value {
             "size": bytes.len(),
         })
     } else {
-        json!({ "$blob": Value::Null, "size": bytes.len() })
+        blob_size(bytes.len())
     }
+}
+
+/// A blob that is not sent, only how large it is.
+pub fn blob_size(size: usize) -> Value {
+    json!({ "$blob": Value::Null, "size": size })
+}
+
+/// Days since 1970-01-01 as 'YYYY-MM-DD', by Howard Hinnant's `civil_from_days`.
+pub fn date_text(day: i64) -> String {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let date = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{date:02}")
+}
+
+/// 'HH:MM:SS[.fff]' from the time since midnight in units of 10^-scale seconds.
+pub fn time_text(increments: u64, scale: u8) -> String {
+    let unit = 10u64.pow(scale.into());
+    let seconds = increments / unit;
+    let fraction = increments % unit;
+    let mut text = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    if fraction > 0 {
+        let digits = format!("{fraction:0width$}", width = usize::from(scale));
+        text.push('.');
+        text.push_str(digits.trim_end_matches('0'));
+    }
+    text
+}
+
+/// The other way: a date to days since 1970-01-01.
+pub fn day_number(year: i64, month: i64, date: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let shifted = (month + 9) % 12;
+    let day_of_year = (153 * shifted + 2) / 5 + date - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Minutes from UTC as '+02:00'.
+pub fn offset_text(minutes: i64) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.abs();
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 #[cfg(test)]
@@ -103,5 +164,27 @@ mod tests {
         assert!(summary["$blob"].is_null());
         assert_eq!(summary["size"], json!(BLOB_INLINE_LIMIT + 1));
         assert!(blob_value(&big, true)["$blob"].is_string());
+    }
+
+    #[test]
+    fn dates_and_times_are_text_with_what_is_not_zero() {
+        for (day, text) in [
+            (0, "1970-01-01"),
+            (-1, "1969-12-31"),
+            (11_016, "2000-02-29"),
+            (-25_567, "1900-01-01"),
+            (-719_162, "0001-01-01"),
+            (2_932_896, "9999-12-31"),
+        ] {
+            assert_eq!(date_text(day), text);
+            let part = |range: std::ops::Range<usize>| text[range].parse::<i64>().unwrap();
+            assert_eq!(day_number(part(0..4), part(5..7), part(8..10)), day);
+        }
+        assert_eq!(time_text(0, 7), "00:00:00");
+        assert_eq!(time_text(863_999_999_999, 7), "23:59:59.9999999");
+        assert_eq!(time_text(36_610_500, 3), "10:10:10.5");
+        assert_eq!(time_text(1_005, 3), "00:00:01.005");
+        assert_eq!(offset_text(-210), "-03:30");
+        assert_eq!(offset_text(0), "+00:00");
     }
 }

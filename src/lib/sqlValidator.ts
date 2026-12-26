@@ -8,7 +8,7 @@
 // lands in the editor, you click Execute, and *then* it turns out `orders` has
 // no column called `customer_name`.
 //
-// Both engines can parse and name-resolve a statement without performing it.
+// The engines can parse and name-resolve a statement without performing it.
 // `EXPLAIN <statement>` compiles it and hands back the plan; nothing is
 // inserted, updated or deleted. That gives a real check on writes:
 //
@@ -57,6 +57,22 @@ export interface ValidationFailure {
  */
 const MYSQL_EXPLAINABLE = new Set(['SELECT', 'TABLE', 'WITH']);
 
+/**
+ * SQL Server compiles any batch for its plan. LiteDB's own EXPLAIN there
+ * asks for that and runs nothing (src-tauri/src/db/mssql.rs), but what is not
+ * a query gives no plan to check, and a CREATE is not looked at.
+ */
+const MSSQL_EXPLAINABLE = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'WITH', 'DECLARE', 'IF', 'BEGIN']);
+
+/** Unknown for what they do, not for how they are spelled. */
+const KNOWN_TSQL = new Set(['EXEC', 'EXECUTE', 'DBCC', 'KILL', 'SHUTDOWN', 'BACKUP', 'RECONFIGURE', 'CHECKPOINT', 'ENABLE', 'DISABLE']);
+
+/** What Oracle's EXPLAIN PLAN takes, of what a model writes. */
+const ORACLE_EXPLAINABLE = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'WITH']);
+
+/** The server will not show this user plans, which says nothing about the statement. */
+const NO_PLANS = /SHOWPLAN permission denied|ORA-01039|insufficient privileges on underlying objects/i;
+
 const POSTGRES_EXPLAINABLE = new Set([
     'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'VALUES', 'WITH', 'TABLE',
     'EXECUTE', 'DECLARE',
@@ -87,6 +103,9 @@ export function canValidate(statement: StatementClassification, dialect: SqlDial
     if (statement.verb === 'PRAGMA' && statement.kind !== 'read') return false;
     if (dialect === 'sqlite') return true;
     if (dialect === 'mysql') return (statement.kind === 'read' && MYSQL_EXPLAINABLE.has(statement.verb)) || statement.kind === 'unknown';
+    // A PL/SQL block is unknown too, and has no plan.
+    if (dialect === 'oracle') return ORACLE_EXPLAINABLE.has(statement.verb) || (statement.kind === 'unknown' && !['BEGIN', 'DECLARE', 'CALL', 'ALTER', ''].includes(statement.verb));
+    if (dialect === 'mssql') return MSSQL_EXPLAINABLE.has(statement.verb) || (statement.kind === 'unknown' && !KNOWN_TSQL.has(statement.verb));
     return POSTGRES_EXPLAINABLE.has(statement.verb) || statement.kind === 'unknown';
 }
 
@@ -120,6 +139,7 @@ export async function validateScript(
         try {
             await run(buildValidateQuery(statement.sql));
         } catch (error) {
+            if (NO_PLANS.test(error instanceof Error ? error.message : String(error))) return null;
             // No message-based escape hatch here, deliberately. An earlier
             // version skipped errors matching /cannot|not supported/, on the
             // assumption that Postgres says something like "cannot EXPLAIN this

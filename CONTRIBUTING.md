@@ -12,7 +12,7 @@ Thank you for your interest in contributing to LiteDB! This document outlines ho
 
 - [Node.js](https://nodejs.org/) 22.5 or later (the MCP server and the self-tests use `node:sqlite`)
 - [Rust](https://www.rust-lang.org/tools/install) (latest stable)
-- [Docker](https://www.docker.com/) or a local server (optional), to run the PostgreSQL, MySQL and MariaDB checks
+- [Docker](https://www.docker.com/) or a local server (optional), to run the PostgreSQL, MySQL, MariaDB, SQL Server and Oracle checks
 
 ### Getting Started
 
@@ -46,6 +46,7 @@ Thank you for your interest in contributing to LiteDB! This document outlines ho
 | `npm run lint` | Run ESLint |
 | `npm run typecheck` | Run TypeScript type checking (app, MCP server, evals) |
 | `npm run test:unit` | Self-test for the pure helpers |
+| `npm run test:servers` | SQL Server and Oracle against a real server: the grid, masking, agents and Undo |
 | `npm run mcp:selftest` | The MCP server end to end against a real SQLite file, and MySQL or MariaDB when one is set |
 | `npm run eval:selftest` | The Text-to-SQL eval harness, without calling a model |
 | `npm run eval:leaderboard -- --model <name>` | Score a local model for [the leaderboard](docs/leaderboard.md) |
@@ -58,6 +59,21 @@ The MySQL checks in `test:unit`, `mcp:selftest` and `cargo test` run when
 with `EVAL_MYSQL_URL=mysql://root:litedb@127.0.0.1:3306/litedb`. For MariaDB,
 run `mariadb:11.4` with `MARIADB_ROOT_PASSWORD` and `MARIADB_DATABASE` and use a
 `mariadb://` URL.
+
+`test:servers` and `cargo test` run against SQL Server when `EVAL_MSSQL_URL` is
+set, and Oracle when `EVAL_ORACLE_URL` is. Both images are large, and Undo takes
+two minutes on each:
+
+```bash
+docker run -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=LiteDB-test-1 -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+docker run -e ORACLE_PASSWORD=litedb -e APP_USER=litedb -e APP_USER_PASSWORD=litedb -p 1521:1521 gvenzl/oracle-free:slim-faststart
+```
+
+with `EVAL_MSSQL_URL=mssql://sa:LiteDB-test-1@127.0.0.1:1433/master`,
+`EVAL_ORACLE_URL=oracle://litedb:litedb@127.0.0.1:1521/FREEPDB1`, and, for the
+checks that need a second Oracle user,
+`EVAL_ORACLE_SYSTEM_URL=oracle://system:litedb@127.0.0.1:1521/FREEPDB1`.
+`npm run test:servers -- grid agents` runs only those parts.
 
 The Postgres checks in `test:unit`, `eval:selftest` and `cargo test` run when
 `EVAL_POSTGRES_URL` names a server, and `npm run eval:verify -- --dialect postgres`

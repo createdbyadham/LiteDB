@@ -19,12 +19,12 @@ SQL ─▶ tokenize ─▶ classify ─▶ policy ─▶ impact preview ─▶ a
 
 | Stage | Where | What it decides |
 | --- | --- | --- |
-| Tokenize | `src/lib/sqlTokenizer.ts` | Where strings, comments, identifiers and parentheses begin and end, so a `;` in a string or a column named `delete` cannot fool anything after it. Splits scripts into statements. |
+| Tokenize | `src/lib/sqlTokenizer.ts`, with `tsql.ts` and `plsql.ts` | Where strings, comments, identifiers and parentheses begin and end, so a `;` in a string or a column named `delete` cannot fool anything after it. Splits scripts into statements. |
 | Classify | `src/lib/sqlClassifier.ts` | Each statement's kind (`read`, `write`, `destructive`, `ddl`, `session`, `unknown`), verb, target table and top-level `WHERE` predicate; flags an `UPDATE`/`DELETE` with no predicate as unbounded. |
 | Policy | `src/lib/sqlPolicy.ts` | Allow, confirm or block, from the connection's mode (read-only, guarded, unrestricted, YOLO) and the statement's provenance. AI-written SQL is floored to guarded, so it is never run unattended. |
-| Impact preview | `src/lib/impactPreview.ts` | Turns `DELETE FROM t WHERE p` into `SELECT COUNT(*) FROM t WHERE p` for an exact row count, probes the table size for "12 of 4,210", and gets the plan with plain `EXPLAIN` (never `EXPLAIN ANALYZE`, which runs the statement). |
+| Impact preview | `src/lib/impactPreview.ts` | Turns `DELETE FROM t WHERE p` into `SELECT COUNT(*) FROM t WHERE p` for an exact row count, probes the table size for "12 of 4,210", and gets the plan with plain `EXPLAIN` (never `EXPLAIN ANALYZE`, which runs the statement). On SQL Server, which has no `EXPLAIN`, the driver asks for the plan with SHOWPLAN. |
 | Approval | `src/components/SqlEditor/ApprovalDialog.tsx`; for agents `src/components/AgentApprovalDialog.tsx` | The person decides with the count in front of them. Unbounded destructive statements need the table name typed out. |
-| Run | `src-tauri/src/db/` | Rust runs it: rusqlite for SQLite, sqlx for Postgres and MySQL. Scripts can run in one transaction. |
+| Run | `src-tauri/src/db/` | Rust runs it: rusqlite for SQLite, sqlx for Postgres and MySQL, tiberius for SQL Server, oracledb for Oracle. Scripts can run in one transaction. |
 | Audit | `src/lib/auditLog.ts` | One JSON line per statement in `<app data>/audit/sql-audit.jsonl`: provenance, policy, decision, predicted and actual rows, and the agent or model behind it. |
 | Undo | `mcp/src/undoImage.ts`, `src/lib/undoChange.ts` | For every change: pictures of the tables it could touch before and after it, the difference, and the plan that puts back only what is still as the change left it. `mcp/src/undoCapture.ts` decides how it is taken and covers tables too large to picture. The editor runs a writing script a statement at a time so each one is saved first (`src/lib/db/runWithUndo.ts`); the grid and imports pass an `UndoCollector` (`src/lib/db/undoCapture.ts`). |
 
@@ -86,11 +86,14 @@ app imports is free of Node, and the self-tests run the shared parts in Node.
   go through, keychain access), and `db/`: `mod.rs` (the `db_*` commands and
   the SQLite file allowlist), `sqlite.rs`, `datafile.rs` (CSV, Excel and JSON
   files read into a read-only in-memory SQLite copy), `postgres.rs` (a small pool plus one
-  session for the editor, so `SET` and transactions carry over), `ssh.rs`
+  session for the editor, so `SET` and transactions carry over), `mysql.rs`,
+  `mssql.rs` and `oracle.rs` in the same shape, `scan.rs` (the check of their own
+  the last two make before a read), `tls.rs`, `ssh.rs`
   (tunnels, host keys checked against `known_hosts`), `value.rs` (how cells
   cross into JSON).
 - **Connections** (`src/lib/db/`): `native.ts` wraps the commands;
-  `client.ts`, `sqliteClient.ts` and `pgClient.ts` build the SQL for the grid,
+  `client.ts` and a client for each engine (`sqliteClient.ts`, `pgClient.ts`,
+  `mysqlClient.ts`, `mssqlClient.ts`, `oracleClient.ts`) build the SQL for the grid,
   imports and exports; `connections.ts` is the store of open connections;
   `savedConnections.ts` keeps profiles in localStorage and secrets in the OS
   keychain.

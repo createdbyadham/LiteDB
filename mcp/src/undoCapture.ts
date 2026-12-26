@@ -19,6 +19,7 @@
 import { buildDiffQuery } from '../../src/lib/agentApproval';
 import { typeWords } from '../../src/lib/db/cellParse';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
+import { openTransaction } from '../../src/lib/sqlDialect';
 import { tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import {
     encodeValue,
@@ -28,7 +29,7 @@ import {
     type UndoObject,
     type UndoRecord,
 } from '../../src/lib/undoWrite';
-import { CannotUndo, imageFor, leavesNothing, type Image } from './undoImage';
+import { CannotUndo, imageFor, leavesNothing, setsKey, type Image, type ImageSource } from './undoImage';
 import { UnknownTableError, type Database, type QueryResult } from './catalog';
 
 export interface PreparedUndo {
@@ -37,7 +38,7 @@ export interface PreparedUndo {
      * after it, and pass both to `taken` instead of calling `save`. Absent
      * when the pictures were taken by `prepareUndoFor` itself.
      */
-    around?: { queries: string[]; taken(before: unknown[][][], after: unknown[][][]): Promise<string | null> };
+    around?: { queries: string[]; kept?: string[]; taken(before: unknown[][][], after: unknown[][][]): Promise<string | null> };
     /** After `save` or `taken` returned null: why, when there was something to undo. */
     reason?(): string | null;
     /** What Undo will not put back, when it is not all of it. */
@@ -56,7 +57,7 @@ export interface PreparedUndo {
 export type UndoWriter = (record: UndoRecord) => Promise<string>;
 
 /** What capture reads through: the catalog of the connection the write runs on. */
-export type UndoSource = Pick<Database, 'dialect' | 'read' | 'columns'>;
+export type UndoSource = Pick<Database, 'dialect' | 'read' | 'columns'> & Pick<ImageSource, 'kept' | 'readAll'>;
 
 export interface CaptureOptions {
     /** Add RETURNING * to a Postgres INSERT; the caller runs `sql` and passes its result to `save`. */
@@ -65,6 +66,8 @@ export interface CaptureOptions {
     inserted?: { columns: string[]; rows: unknown[][] };
     /** The host runs the `around` reads in the write's transaction. */
     around?: boolean;
+    /** That transaction is the user's own, which may stay open for long: nothing is to be locked for its sake. */
+    open?: boolean;
 }
 
 export interface CaptureResult {
@@ -265,14 +268,14 @@ export async function prepareUndoFor(
     if (statements.every(leavesNothing)) return { undo: null, reason: null };
     let refused: string;
     try {
-        const image = await imageFor(db, statements, options.inserted);
+        const image = await imageFor(db, statements, { imported: options.inserted, lock: options.around === true && !options.open });
         if (!image) return { undo: null, reason: null };
         return { reason: null, undo: await imageUndo(db, image, statements, connectionId, write, options.around === true) };
     } catch (error) {
         refused = error instanceof CannotUndo ? error.message : 'LiteDB could not read what it changes beforehand.';
     }
     // A table too large to picture: one statement may still say which rows.
-    const only = statements.length === 1 ? statements[0] : null;
+    const only = statements.length === 1 && db.dialect !== 'mssql' && db.dialect !== 'oracle' ? statements[0] : null;
     if (!only || !['INSERT', 'UPDATE', 'DELETE'].includes(only.verb) || !/too many/.test(refused)) return { undo: null, reason: refused };
     const precise = await statementUndo(db, only, connectionId, write, options);
     if (!precise.undo) return { undo: null, reason: refused };
@@ -298,6 +301,7 @@ async function imageUndo(
                 if (schema && !statements.some((s) => /\bEXISTS\b/i.test(s.sql))) why = 'LiteDB does not see what it changed.';
                 return null;
             }
+            const { partial = image.partial } = change;
             return await write({
                 version: UNDO_VERSION,
                 id: globalThis.crypto.randomUUID(),
@@ -310,17 +314,17 @@ async function imageUndo(
                 key: [],
                 columns: [],
                 rows: [],
-                change,
+                change: partial ? { ...change, partial } : change,
             });
         } catch (error) {
             why = error instanceof CannotUndo ? error.message : 'What it changed could not be saved.';
             return null;
         }
     };
-    // MySQL commits at TRUNCATE, so its pictures cannot share a transaction with it.
-    const apart = db.dialect === 'mysql' && statements.some((s) => s.verb === 'TRUNCATE');
+    // MySQL and Oracle commit at TRUNCATE, so its pictures cannot share a transaction with it.
+    const apart = (db.dialect === 'mysql' || db.dialect === 'oracle') && statements.some((s) => s.verb === 'TRUNCATE');
     if (around && image.queries.length && !apart) {
-        return { around: { queries: image.queries, taken: keep }, save: async () => null, reason: () => why };
+        return { around: { queries: image.queries, kept: image.kept, taken: keep }, save: async () => null, reason: () => why, partial: image.partial };
     }
     const before = await image.look();
     return {
@@ -335,15 +339,29 @@ async function imageUndo(
             return keep(before, after);
         },
         reason: () => why,
+        partial: image.partial,
     };
 }
 
 /** What lets a transaction's two pictures differ by its own work alone. */
-export const isolationFor = (dialect: Database['dialect']): string[] =>
-    dialect === 'postgres' ? ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'] : [];
+export function isolationFor(dialect: Database['dialect'], attempt = 0): string[] {
+    if (dialect === 'postgres') return ['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'];
+    if (dialect !== 'oracle') return [];
+    return [attempt < ISOLATED_TRIES ? 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE' : 'SET TRANSACTION READ WRITE'];
+}
 
-/** Postgres refused because someone changed the same row meanwhile. Nothing ran. */
-export const isSerializationFailure = (message: string): boolean => /could not serialize access/i.test(message);
+/**
+ * How often such a write is tried again. The last time, Oracle goes without:
+ * it also refuses the first rows of a new table that way, with nobody about.
+ */
+export const ISOLATED_TRIES = 4;
+
+/** The statements that open a transaction for one write and its pictures. In Oracle the isolation is what opens it. */
+export const beginFor = (dialect: Database['dialect'], attempt: number): string[] =>
+    dialect === 'oracle' ? isolationFor(dialect, attempt) : [openTransaction(dialect), ...isolationFor(dialect, attempt)];
+
+/** The server refused because someone changed the same row meanwhile, or two waited for each other. Nothing ran. */
+export const isSerializationFailure = (message: string): boolean => /could not serialize access|can't serialize access|ORA-08177|deadlock victim/i.test(message);
 
 /**
  * Run statements with their pictures around them, all in one transaction.
@@ -356,17 +374,17 @@ export async function runPictured(
     options?: Parameters<Database['writeAll']>[1],
 ): Promise<{ results: QueryResult[]; link: string | null }> {
     const { queries, taken } = around;
-    const isolation = isolationFor(db.dialect);
-    const all = [...isolation, ...queries, ...sqls, ...queries];
-    const from = isolation.length;
     for (let attempt = 0; ; attempt++) {
+        const isolation = isolationFor(db.dialect, attempt);
+        const all = [...isolation, ...queries, ...sqls, ...queries];
+        const from = isolation.length;
         try {
             const results = await db.writeAll(all, options);
             const rows = (start: number) => results.slice(start, start + queries.length).map((r) => r.rows);
             const link = await taken(rows(from), rows(from + queries.length + sqls.length));
             return { results: results.slice(from + queries.length, from + queries.length + sqls.length), link };
         } catch (error) {
-            if (attempt >= 4 || !isSerializationFailure(error instanceof Error ? error.message : '')) throw error;
+            if (attempt >= ISOLATED_TRIES || !isSerializationFailure(error instanceof Error ? error.message : '')) throw error;
         }
     }
 }
@@ -632,6 +650,9 @@ async function rowsUndo(
         key = ['rowid'];
         sql = sql.replace(/^SELECT \*/, 'SELECT rowid, *');
     }
+
+    // Undo would look for its rows under the key they had.
+    if (setsKey({ key, columns: key }, statement, db.dialect)) return { undo: null, reason: 'It gives rows a new key, so they could not be found again.' };
 
     const result: QueryResult = await db.read(sql);
     if (result.rows.length === 0) return { undo: null, reason: null };

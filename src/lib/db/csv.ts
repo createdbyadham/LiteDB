@@ -117,12 +117,20 @@ export function inferColumnType(values: string[]): InferredType {
     return 'text';
 }
 
-export function sqlTypeFor(type: InferredType, dialect: SqlDialect): string {
+/** `longest`: the length in bytes of a text column's longest value, where the engine's plain text type has a limit. */
+export function sqlTypeFor(type: InferredType, dialect: SqlDialect, longest = 0): string {
     if (dialect === 'sqlite') {
         return { integer: 'INTEGER', real: 'REAL', boolean: 'INTEGER', date: 'TEXT', timestamp: 'TEXT', text: 'TEXT' }[type];
     }
     if (dialect === 'mysql') {
         return { integer: 'BIGINT', real: 'DOUBLE', boolean: 'BOOLEAN', date: 'DATE', timestamp: 'DATETIME', text: 'TEXT' }[type];
+    }
+    // Text without a limit can be neither sorted by nor compared in Oracle, and not indexed in either.
+    if (dialect === 'mssql') {
+        return { integer: 'bigint', real: 'float', boolean: 'bit', date: 'date', timestamp: 'datetime2', text: longest > 4000 ? 'nvarchar(max)' : 'nvarchar(4000)' }[type];
+    }
+    if (dialect === 'oracle') {
+        return { integer: 'NUMBER(19)', real: 'BINARY_DOUBLE', boolean: 'NUMBER(1)', date: 'DATE', timestamp: 'TIMESTAMP', text: longest > 4000 ? 'CLOB' : 'VARCHAR2(4000)' }[type];
     }
     return {
         integer: 'bigint',

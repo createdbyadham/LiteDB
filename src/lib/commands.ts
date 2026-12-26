@@ -3,6 +3,7 @@
 // which components are mounted.
 
 import { useEffect, useRef } from 'react';
+import type { ServerEngine } from './db/serverUrls';
 
 export type AppCommand =
     | { type: 'openTable'; table: string }
@@ -21,8 +22,7 @@ export type AppCommand =
     /** A CSV, Excel or JSON file's read-only copy, written to a new SQLite database. */
     | { type: 'saveAsSqlite' }
     | { type: 'refresh' }
-    | { type: 'newPostgres' }
-    | { type: 'newMySql' }
+    | { type: 'newServer'; engine: ServerEngine }
     | { type: 'openFile' }
     | { type: 'connectSaved'; id: string };
 

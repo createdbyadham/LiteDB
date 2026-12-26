@@ -205,7 +205,7 @@ export function render(history: Turn[], turn: Turn, protocol: Protocol, system: 
     return out;
 }
 
-const isRead = (sql: string, dialect: SqlDialect) => classifyStatement(sql, dialect).kind === 'read' && guardReadOnly(sql).ok;
+const isRead = (sql: string, dialect: SqlDialect) => classifyStatement(sql, dialect).kind === 'read' && guardReadOnly(sql, dialect).ok;
 
 const plain = (v: unknown, text: (value: unknown) => string): SentCell =>
     v === null || v === undefined ? null : typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string' ? v : typeof v === 'bigint' ? String(v) : text(v);

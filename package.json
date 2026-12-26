@@ -2,7 +2,7 @@
   "name": "LiteDB",
   "private": true,
   "version": "2.15.1",
-  "description": "Desktop client for SQLite, PostgreSQL and MySQL where an AI agent's writes wait for your approval, and any change can be undone",
+  "description": "Desktop client for SQLite, PostgreSQL, MySQL, SQL Server and Oracle where an AI agent's writes wait for your approval, and any change can be undone",
   "repository": {
     "type": "git",
     "url": "https://github.com/createdbyadham/LiteDB.git"
@@ -39,7 +39,8 @@
     "eval:ask": "tsx evals/src/ask.ts",
     "eval:schema": "tsx evals/src/dump-schema.ts",
     "eval:models": "tsx evals/src/index.ts --list-models",
-    "test:unit": "tsx src/lib/db/selftest.ts"
+    "test:unit": "tsx src/lib/db/selftest.ts",
+    "test:servers": "tsx src/lib/db/serverSelftest.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -98,6 +99,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@tauri-apps/cli": "~2.12.0",
     "@types/node": "^22.13.10",
+    "@types/oracledb": "^26.1.0",
     "@types/pg": "^8.11.10",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
@@ -109,9 +111,11 @@
     "eslint-plugin-react-refresh": "^0.4.9",
     "globals": "^15.9.0",
     "mysql2": "^3.26.1",
+    "oracledb": "^26.2.0",
     "pg": "^8.13.1",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.11",
+    "tedious": "^20.6.0",
     "tsx": "^4.19.2",
     "typescript": "^5.5.3",
     "typescript-eslint": "^8.0.1",

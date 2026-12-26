@@ -5,7 +5,7 @@
 // status bar, Text to SQL and the MCP handoff all follow.
 
 import { useSyncExternalStore } from 'react';
-import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
+import { mssqlConnectionId, mysqlConnectionId, oracleConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
 import { clearActiveConnection, setActiveConnection, setDefaultPolicy, setReadOnlyLock } from '@/lib/queryGate';
 import { serverHandoff, type HandoffServer } from '@/lib/mcpHandoff';
 import { aiService } from '@/lib/aiService';
@@ -17,7 +17,13 @@ import type { DbClient } from './client';
 import { SqliteClient } from './sqliteClient';
 import { PgClient, type VectorColumnInfo } from './pgClient';
 import { MySqlClient } from './mysqlClient';
-import { dbCancel, dbClose, dbDataVersion, dbOpenFile, dbOpenMySql, dbOpenPostgres, dbOpenSqlite, inTauri, type MySqlConnectConfig, type OpenInfo, type PgConnectConfig } from './native';
+import { MsSqlClient } from './mssqlClient';
+import { OracleClient } from './oracleClient';
+import type { ServerEngine } from './serverUrls';
+import {
+    dbCancel, dbClose, dbDataVersion, dbOpenFile, dbOpenMsSql, dbOpenMySql, dbOpenOracle, dbOpenPostgres, dbOpenSqlite, inTauri,
+    type MsSqlConnectConfig, type OpenInfo, type OracleConnectConfig,
+} from './native';
 import { isDataFile, saveCopyAs, type NewFileSystem } from './dataFiles';
 import { fileName, findSqliteConnection, saveConnection, touchConnection, type SavedConnection } from './savedConnections';
 
@@ -36,7 +42,7 @@ export interface OpenConnection {
     /** The path, or user@host:port/db. */
     detail: string;
     tables: TableInfo[];
-    /** Postgres: the schema shown in the sidebar, or 'all'. */
+    /** Servers: the schema shown in the sidebar (MySQL: the database), or 'all'. */
     schemaFilter: string;
     hasPgVector: boolean;
     vectorColumns: VectorColumnInfo[];
@@ -309,109 +315,102 @@ export async function saveFileCopy(id: string, target: string, files: NewFileSys
     await saveCopyAs(conn.client, target, files);
 }
 
+/** What opening any server takes. Each engine reads the fields it has. */
+export type ServerConfig = MsSqlConnectConfig & OracleConnectConfig;
+
+interface Server {
+    open(id: string, config: ServerConfig): Promise<OpenInfo>;
+    client(id: string): DbClient & { init(): Promise<void> };
+    /**
+     * Which database, never the password: policies and audit history follow
+     * the database whichever role connects.
+     */
+    id(config: Pick<ServerConfig, 'host' | 'port' | 'database' | 'username' | 'instance'>): string;
+    /** What the driver does when no SSL mode is chosen (src-tauri/src/db). Null: agents reach it through the app only. */
+    handoffSsl: 'disable' | 'prefer' | null;
+}
+
+const SERVER: Record<ServerEngine, Server> = {
+    postgres: {
+        open: dbOpenPostgres,
+        client: (id) => new PgClient(id, id),
+        // On Supabase the project ref is the only part of the username that matters; the role itself does not.
+        id: (c) => postgresConnectionId(c.host, c.port, c.database, c.username),
+        handoffSsl: 'disable',
+    },
+    mysql: {
+        open: dbOpenMySql,
+        client: (id) => new MySqlClient(id, id),
+        id: (c) => mysqlConnectionId(c.host, c.port, c.database),
+        handoffSsl: 'prefer',
+    },
+    mssql: {
+        open: dbOpenMsSql,
+        client: (id) => new MsSqlClient(id, id),
+        id: (c) => mssqlConnectionId(c.host, c.port, c.database, c.instance),
+        handoffSsl: null,
+    },
+    oracle: {
+        open: dbOpenOracle,
+        client: (id) => new OracleClient(id, id),
+        id: (c) => oracleConnectionId(c.host, c.port, c.database, c.username),
+        handoffSsl: null,
+    },
+};
+
+/** The id a server's connection is known by, whether or not it is open. */
+export const serverConnectionId = (engine: ServerEngine, config: Parameters<Server['id']>[0]): string => SERVER[engine].id(config);
+
 /** Open a connection under a throwaway id and close it again. */
-export async function testPostgres(config: PgConnectConfig): Promise<OpenInfo> {
+export async function testServer(engine: ServerEngine, config: ServerConfig): Promise<OpenInfo> {
     const id = `test:${Date.now().toString(36)}`;
-    const info = await dbOpenPostgres(id, config);
+    const info = await SERVER[engine].open(id, config);
     await dbClose(id).catch(() => undefined);
     return info;
 }
 
-export async function openPostgres(config: PgConnectConfig, meta: ConnectMeta): Promise<OpenConnection> {
-    // Which database, never the password: policies and audit history follow
-    // the database whichever role connects. On Supabase the project ref is
-    // the only part of the username that matters; the role itself does not.
-    const id = postgresConnectionId(config.host, config.port, config.database, config.username);
+export async function openServer(engine: ServerEngine, config: ServerConfig, meta: ConnectMeta): Promise<OpenConnection> {
+    const server = SERVER[engine];
+    const id = server.id(config);
     const existing = getOpenConnection(id);
     if (existing) {
         activateConnection(id);
         return existing;
     }
-    const info = await dbOpenPostgres(id, config);
-    const client = new PgClient(id, id);
+    const info = await server.open(id, config);
+    const client = server.client(id);
     try {
         await client.init();
         await client.refreshTables();
-        await client.refreshVectorSupport();
+        if (client instanceof PgClient) await client.refreshVectorSupport();
     } catch (error) {
         await dbClose(id).catch(() => undefined);
         throw error;
     }
     if (meta.profileId) touchConnection(meta.profileId);
 
-    const tunneled = !!config.ssh?.host;
-    // No mode is Disable in the app's Postgres driver (src-tauri/src/db/postgres.rs).
-    const handoff = serverHandoff(config, info, 'disable');
-    const hasDefault = client.tables.some((t) => t.schema === client.defaultSchema);
+    const { defaultSchema } = client as { defaultSchema?: string | null };
+    // Without a database in the fields, the one the login lands in.
+    const database = config.database || (client instanceof MsSqlClient ? client.database : engine === 'mysql' ? defaultSchema : '') || '';
+    const hasDefault = engine === 'mysql' || client.tables.some((t) => t.schema === defaultSchema);
+    const address = config.instance ? `${config.host}\\${config.instance}` : `${config.host}:${config.port}`;
+    const postgres = client instanceof PgClient ? client : null;
     const conn: OpenConnection = {
         id,
         profileId: meta.profileId,
-        name: meta.name || `${config.database} on ${config.host}`,
+        name: meta.name || (database ? `${database} on ${config.host}` : config.host),
         color: meta.color,
         production: meta.production,
-        dialect: 'postgres',
+        dialect: engine,
         client,
         info,
-        label: `postgres:${config.host}/${config.database}`,
-        detail: `${config.username}@${config.host}:${config.port}/${config.database}${tunneled ? ` via ${config.ssh!.host}` : ''}`,
+        label: `${client instanceof MySqlClient && client.mariadb ? 'mariadb' : engine}:${config.host}${config.instance ? `\\${config.instance}` : ''}/${database}`,
+        detail: `${config.username}@${address}/${database}${config.ssh?.host ? ` via ${config.ssh.host}` : ''}`,
         tables: client.tables,
-        schemaFilter: hasDefault ? client.defaultSchema : 'all',
-        hasPgVector: client.hasPgVector,
-        vectorColumns: client.vectorColumns,
-        handoff,
-        inTransaction: false,
-        dataFile: false,
-        firstTable: null,
-    };
-    add(conn);
-    return conn;
-}
-
-/** Open a MySQL connection under a throwaway id and close it again. */
-export async function testMySql(config: MySqlConnectConfig): Promise<OpenInfo> {
-    const id = `test:${Date.now().toString(36)}`;
-    const info = await dbOpenMySql(id, config);
-    await dbClose(id).catch(() => undefined);
-    return info;
-}
-
-export async function openMySql(config: MySqlConnectConfig, meta: ConnectMeta): Promise<OpenConnection> {
-    const id = mysqlConnectionId(config.host, config.port, config.database);
-    const existing = getOpenConnection(id);
-    if (existing) {
-        activateConnection(id);
-        return existing;
-    }
-    const info = await dbOpenMySql(id, config);
-    const client = new MySqlClient(id, id);
-    try {
-        await client.init();
-        await client.refreshTables();
-    } catch (error) {
-        await dbClose(id).catch(() => undefined);
-        throw error;
-    }
-    if (meta.profileId) touchConnection(meta.profileId);
-    const tunneled = !!config.ssh?.host;
-    const engine = client.mariadb ? 'mariadb' : 'mysql';
-    const where = config.database || client.defaultSchema || '';
-    const conn: OpenConnection = {
-        id,
-        profileId: meta.profileId,
-        name: meta.name || (where ? `${where} on ${config.host}` : config.host),
-        color: meta.color,
-        production: meta.production,
-        dialect: 'mysql',
-        client,
-        info,
-        label: `${engine}:${config.host}/${where}`,
-        detail: `${config.username}@${config.host}:${config.port}/${where}${tunneled ? ` via ${config.ssh!.host}` : ''}`,
-        tables: client.tables,
-        schemaFilter: client.defaultSchema ?? 'all',
-        hasPgVector: false,
-        vectorColumns: [],
-        // No mode is Preferred in the app's MySQL driver (src-tauri/src/db/mysql.rs).
-        handoff: serverHandoff(config, info, 'prefer'),
+        schemaFilter: (hasDefault && defaultSchema) || 'all',
+        hasPgVector: postgres?.hasPgVector ?? false,
+        vectorColumns: postgres?.vectorColumns ?? [],
+        handoff: server.handoffSsl ? serverHandoff(config, info, server.handoffSsl) : null,
         inTransaction: false,
         dataFile: false,
         firstTable: null,

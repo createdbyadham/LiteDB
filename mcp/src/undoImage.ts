@@ -14,382 +14,26 @@
 import { typeWords } from '../../src/lib/db/cellParse';
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
+import { countUpTo, firstRows } from '../../src/lib/sqlDialect';
 import { EXECUTABLE_COMMENT, tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
-import { answerOf, diffRows, inList, isEmpty, quoteName, type Change, type Row, type SchemaChange, type TableShape } from '../../src/lib/undoChange';
+import { answerOf, diffMoved, diffRows, followed, inList, isEmpty, quoteName, type Row, type SchemaChange, type TableShape } from '../../src/lib/undoChange';
 import { UNDO_MAX_ROWS } from '../../src/lib/undoWrite';
-import type { QueryResult } from './catalog';
+import {
+    allRows, CannotUndo, hiddenTriggers, insertAll, isName, literalExpr, loadModel, MAX, mentioned, modelOf, named, q, reach, rowsGuard, shapeOf, sqlName, str, summarise, targets, yes,
+    type ForeignKey, type Image, type ImageSource, type Model, type Table,
+} from './undoModel';
+import { changesSchema, leavesNothingOnServer, runsCode, serverSchema } from './undoServerSchema';
 
-export interface ImageSource {
-    dialect: SqlDialect;
-    read(sql: string): Promise<QueryResult>;
-}
+export { CannotUndo, type Image, type ImageSource };
 
-export interface Image {
-    /**
-     * The pictures, when they are plain reads that can run in the write's own
-     * transaction, right before and right after it. Nobody else's work can
-     * come between. Empty for DDL.
-     */
-    queries: string[];
-    /** Read it, through the source. For DDL the only way. */
-    look(): Promise<unknown>;
-    /** The difference, from the pictures before and after. */
-    compare(before: unknown, after: unknown): Promise<Change | null>;
-}
-
-export class CannotUndo extends Error {}
-
-const MAX = UNDO_MAX_ROWS.toLocaleString('en-US');
 const TOO_MANY = `It may change more than ${MAX} rows of `;
 
-// --- the catalog ---------------------------------------------------------------------
-
-interface Column {
-    name: string;
-    type: string;
-    generated: boolean;
-}
-
-interface Key {
-    columns: string[];
-    primary: boolean;
-}
-
-interface ForeignKey {
-    child: string;
-    columns: string[];
-    parent: string;
-    refs: string[];
-    acts: boolean;
-}
-
-interface Table {
-    /** Schema (or database, or SQLite's `main`) and bare name. */
-    id: string;
-    schema: string;
-    bare: string;
-    /** Reachable by its bare name. */
-    visible: boolean;
-    kind: 'table' | 'view' | 'virtual';
-    body: string;
-    columns: Column[];
-    keys: Key[];
-    identity: boolean;
-    triggers: { name: string; sql: string; body: string }[];
-    withoutRowid: boolean;
-}
-
-interface Model {
-    tables: Map<string, Table>;
-    fks: ForeignKey[];
-}
-
-const str = (v: unknown) => (v === null || v === undefined ? '' : String(v));
-const yes = (v: unknown) => v === true || v === 't' || v === 'true' || Number(v) === 1;
-const q = (text: string) => `'${text.replace(/'/g, "''")}'`;
-
-async function loadModel(db: ImageSource): Promise<Model> {
-    const tables = new Map<string, Table>();
-    const fks: ForeignKey[] = [];
-    const add = (schema: string, bare: string, kind: Table['kind'], visible: boolean, body = ''): Table => {
-        const table: Table = { id: `${schema}.${bare}`, schema, bare, visible, kind, body, columns: [], keys: [], identity: false, triggers: [], withoutRowid: false };
-        tables.set(table.id, table);
-        return table;
-    };
-    const rows = async (sql: string) => (await db.read(sql)).rows;
-
-    if (db.dialect === 'sqlite') {
-        const master = await rows(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`);
-        for (const r of master) {
-            const sql = str(r[3]);
-            if (r[0] === 'table') add('main', str(r[1]), /^\s*CREATE\s+VIRTUAL/i.test(sql) ? 'virtual' : 'table', true, sql);
-            if (r[0] === 'view') add('main', str(r[1]), 'view', true, sql);
-        }
-        const find = (name: string) => [...tables.values()].find((t) => t.bare.toLowerCase() === name.toLowerCase());
-        for (const r of master) if (r[0] === 'trigger') find(str(r[2]))?.triggers.push({ name: str(r[1]), sql: str(r[3]), body: str(r[3]) });
-        // A list of names and a pragma for each, in one read.
-        for (const r of await rows(
-            `SELECT m.name, c.name, c.type, c.hidden, c.pk FROM sqlite_master m, pragma_table_xinfo(m.name) c WHERE m.type = 'table' ORDER BY m.name, c.cid`,
-        )) {
-            const table = find(str(r[0]));
-            if (!table || Number(r[3]) === 1) continue;
-            table.columns.push({ name: str(r[1]), type: str(r[2]), generated: Number(r[3]) > 1 });
-        }
-        for (const r of await rows(
-            `SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table' AND c.pk > 0 ORDER BY m.name, c.pk`,
-        )) {
-            const table = find(str(r[0]));
-            if (!table) continue;
-            if (!table.keys.length) table.keys.push({ columns: [], primary: true });
-            table.keys[0].columns.push(str(r[1]));
-        }
-        for (const t of tables.values()) if (t.kind === 'table') t.withoutRowid = tokenize(t.body.slice(t.body.lastIndexOf(')')), 'sqlite').some((x) => x.value === 'ROWID');
-        for (const r of await rows(
-            `SELECT m.name, i.name, c.name FROM sqlite_master m, pragma_index_list(m.name) i, pragma_index_info(i.name) c WHERE m.type = 'table' AND i."unique" = 1 AND i.origin <> 'pk' ORDER BY m.name, i.name, c.seqno`,
-        )) addKeyColumn(find(str(r[0])), str(r[1]), str(r[2]));
-        for (const r of await rows(
-            `SELECT m.name, f.id, f."table", f."from", f."to", f.on_update, f.on_delete FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' ORDER BY m.name, f.id, f.seq`,
-        )) {
-            const child = find(str(r[0]));
-            const parent = find(str(r[2]));
-            if (!child || !parent) continue;
-            const acts = [str(r[5]), str(r[6])].some((a) => /CASCADE|SET/i.test(a));
-            addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), r[4] === null ? (parent.keys[0]?.columns[0] ?? '') : str(r[4]), acts);
-        }
-        return { tables, fks };
-    }
-
-    if (db.dialect === 'postgres') {
-        const user = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'`;
-        for (const r of await rows(
-            `SELECT n.nspname, c.relname, c.relkind, pg_table_is_visible(c.oid), CASE WHEN c.relkind = 'v' THEN pg_get_viewdef(c.oid) ELSE '' END
-             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v') AND NOT c.relispartition AND ${user}`,
-        )) add(str(r[0]), str(r[1]), str(r[2]) === 'v' ? 'view' : 'table', yes(r[3]), str(r[4]));
-        const of = (s: unknown, t: unknown) => tables.get(`${str(s)}.${str(t)}`);
-        for (const r of await rows(
-            `SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attgenerated <> '', a.attidentity = 'a'
-             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE c.relkind IN ('r', 'p', 'v') AND a.attnum > 0 AND NOT a.attisdropped AND ${user} ORDER BY a.attrelid, a.attnum`,
-        )) {
-            const table = of(r[0], r[1]);
-            table?.columns.push({ name: str(r[2]), type: str(r[3]), generated: yes(r[4]) });
-            if (table && yes(r[5])) table.identity = true;
-        }
-        for (const r of await rows(
-            `SELECT n.nspname, c.relname, i.relname, a.attname, x.indisprimary
-             FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-             CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(num, ord) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num
-             WHERE x.indisunique AND x.indpred IS NULL AND x.indexprs IS NULL AND k.ord <= x.indnkeyatts AND ${user} ORDER BY x.indisprimary DESC, x.indexrelid, k.ord`,
-        )) addKeyColumn(of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
-        for (const r of await rows(
-            `SELECT n.nspname, c.relname, k.conname, pn.nspname, p.relname, ca.attname, pa.attname, k.confdeltype, k.confupdtype
-             FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-             JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
-             CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY AS u(a, b, ord)
-             JOIN pg_attribute ca ON ca.attrelid = c.oid AND ca.attnum = u.a JOIN pg_attribute pa ON pa.attrelid = p.oid AND pa.attnum = u.b
-             WHERE k.contype = 'f' ORDER BY k.oid, u.ord`,
-        )) {
-            const child = of(r[0], r[1]);
-            const parent = of(r[3], r[4]);
-            if (child && parent) addFk(fks, child.id, str(r[2]), parent.id, str(r[5]), str(r[6]), /[cnd]/.test(str(r[7]) + str(r[8])));
-        }
-        for (const r of await rows(
-            `SELECT n.nspname, c.relname, t.tgname, p.prosrc FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = t.tgfoid
-             WHERE NOT t.tgisinternal AND t.tgenabled <> 'D'
-             UNION ALL SELECT schemaname, tablename, rulename, definition FROM pg_rules WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND rulename <> '_RETURN'`,
-        )) of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
-        return { tables, fks };
-    }
-
-    const database = str((await rows('SELECT DATABASE()'))[0]?.[0]);
-    if (!database) return { tables, fks };
-    for (const r of await rows(`SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()`)) {
-        add(database, str(r[0]), str(r[1]) === 'VIEW' ? 'view' : 'table', true);
-    }
-    const of = (t: unknown) => tables.get(`${database}.${str(t)}`);
-    for (const r of await rows(`SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()`)) {
-        const view = of(r[0]);
-        if (view) view.body = str(r[1]);
-    }
-    for (const r of await rows(
-        `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COALESCE(GENERATION_EXPRESSION, '') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION`,
-    )) of(r[0])?.columns.push({ name: str(r[1]), type: str(r[2]).toLowerCase(), generated: str(r[3]) !== '' });
-    for (const r of await rows(
-        `SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND NON_UNIQUE = 0 ORDER BY TABLE_NAME, INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`,
-    )) addKeyColumn(of(r[0]), str(r[1]), r[3] === null ? str(r[2]) : '', str(r[1]) === 'PRIMARY');
-    for (const r of await rows(
-        `SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.REFERENCED_TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_COLUMN_NAME, c.UPDATE_RULE, c.DELETE_RULE
-         FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND c.TABLE_NAME = k.TABLE_NAME
-         WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
-    )) {
-        const child = of(r[0]);
-        const parent = of(r[2]);
-        if (child && parent) addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), str(r[4]), /CASCADE|SET/i.test(str(r[5]) + str(r[6])));
-    }
-    for (const r of await rows(`SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()`)) {
-        of(r[0])?.triggers.push({ name: str(r[1]), sql: '', body: str(r[2]) });
-    }
-    return { tables, fks };
-}
-
-const keyNames = new WeakMap<Key, string>();
-function addKeyColumn(table: Table | undefined, index: string, column: string, primary = false): void {
-    if (!table) return;
-    let key = table.keys.find((k) => keyNames.get(k) === index);
-    if (!key) {
-        key = { columns: [], primary };
-        keyNames.set(key, index);
-        table.keys.push(key);
-    }
-    key.columns.push(column);
-}
-
-function addFk(fks: ForeignKey[], child: string, name: string, parent: string, column: string, ref: string, acts: boolean): void {
-    const id = `${child}\0${name}`;
-    let fk = fks.find((f) => fkNames.get(f) === id);
-    if (!fk) {
-        fk = { child, parent, columns: [], refs: [], acts };
-        fkNames.set(fk, id);
-        fks.push(fk);
-    }
-    fk.columns.push(column);
-    fk.refs.push(ref);
-}
-const fkNames = new WeakMap<ForeignKey, string>();
-
-// --- what a statement writes ------------------------------------------------------------
-
-const isName = (t: SqlToken | undefined) => t?.kind === 'word' || t?.kind === 'ident';
-
-/** The table named at `tokens[i]`, schema-qualified or not, and where the name ends. */
-function nameAt(model: Model, sql: string, tokens: SqlToken[], i: number, dialect: SqlDialect): { table: Table | null; end: number; foreign: boolean } {
-    const parts: string[] = [];
-    const part = (t: SqlToken) => (t.kind === 'ident' ? t.value : dialect === 'postgres' ? sql.slice(t.start, t.end).toLowerCase() : sql.slice(t.start, t.end));
-    if (!isName(tokens[i])) return { table: null, end: i, foreign: false };
-    parts.push(part(tokens[i]));
-    while (tokens[i + 1]?.value === '.' && isName(tokens[i + 2])) {
-        parts.push(part(tokens[i + 2]));
-        i += 2;
-    }
-    const bare = parts[parts.length - 1];
-    const schema = parts.length > 1 ? parts[parts.length - 2] : null;
-    const same = (a: string, b: string) => (dialect === 'postgres' ? a === b : a.toLowerCase() === b.toLowerCase());
-    const table = [...model.tables.values()].find((t) => same(t.bare, bare) && (schema ? same(t.schema, schema) : t.visible)) ?? null;
-    return { table, end: i, foreign: !table && schema !== null };
-}
-
-/** Every table whose name appears in the text, wherever it appears. */
-function mentioned(model: Model, text: string, dialect: SqlDialect): Table[] {
-    const words = new Set(tokenize(text, dialect).filter(isName).map((t) => t.value.toLowerCase()));
-    return [...model.tables.values()].filter((t) => words.has(t.bare.toLowerCase()));
-}
-
-const NOISE = new Set(['INTO', 'FROM', 'ONLY', 'TABLE', 'IGNORE', 'LOW_PRIORITY', 'HIGH_PRIORITY', 'DELAYED', 'QUICK']);
-
-/** The tables one statement writes itself. Throws for one it cannot tell. */
-function targets(model: Model, s: StatementClassification, dialect: SqlDialect): Set<Table> {
-    const { sql } = s;
-    const tokens = tokenize(sql, dialect);
-    const out = new Set<Table>();
-    if (tokens.some((t) => t.value === EXECUTABLE_COMMENT)) throw new CannotUndo('LiteDB does not read what is inside a /*! comment.');
-    const opaque = ['DO', 'CALL', 'EXECUTE', 'PRAGMA'].includes(s.verb);
-    if (opaque) return new Set([...model.tables.values()].filter((t) => t.kind === 'table'));
-    for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (t.kind !== 'word') continue;
-        const previous = tokens[i - 1]?.value;
-        const verb = t.value;
-        if (!['INSERT', 'REPLACE', 'UPDATE', 'DELETE', 'MERGE', 'TRUNCATE', 'COPY'].includes(verb)) continue;
-        // FOR UPDATE, ON DELETE, DO UPDATE, replace(...), and MERGE's THEN.
-        if (previous && ['FOR', 'ON', 'DO', 'KEY', 'THEN', 'OR', '.', ','].includes(previous)) continue;
-        if (tokens[i + 1]?.value === '(' && verb !== 'INSERT') continue;
-        let j = i + 1;
-        if (tokens[j]?.value === 'OR') j += 2;
-        while (tokens[j]?.kind === 'word' && NOISE.has(tokens[j].value)) j++;
-        const many = verb === 'TRUNCATE' || (dialect === 'mysql' && (verb === 'UPDATE' || verb === 'DELETE'));
-        if (many && verb !== 'TRUNCATE') {
-            // UPDATE a JOIN b SET ..., DELETE a FROM a JOIN b: any of them may be written.
-            const depth = t.depth;
-            let end = j;
-            while (end < tokens.length && !(tokens[end].depth === depth && ['SET', 'WHERE'].includes(tokens[end].value) && tokens[end].kind === 'word')) end++;
-            let any = false;
-            for (let k = j; k < end; k++) {
-                const found = nameAt(model, sql, tokens, k, dialect);
-                if (found.foreign && !any) throw new CannotUndo('It writes to another database than the one that is open.');
-                if (found.table) {
-                    out.add(found.table);
-                    any = true;
-                }
-                k = Math.max(k, found.end);
-            }
-            if (!any) throw new CannotUndo('LiteDB could not tell which table it writes to.');
-            continue;
-        }
-        for (;;) {
-            const found = nameAt(model, sql, tokens, j, dialect);
-            if (!found.table) throw new CannotUndo(found.foreign ? 'It writes to another database than the one that is open.' : 'LiteDB could not tell which table it writes to.');
-            out.add(found.table);
-            j = found.end + 1;
-            if (!many || tokens[j]?.value !== ',') break;
-            j++;
-        }
-    }
-    if (!out.size && s.kind !== 'read') throw new CannotUndo('LiteDB could not tell which table it writes to.');
-    return out;
-}
-
-/** Those, what their triggers, rules and views name, and what their foreign keys change. */
-function reach(model: Model, start: Set<Table>, dialect: SqlDialect): Map<Table, 'target' | 'key' | 'trigger'> {
-    const out = new Map<Table, 'target' | 'key' | 'trigger'>([...start].map((t) => [t, 'target' as const]));
-    const queue = [...start];
-    for (let t = queue.pop(); t; t = queue.pop()) {
-        const more = (x: Table | undefined, how: 'key' | 'trigger') => {
-            if (!x || out.has(x)) return;
-            out.set(x, how);
-            queue.push(x);
-        };
-        for (const fk of model.fks) if (fk.parent === t.id && fk.acts) more(model.tables.get(fk.child), out.get(t) === 'trigger' ? 'trigger' : 'key');
-        // What a function called from there writes is found by name in it too, when it is a trigger's own.
-        for (const trigger of t.triggers) for (const x of mentioned(model, trigger.body, dialect)) more(x, 'trigger');
-        if (t.kind === 'view') for (const x of mentioned(model, t.body, dialect)) more(x, 'trigger');
-    }
-    return out;
-}
-
-// --- reading rows -------------------------------------------------------------------------
-
-/** A column read as the SQL literal that writes it. */
-function literalExpr(column: Column, dialect: SqlDialect): string {
-    const c = quoteName(column.name, dialect);
-    if (dialect === 'sqlite') return `quote(${c})`;
-    if (dialect === 'postgres') return `quote_nullable(${c}::text)`;
-    const value = /blob|binary|geometry|point|linestring|polygon|collection/.test(column.type)
-        ? `CONCAT('X''', HEX(${c}), '''')`
-        : column.type === 'bit'
-          ? `CONCAT('b''', BIN(${c} + 0), '''')`
-          : column.type === 'float'
-            ? `CAST(${c} + 0e0 AS CHAR)`
-            : /^(tinyint|smallint|mediumint|int|bigint|decimal|double|year)$/.test(column.type)
-              ? `CAST(${c} AS CHAR)`
-              : `QUOTE(CAST(${c} AS CHAR))`;
-    return `IF(${c} IS NULL, 'NULL', ${value})`;
-}
-
-const sqlName = (t: Table, dialect: SqlDialect) =>
-    t.visible && dialect !== 'postgres' ? quoteName(t.bare, dialect) : `${quoteName(t.schema, dialect)}.${quoteName(t.bare, dialect)}`;
-
-function shapeOf(model: Model, t: Table, dialect: SqlDialect): TableShape {
-    const columns = t.columns.filter((c) => !c.generated);
-    const shape: TableShape = {
-        name: sqlName(t, dialect),
-        key: t.keys.find((k) => k.primary)?.columns ?? [],
-        columns: columns.map((c) => c.name),
-        exprs: columns.map((c) => literalExpr(c, dialect)),
-        triggers: t.triggers.map((x) => ({ name: x.name, sql: x.sql })),
-        parents: model.fks.filter((f) => f.child === t.id && f.parent !== t.id).flatMap((f) => (model.tables.has(f.parent) ? [sqlName(model.tables.get(f.parent) as Table, dialect)] : [])),
-        children: model.fks
-            .filter((f) => f.parent === t.id && f.acts && f.child !== t.id)
-            .flatMap((f) => (model.tables.has(f.child) ? [{ table: sqlName(model.tables.get(f.child) as Table, dialect), columns: f.columns, refs: f.refs }] : [])),
-        self: model.fks.filter((f) => f.child === t.id && f.parent === t.id).map((f) => ({ columns: f.columns, refs: f.refs })),
-        ...(t.identity ? { identity: true } : {}),
-    };
-    // SQLite allows NULLs in a primary key that is not the rowid, so the rowid it is.
-    const alias = shape.key.length === 1 && /^integer$/i.test(t.columns.find((c) => c.name === shape.key[0])?.type ?? '');
-    if (dialect === 'sqlite' && !t.withoutRowid && !alias) {
-        if (t.columns.some((c) => c.name.toLowerCase() === 'rowid')) {
-            if (!shape.key.length) throw new CannotUndo(`${t.bare} has a column named rowid and no primary key to find its rows by.`);
-        } else {
-            shape.key = ['rowid'];
-            shape.columns = ['rowid', ...shape.columns];
-            shape.exprs = ['quote(rowid)', ...shape.exprs];
-        }
-    }
-    return shape;
-}
-
 async function small(db: ImageSource, name: string): Promise<boolean> {
-    const { rows } = await db.read(`SELECT COUNT(*) FROM (SELECT 1 FROM ${name} LIMIT ${UNDO_MAX_ROWS + 1}) AS litedb_n`);
-    return Number(rows[0]?.[0]) <= UNDO_MAX_ROWS;
+    if (db.kept?.large.has(name)) return false;
+    const { rows } = await db.read(countUpTo(name, UNDO_MAX_ROWS + 1, db.dialect));
+    const few = Number(rows[0]?.[0]) <= UNDO_MAX_ROWS;
+    if (!few) db.kept?.large.add(name);
+    return few;
 }
 
 const top = (tokens: SqlToken[]) => tokens.filter((t) => t.depth === 0);
@@ -429,22 +73,133 @@ function tuples(sql: string, dialect: SqlDialect): { columns: string[] | null; r
     return { columns: list ? list.items.map(bare) : null, rows: rows.map((r) => r.items), end: rows[rows.length - 1]?.last ?? start };
 }
 
-const LITERAL = /^(-?\d+(\.\d+)?|'([^'\\]|'')*'|X'[0-9A-F]*')$/i;
+/** The value in `key = value`, when that is the whole predicate and the table's whole key. */
+function oneKey(predicate: string, key: string[], t: Table, dialect: SqlDialect): string | null {
+    if (key.length !== 1) return null;
+    const tokens = tokenize(predicate, dialect);
+    const [name] = tokens;
+    if (tokens.length < 3 || !isName(name) || tokens[1].value !== '=') return null;
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    // A table can have "ID" beside id in Postgres and Oracle, and in SQL Server where the collation tells them apart.
+    if (dialect === 'postgres' || dialect === 'oracle') {
+        const written = predicate.slice(name.start, name.end);
+        if (key[0] !== (name.kind === 'ident' ? name.value : dialect === 'oracle' ? written.toUpperCase() : written.toLowerCase())) return null;
+    } else if (!same(name.value, key[0]) || t.columns.filter((c) => same(c.name, key[0])).length > 1) return null;
+    const value = predicate.slice(tokens[2].start).trim();
+    return LITERAL.test(value) ? value : null;
+}
+
+const LITERAL = /^(-?\d+(\.\d+)?|N?'([^'\\]|'')*'|X'[0-9A-F]*')$/i;
+/** A value the server makes up: the next number, whichever way it is asked for. */
+const NEXT_NUMBER = /^(null|default|[\w$#".]+\.nextval|next\s+value\s+for\s.+)$/i;
+
+interface Assigned {
+    /** Whether it is this column that is set. */
+    is(column: string): boolean;
+    /** What it is set to, as written. Null when several columns are given a row together. */
+    value: string | null;
+}
+
+/** What an UPDATE, or the UPDATE in an upsert, sets, in order. */
+function assignments(s: StatementClassification, dialect: SqlDialect): Assigned[] {
+    const tokens = tokenize(s.sql, dialect);
+    const word = (t: SqlToken | undefined, ...values: string[]) => t?.kind === 'word' && t.depth === 0 && values.includes(t.value);
+    const punct = (t: SqlToken | undefined, value: string) => t?.kind === 'punct' && t.value === value;
+    // An upsert says ON CONFLICT ... DO UPDATE SET, or in MySQL ON DUPLICATE KEY UPDATE.
+    let i = s.verb === 'UPDATE' ? tokens.findIndex((t) => word(t, 'SET')) : tokens.findIndex((t, at) => at > 0 && word(t, 'UPDATE'));
+    if (i === -1) return [];
+    if (word(tokens[i + 1], 'SET')) i++;
+    const out: Assigned[] = [];
+    // Postgres tells "ID" from id, and a table can have both.
+    const called = (names: SqlToken[]) => (column: string) =>
+        names.some((n) => (dialect === 'postgres' ? (n.kind === 'ident' ? n.value : n.value.toLowerCase()) === column : n.value.toLowerCase() === column.toLowerCase()));
+    for (i++; i < tokens.length && !word(tokens[i], 'FROM', 'WHERE', 'RETURNING', 'ORDER', 'LIMIT', 'OUTPUT', 'OPTION'); i++) {
+        const row = punct(tokens[i], '(');
+        const names: SqlToken[] = [];
+        for (; i < tokens.length && !(tokens[i].depth === 0 && punct(tokens[i], '=')); i++) if (isName(tokens[i])) names.push(tokens[i]);
+        const from = ++i;
+        while (i < tokens.length && !(tokens[i].depth === 0 && (punct(tokens[i], ',') || word(tokens[i], 'FROM', 'WHERE', 'RETURNING', 'ORDER', 'LIMIT', 'OUTPUT', 'OPTION')))) i++;
+        // `t.id = 1` names the column last. Postgres takes no table there, only a part of the column after it.
+        out.push({ is: called(row ? names : dialect === 'postgres' ? names.slice(0, 1) : names.slice(-1)), value: row || i <= from ? null : s.sql.slice(tokens[from].start, tokens[i - 1].end) });
+        if (!punct(tokens[i], ',')) break;
+    }
+    return out;
+}
+
+/** Functions that answer the same whenever they are asked. */
+const STEADY = new Set(
+    'ABS ROUND FLOOR CEIL CEILING TRUNC TRUNCATE MOD SIGN LOWER UPPER TRIM LTRIM RTRIM BTRIM LENGTH CHAR_LENGTH SUBSTR SUBSTRING LEFT RIGHT REPLACE CONCAT CONCAT_WS LPAD RPAD REVERSE COALESCE IFNULL NULLIF GREATEST LEAST CAST CONVERT MD5 HEX CHAR VARCHAR DECIMAL NUMERIC CASE WHEN THEN ELSE AND OR NOT IN'.split(' '),
+);
+/** Words that stand for a value without a bracket after them, and what only means something in a write. */
+const UNSTEADY = new Set('SELECT DEFAULT NEXT CURRENT_TIMESTAMP CURRENT_DATE CURRENT_TIME LOCALTIME LOCALTIMESTAMP UTC_TIMESTAMP UTC_DATE UTC_TIME'.split(' '));
+
+/** Whether a value can be worked out from the row before the write runs, and be the same when it does. */
+function foreseeable(value: string, dialect: SqlDialect): boolean {
+    const tokens = tokenize(value, dialect);
+    return !tokens.some((t, i) => {
+        if (t.kind === 'word' && UNSTEADY.has(t.value)) return true;
+        // A variable, which MySQL can also set on the way.
+        if (t.kind === 'punct' && ['@', '?', EXECUTABLE_COMMENT].includes(t.value)) return true;
+        return isName(t) && tokens[i + 1]?.value === '(' && !(t.kind === 'word' && STEADY.has(t.value));
+    });
+}
+
+const NEW_KEY = (t: Table) => `It gives rows of ${t.bare} a new key that LiteDB cannot work out beforehand, so they could not be found again.`;
+
+/** Whether a value is the column as it is, or in an upsert as the INSERT gives it, which is looked under already. */
+function asGiven(value: string | null, column: string, upsert: boolean): boolean {
+    const parts = value?.replace(/[`"\s]/g, '').toLowerCase().match(/^(?:(values|last_insert_id)\()?(?:(\w+)\.)?([^().]+)\)?$/);
+    return !!parts && parts[3] === column.toLowerCase() && (upsert || (parts[1] !== 'values' && !parts[2]));
+}
+
+/** Whether the statement sets the column rows are told apart by to something else. */
+export function setsKey(shape: Pick<TableShape, 'key' | 'columns'>, s: StatementClassification, dialect: SqlDialect): boolean {
+    return keySet(shape, s, assignments(s, dialect), dialect).some((a) => a !== null);
+}
+
+/** Per key column, what it is set to: null where it stays as it is. */
+function keySet(shape: Pick<TableShape, 'key' | 'columns'>, s: StatementClassification, set: Assigned[], dialect: SqlDialect): (Assigned | null)[] {
+    return shape.key.map((k) => {
+        // In SQLite a whole-number key is the rowid, which has more names than one.
+        const names = dialect === 'sqlite' && shape.key.length === 1 && !shape.columns.some((c) => c !== k && /^(rowid|oid|_rowid_)$/i.test(c)) ? [k, 'rowid', 'oid', '_rowid_'] : [k];
+        // Set twice, the last one counts.
+        const a = [...set].reverse().find((x) => names.some((n) => x.is(n)));
+        return a && !asGiven(a.value, k, s.verb !== 'UPDATE') ? a : null;
+    });
+}
+
+/** An expression read as a literal to look a key up by. */
+function valueExpr(value: string, type: string, dialect: SqlDialect): string {
+    if (dialect === 'sqlite') return `quote((${value}))`;
+    if (dialect === 'postgres') return `quote_nullable(CAST((${value}) AS ${type})::text)`;
+    // Quoted whatever the type: MySQL compares it as the column's own, and nothing in it is read as SQL.
+    return /blob|binary/.test(type) ? `CONCAT('X''', HEX((${value})), '''')` : `QUOTE(CAST((${value}) AS CHAR))`;
+}
+
+/** Rows of a large table that get another key. */
+interface Moved {
+    /** The key's columns that get another value. */
+    columns: string[];
+    /** Keys before and after, as literals. */
+    keys: [string[], string[]][];
+}
 
 /**
  * Where in a table too large to picture whole the statement writes, as a WHERE
- * that holds before and after it. Null when that cannot be told.
+ * that holds before and after it. Null when that cannot be told. Notes in
+ * `moved` which rows get another key.
  */
-async function narrow(db: ImageSource, t: Table, shape: TableShape, s: StatementClassification, imported?: { columns: string[]; rows: unknown[][] }): Promise<string | null> {
+async function narrow(db: ImageSource, t: Table, shape: TableShape, s: StatementClassification, moved: Map<string, Moved>, imported?: { columns: string[]; rows: unknown[][] }): Promise<string | null> {
     const { dialect } = db;
     const tokens = tokenize(s.sql, dialect);
     const keyList = async (where: string) => {
         const key = shape.key.map((k) => shape.exprs[shape.columns.indexOf(k)]).join(', ');
-        const { rows } = await db.read(`SELECT ${key} FROM ${shape.name} WHERE ${where} LIMIT ${UNDO_MAX_ROWS + 1}`);
+        const { rows } = await db.read(firstRows({ columns: key, from: `FROM ${shape.name} WHERE ${where}` }, UNDO_MAX_ROWS + 1, dialect));
         if (rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It changes more than ${MAX} rows of ${t.bare}, too many to keep a copy of.`);
         return rows.length ? inList(shape.key, rows.map((r) => r.map(String)), dialect) : '1 = 0';
     };
     if (!shape.key.length) return null;
+    if (s.verb !== 'UPDATE' && setsKey(shape, s, dialect)) throw new CannotUndo(NEW_KEY(t));
 
     if (s.verb === 'UPDATE' || s.verb === 'DELETE') {
         const words = top(tokens).filter((x) => x.kind === 'word').map((x) => x.value);
@@ -453,19 +208,44 @@ async function narrow(db: ImageSource, t: Table, shape: TableShape, s: Statement
         // With a LIMIT the rows it names are more than it changes, which does no harm.
         if (joined || !s.predicate) return null;
         // An alias in front of the WHERE is used inside it.
-        const name = new RegExp(`^\\s*(?:UPDATE|DELETE\\s+FROM)\\s+(?:ONLY\\s+)?(.+?)\\s+(?:SET|WHERE)\\b`, 'is').exec(s.sql)?.[1] ?? '';
+        // SQL Server and Oracle leave out FROM, and SQL Server has TOP (n), which is then more rows than it changes, and OUTPUT.
+        const name = /^\s*(?:UPDATE|DELETE(?:\s+FROM)?)\s+(?:TOP\s*\([^)]*\)\s*(?:PERCENT\s+)?(?:FROM\s+)?)?(?:ONLY\s+)?(.+?)\s+(?:SET|WHERE|OUTPUT)\b/is.exec(s.sql)?.[1] ?? '';
         const parts = tokenize(name, dialect);
         const alias = parts.length > 1 && isName(parts[parts.length - 1]) && parts[parts.length - 2].value !== '.' ? name.slice(parts[parts.length - 1].start) : null;
         const key = shape.key.map((k) => shape.exprs[shape.columns.indexOf(k)]).join(', ');
-        const { rows } = await db.read(`SELECT ${key} FROM ${shape.name}${alias ? ` AS ${alias}` : ''} WHERE ${s.predicate} LIMIT ${UNDO_MAX_ROWS + 1}`);
+        const set = assignments(s, dialect);
+        const moves = keySet(shape, s, set, dialect);
+        const keyed = moves.some((a) => a !== null);
+        // WHERE key = value names its one row already.
+        const one = !keyed && !alias ? oneKey(s.predicate, shape.key, t, dialect) : null;
+        if (one) return inList(shape.key, [[one]], dialect);
+        if (keyed && (dialect === 'mssql' || dialect === 'oracle')) return null;
+        // A row whose key changes is looked for under both, so where it goes has to be known.
+        const made = moves.map((a, i) => {
+            if (!a) return shape.exprs[shape.columns.indexOf(shape.key[i])];
+            if (a.value === null || !foreseeable(a.value, dialect)) throw new CannotUndo(NEW_KEY(t));
+            // MySQL sets one column after the other, and a later one sees what an earlier one became.
+            const names = tokenize(a.value, dialect).filter(isName);
+            if (dialect === 'mysql' && set.slice(0, set.indexOf(a)).some((b) => names.some((n) => b.is(n.value)))) throw new CannotUndo(NEW_KEY(t));
+            return valueExpr(a.value, t.columns.find((c) => c.name === shape.key[i])?.type ?? 'bigint', dialect);
+        });
+        const { rows } = await db.read(firstRows({ columns: keyed ? `${key}, ${made.join(', ')}` : key, from: `FROM ${shape.name}${alias ? ` ${alias}` : ''} WHERE ${s.predicate}` }, UNDO_MAX_ROWS + 1, dialect));
         if (rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It changes more than ${MAX} rows of ${t.bare}, too many to keep a copy of.`);
-        // A row whose key changes would not be found again.
-        const setsKey = s.verb === 'UPDATE' && tokens.some((x, i) => isName(x) && shape.key.some((k) => k.toLowerCase() === x.value.toLowerCase()) && tokens[i + 1]?.value === '=' && i < tokens.findIndex((y) => y.depth === 0 && y.value === 'WHERE'));
-        if (setsKey) return null;
-        return rows.length ? inList(shape.key, rows.map((r) => r.map(String)), dialect) : '1 = 0';
+        if (!rows.length) return '1 = 0';
+        const keys = rows.map((r) => r.map(String));
+        const width = shape.key.length;
+        const were = inList(shape.key, keys.map((r) => r.slice(0, width)), dialect);
+        // `SET id = 5 WHERE id = 5`, as programs that write every column have it, moves nothing.
+        const bare = (v: string) => v.replace(/^'([\s\S]*)'$/, '$1');
+        const columns = keyed ? shape.key.filter((_, i) => keys.some((r) => bare(r[i]) !== bare(r[width + i]))) : [];
+        if (!columns.length) return were;
+        moved.set(t.id, { columns, keys: keys.map((r) => [r.slice(0, width), r.slice(width)]) });
+        return `(${were} OR ${inList(shape.key, keys.map((r) => r.slice(width)), dialect)})`;
     }
 
     if (s.verb !== 'INSERT' && s.verb !== 'REPLACE') return null;
+    // INSERT ALL lists rows for several tables, and TOP (n) stands where the columns would.
+    if (dialect !== 'sqlite' && tokens[1]?.kind === 'word' && ['ALL', 'FIRST', 'TOP'].includes(tokens[1].value)) return null;
     const given = imported ? { columns: imported.columns, rows: imported.rows.map((r) => r.map((v) => (v === null || v === undefined ? 'NULL' : typeof v === 'number' ? String(v) : q(String(v))))) } : tuples(s.sql, dialect);
     const upsert = s.verb === 'REPLACE' || tokens.some((x, i) => x.kind === 'word' && ((x.value === 'OR' && tokens[i + 1]?.value === 'REPLACE') || (x.value === 'ON' && ['CONFLICT', 'DUPLICATE'].includes(tokens[i + 1]?.value ?? ''))));
     const names = given?.columns ?? t.columns.filter((c) => !c.generated).map((c) => c.name);
@@ -485,8 +265,8 @@ async function narrow(db: ImageSource, t: Table, shape: TableShape, s: Statement
             continue;
         }
         if (!values) return null;
-        const auto = values.filter((v) => v.every((x) => /^(null|default)$/i.test(x)));
-        const listed = values.filter((v) => !v.every((x) => /^(null|default)$/i.test(x)));
+        const auto = values.filter((v) => v.every((x) => NEXT_NUMBER.test(x)));
+        const listed = values.filter((v) => !v.every((x) => NEXT_NUMBER.test(x)));
         if (listed.some((v) => v.some((x) => !LITERAL.test(x)))) return null;
         if (auto.length && isPk) newKeys = true;
         if (listed.length) {
@@ -499,7 +279,7 @@ async function narrow(db: ImageSource, t: Table, shape: TableShape, s: Statement
     if (newKeys || rowid) {
         const column = shape.key[0];
         const type = rowid ? 'int' : (t.columns.find((c) => c.name === column)?.type ?? '');
-        if (shape.key.length !== 1 || !/int/.test(typeWords(type))) return null;
+        if (shape.key.length !== 1 || !(/int/.test(typeWords(type)) || (dialect === 'oracle' && /^number/i.test(type)))) return null;
         if (given && !rowid && given.rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It adds more than ${MAX} rows, too many to keep a copy of.`);
         const name = rowid ? 'rowid' : quoteName(column, dialect);
         const max = str((await db.read(`SELECT MAX(${name}) FROM ${shape.name}`)).rows[0]?.[0]) || '0';
@@ -510,19 +290,128 @@ async function narrow(db: ImageSource, t: Table, shape: TableShape, s: Statement
     return parts.map((p) => `(${p})`).join(' OR ');
 }
 
-async function rowsImage(db: ImageSource, model: Model, statements: StatementClassification[], reached: Map<Table, 'target' | 'key' | 'trigger'>, imported?: { columns: string[]; rows: unknown[][] }): Promise<Image> {
+/** How many rows one after another are followed, each a read of its own. */
+const FURTHEST = 100;
+
+/** Whether a statement may delete rows, and with them what refers to those. */
+const loses = (s: StatementClassification, dialect: SqlDialect) =>
+    s.verb !== 'UPDATE' && (s.verb !== 'INSERT' || tokenize(s.sql, dialect).some((x) => x.kind === 'word' && x.value === 'REPLACE'));
+
+/**
+ * What a delete takes along in tables too large to picture whole, where rows
+ * refer to others of their own table or tables refer to each other in a
+ * circle: the keys of the rows that go or change, per table. Where nothing does
+ * so, what each table's parents lose already tells, and this reads nothing.
+ */
+async function alongInCircles(db: ImageSource, model: Model, statements: StatementClassification[], reached: Map<Table, 'target' | 'key' | 'trigger'>, shapes: Map<string, TableShape>, where: Map<string, string | null>): Promise<Map<string, string[][]>> {
     const { dialect } = db;
+    const out = new Map<string, string[][]>();
+    const large = (id: string) => (where.get(id) ?? null) !== null;
+    const acting = model.fks.filter((f) => f.acts && shapes.has(f.child) && shapes.has(f.parent));
+    const how = new Map([...reached].map(([t, x]) => [t.id, x]));
+    if (!statements.some((s) => loses(s, dialect)) || !acting.some((f) => large(f.child) && (f.child === f.parent || how.get(f.child) === 'target'))) return out;
+
+    /** What is read of a row: its key, and what others refer to. */
+    const columns = new Map([...shapes].map(([id, shape]) => [id, [...new Set([...shape.key, ...acting.filter((f) => f.parent === id).flatMap((f) => f.refs)])]]));
+    const pick = (id: string, names: string[]) => (row: Row) => names.map((n) => row[(columns.get(id) as string[]).indexOf(n)]);
+    const tooMany = (id: string) => new CannotUndo(`It may also change more than ${MAX} rows of ${model.tables.get(id)?.bare}, too many to keep a copy of.`);
+    const read = async (id: string, condition: string): Promise<Row[]> => {
+        const shape = shapes.get(id) as TableShape;
+        const names = columns.get(id) as string[];
+        const at = names.map((n) => shape.columns.indexOf(n));
+        if (at.includes(-1)) throw new CannotUndo(`LiteDB cannot tell which rows of ${model.tables.get(id)?.bare} go along.`);
+        if (!names.length) return [];
+        const { rows } = await db.read(firstRows({ columns: named(at.map((i) => shape.exprs[i]), dialect), from: `FROM ${shape.name}${condition ? ` WHERE ${condition}` : ''}` }, UNDO_MAX_ROWS + 1, dialect));
+        if (rows.length > UNDO_MAX_ROWS) throw tooMany(id);
+        return rows.map((r) => r.map(String));
+    };
+    /** Rows that refer to these by a foreign key. */
+    const referring = async (f: ForeignKey, rows: Row[]): Promise<Row[]> => {
+        const values = [...new Map(rows.map(pick(f.parent, f.refs)).filter((v) => !v.includes('NULL')).map((v) => [v.join('\0'), v])).values()];
+        return values.length ? read(f.child, inList(f.columns, values, dialect)) : [];
+    };
+
+    const gone = new Map<string, Map<string, Row>>();
+    const add = (id: string, rows: Row[]): Row[] => {
+        const known = gone.get(id) ?? new Map<string, Row>();
+        gone.set(id, known);
+        const fresh = rows.filter((r) => !known.has(r.join('\0')));
+        for (const r of fresh) known.set(r.join('\0'), r);
+        if (known.size > UNDO_MAX_ROWS) throw tooMany(id);
+        return fresh;
+    };
+    let latest = new Map<string, Row[]>();
+    for (const [t, x] of reached) if (x === 'target' && shapes.has(t.id)) latest.set(t.id, add(t.id, await read(t.id, where.get(t.id) ?? '')));
+    for (let step = 0; [...latest.values()].some((rows) => rows.length); step++) {
+        if (step === FURTHEST) throw new CannotUndo(`It deletes rows that each take another along, more than ${FURTHEST} one after another, further than LiteDB follows.`);
+        const next = new Map<string, Row[]>();
+        for (const f of acting) {
+            if (!f.deletes || !latest.get(f.parent)?.length) continue;
+            const fresh = add(f.child, await referring(f, latest.get(f.parent) as Row[]));
+            next.set(f.child, [...(next.get(f.child) ?? []), ...fresh]);
+        }
+        latest = next;
+    }
+    for (const [id, rows] of gone) if (large(id)) out.set(id, [...rows.values()].map(pick(id, (shapes.get(id) as TableShape).key)));
+    // Those that stay, and lose what they referred to.
+    for (const f of acting) {
+        if (f.deletes || !large(f.child) || !gone.get(f.parent)?.size) continue;
+        const rows = await referring(f, [...(gone.get(f.parent) as Map<string, Row>).values()]);
+        out.set(f.child, [...(out.get(f.child) ?? []), ...rows.map(pick(f.child, (shapes.get(f.child) as TableShape).key))]);
+    }
+    return out;
+}
+
+/**
+ * SQL Server: a picture of one row, with its key as a parameter. It takes the
+ * server longer to plan a picture than to read it, and it keeps the plan of a
+ * text it has seen before. Null where the key would then compare differently.
+ */
+function planKept(query: string, where: string, shape: TableShape, t: Table | undefined): string | null {
+    if (shape.key.length !== 1) return null;
+    const value = where.slice(inList(shape.key, [['']], 'mssql').length - 1, -1);
+    const type = t?.columns.find((c) => c.name === shape.key[0])?.type ?? '';
+    if (where !== inList(shape.key, [[value]], 'mssql') || !query.endsWith(`(${value})`)) return null;
+    const as = /^(tiny|small)?int$/i.test(type) && /^-?\d{1,9}$/.test(value) ? 'int'
+        : /^bigint$/i.test(type) && /^-?\d{1,18}$/.test(value) ? 'bigint'
+        : /^n?(var)?char$/i.test(type) && value.length < 4000 && /^N?'([^']|'')*'$/.test(value) ? (/^N/i.test(value) ? 'nvarchar(4000)' : 'varchar(8000)')
+        : null;
+    return as && `EXEC sys.sp_executesql N${q(`${query.slice(0, -value.length - 2)}(@litedb_key)`)}, N'@litedb_key ${as}', ${value}`;
+}
+
+async function rowsImage(db: ImageSource, model: Model, statements: StatementClassification[], reached: Map<Table, 'target' | 'key' | 'trigger'>, { imported, lock }: ImageOptions): Promise<Image> {
+    const { dialect } = db;
+    // Without row versions, SQL Server only keeps others out of what is pictured by holding it until the write is saved.
+    const held = dialect === 'mssql' && lock ? ' WITH (UPDLOCK, HOLDLOCK)' : '';
     const shapes: TableShape[] = [];
+    const reads: string[] = [];
     const where = new Map<string, string | null>();
     const queries: string[] = [];
+    // Per table, the columns that may get another value, here or by a foreign key: true where they surely do.
+    const sets = new Map<string, Map<string, boolean>>();
+    const moved = new Map<string, Moved>();
     for (const [t, how] of reached) {
         if (t.kind === 'view') continue;
         if (t.kind === 'virtual') throw new CannotUndo(`${t.bare} is a virtual table, whose rows LiteDB cannot put back.`);
         const shape = shapeOf(model, t, dialect);
+        if (!t.columns.length) throw new CannotUndo(`LiteDB could not read the columns of ${t.bare}.`);
+        // A foreign key in SQLite may write a column's name in other letters.
+        const fold = (c: string) => (dialect === 'sqlite' ? c.toLowerCase() : c);
+        const mySets = new Map<string, boolean>();
+        for (const f of model.fks.filter((x) => x.child === t.id && x.acts && x.parent !== t.id)) {
+            f.columns.forEach((c, i) => {
+                const sure = sets.get(f.parent)?.get(fold(f.refs[i]));
+                if (sure !== undefined) mySets.set(fold(c), sure || !!mySets.get(fold(c)));
+            });
+        }
+        sets.set(t.id, mySets);
         let only: string | null = null;
         if (!(await small(db, shape.name))) {
-            const mine = statements.length === 1 && how === 'target' ? await narrow(db, t, shape, statements[0], imported) : null;
+            const mine = statements.length === 1 && how === 'target' ? await narrow(db, t, shape, statements[0], moved, imported) : null;
             only = mine;
+            if (moved.has(t.id) && model.fks.some((f) => f.child === t.id && f.parent === t.id && f.acts)) {
+                throw new CannotUndo(`It gives rows of ${t.bare} a new key that other rows of it refer to, and LiteDB cannot tell which of those change with it.`);
+            }
             if (how === 'key') {
                 // What refers to the rows its parent loses: no more than those can go along.
                 const parts: string[] = [];
@@ -535,24 +424,54 @@ async function rowsImage(db: ImageSource, model: Model, statements: StatementCla
                     const refs = fk.refs.map((r) => quoteName(r, dialect)).join(', ');
                     const from = `SELECT ${refs} FROM ${sqlName(parent, dialect)}${pWhere ? ` WHERE ${pWhere}` : ''}`;
                     const cols = fk.columns.map((c) => quoteName(c, dialect)).join(', ');
-                    parts.push(fk.columns.length === 1 ? `${cols} IN (${from})` : `(${cols}) IN (${from})`);
+                    if (dialect === 'mssql' && fk.columns.length > 1) {
+                        // SQL Server compares one value at a time.
+                        const same = fk.columns.map((c, i) => `litedb_p.${quoteName(fk.refs[i], dialect)} = ${shape.name}.${quoteName(c, dialect)}`).join(' AND ');
+                        parts.push(`EXISTS (SELECT 1 FROM ${sqlName(parent, dialect)} litedb_p WHERE ${same}${pWhere ? ` AND (${pWhere})` : ''})`);
+                    } else parts.push(fk.columns.length === 1 ? `${cols} IN (${from})` : `(${cols}) IN (${from})`);
                 }
                 if (!parts.length) only = '1 = 0';
                 else if (shape.key.length) {
                     const key = shape.key.map((k) => shape.exprs[shape.columns.indexOf(k)]).join(', ');
-                    const { rows } = await db.read(`SELECT ${key} FROM ${shape.name} WHERE ${parts.join(' OR ')} LIMIT ${UNDO_MAX_ROWS + 1}`);
+                    const { rows } = await db.read(firstRows({ columns: key, from: `FROM ${shape.name} WHERE ${parts.join(' OR ')}` }, UNDO_MAX_ROWS + 1, dialect));
                     if (rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It may also change more than ${MAX} rows of ${t.bare}, too many to keep a copy of.`);
+                    // Its own key goes along with its parent's. Where that is not sure, the pictures tell.
+                    if (rows.length && shape.key.some((k) => mySets.get(fold(k)))) throw new CannotUndo(NEW_KEY(t));
+                    if (shape.key.some((k) => mySets.has(fold(k)))) moved.set(t.id, { columns: [], keys: [] });
                     only = rows.length ? inList(shape.key, rows.map((r) => r.map(String)), dialect) : '1 = 0';
                 }
             }
-            if (only === null) throw new CannotUndo(`${TOO_MANY}${t.bare}, too many to keep a copy of.`);
+            // One that was large for an earlier statement may have become small since.
+            const shrunk = only === null && db.kept?.large.delete(shape.name) && (await small(db, shape.name));
+            if (only === null && !shrunk) throw new CannotUndo(`${TOO_MANY}${t.bare}, too many to keep a copy of.`);
+        }
+        if (how === 'target') {
+            const large = only !== null;
+            for (const s of statements) {
+                const set = assignments(s, dialect);
+                for (const c of shape.columns) if (!shape.key.includes(c) && set.some((a) => a.is(c) && !asGiven(a.value, c, s.verb !== 'UPDATE'))) mySets.set(fold(c), false);
+                const keys = large ? (moved.get(t.id)?.columns ?? []) : shape.key.filter((_, i) => keySet(shape, s, set, dialect)[i]);
+                for (const k of keys) mySets.set(fold(k), large);
+            }
         }
         where.set(t.id, only);
         shapes.push(shape);
-        queries.push(`SELECT ${shape.exprs.join(', ')} FROM ${shape.name}${only ? ` WHERE ${only}` : ''} LIMIT ${UNDO_MAX_ROWS * 2}`);
+        reads.push(t.id);
+    }
+    const along = await alongInCircles(db, model, statements, reached, new Map(shapes.map((shape, i) => [reads[i], shape])), where);
+    /** SQL Server: `queries`, with the plan kept where it can be. */
+    const kept: string[] = [];
+    for (const [i, shape] of shapes.entries()) {
+        const more = along.get(reads[i]);
+        const only = where.get(reads[i]);
+        const which = only && more?.length ? `(${only} OR ${inList(shape.key, more, dialect)})` : only;
+        const query = firstRows({ columns: named(shape.exprs, dialect), from: `FROM ${shape.name}${held}${which ? ` WHERE ${which}` : ''}` }, UNDO_MAX_ROWS * 2, dialect);
+        queries.push(query);
+        if (dialect === 'mssql') kept.push((which && planKept(query, which, shape, model.tables.get(reads[i]))) || query);
     }
     return {
         queries,
+        ...(dialect === 'mssql' ? { kept } : {}),
         look: async () => {
             const out: unknown[][][] = [];
             for (const sql of queries) out.push((await db.read(sql)).rows);
@@ -561,11 +480,24 @@ async function rowsImage(db: ImageSource, model: Model, statements: StatementCla
         compare: async (before, after) => {
             const a = before as unknown[][][];
             const b = after as unknown[][][];
+            const text = (rows: unknown[][]): Row[] => rows.map((r) => r.map(String));
             const tables = shapes.map((shape, i) => {
-                const text = (rows: unknown[][]): Row[] => rows.map((r) => r.map(String));
                 if (a[i].length > UNDO_MAX_ROWS || b[i].length > UNDO_MAX_ROWS) throw new CannotUndo(`It changed more than ${MAX} rows, too many to keep a copy of.`);
-                return diffRows(shape, text(a[i]), text(b[i]));
+                // As many rows as before, or one went where it was not looked for, and would be put back beside itself.
+                const moves = moved.get(reads[i]);
+                if (moves && a[i].length !== b[i].length) throw new CannotUndo(`It gave rows of ${shape.name} another key than LiteDB worked out beforehand, so they cannot be found again.`);
+                if (moves?.keys.length) return diffMoved(shape, text(a[i]), text(b[i]), moves.keys);
+                const change = diffRows(shape, text(a[i]), text(b[i]));
+                if (!change.added.length || !change.removed.length || !shape.children.length) return change;
+                // Rows elsewhere tell which one became which, so that they can follow it back.
+                const known = followed(shape, text(a[i]), text(b[i]), shapes.map((x, n) => ({ shape: x, before: text(a[n]), after: text(b[n]) })));
+                return known.length ? diffMoved(shape, text(a[i]), text(b[i]), known) : change;
             });
+            // MySQL writes to rows its snapshot does not show. By its key alone, one that someone else added since looks like the statement's own.
+            const adds = statements.some((s) => s.verb !== 'UPDATE' && s.verb !== 'DELETE');
+            if (dialect === 'mysql' && !adds && tables.some((x, i) => x.added.length && where.get(reads[i]) && reached.get(model.tables.get(reads[i]) as Table) === 'target')) {
+                throw new CannotUndo('Someone else added this row while the script ran, so LiteDB does not know what it held before.');
+            }
             const changed = tables.filter((t) => !isEmpty(t));
             if (changed.reduce((n, t) => n + t.added.length + t.removed.length + t.changed.length, 0) > UNDO_MAX_ROWS) {
                 throw new CannotUndo(`It changed more than ${MAX} rows, too many to keep a copy of.`);
@@ -576,32 +508,6 @@ async function rowsImage(db: ImageSource, model: Model, statements: StatementCla
 }
 
 // --- DDL ------------------------------------------------------------------------------------
-
-/** Reads of every row of a table as literals, or a reason. */
-async function allRows(db: ImageSource, shape: TableShape): Promise<Row[]> {
-    const { rows } = await db.read(`SELECT ${shape.exprs.join(', ')} FROM ${shape.name} LIMIT ${UNDO_MAX_ROWS + 1}`);
-    if (rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`${shape.name} holds more than ${MAX} rows, too many to keep a copy of.`);
-    return rows.map((r) => r.map(String));
-}
-
-const insertAll = (name: string, columns: string[], rows: Row[], dialect: SqlDialect, override = '') => {
-    const out: string[] = [];
-    const cols = columns.map((c) => (dialect === 'sqlite' && c === 'rowid' ? c : quoteName(c, dialect))).join(', ');
-    for (let i = 0; i < rows.length; i += 200) out.push(`INSERT INTO ${name} (${cols})${override} VALUES ${rows.slice(i, i + 200).map((r) => `(${r.join(', ')})`).join(', ')}`);
-    return out;
-};
-
-/** The rows of a table as one answer, to tell whether any has changed. */
-async function rowsGuard(db: ImageSource, shape: TableShape): Promise<{ sql: string; answer: string }> {
-    const all = shape.exprs.join(', ');
-    const sql =
-        db.dialect === 'postgres'
-            ? `SELECT COUNT(*), md5(string_agg(h, '' ORDER BY h)) FROM (SELECT md5(concat_ws(',', ${all || "''"})) AS h FROM ${shape.name}) AS litedb_rows`
-            : db.dialect === 'mysql'
-              ? `SELECT COUNT(*), COALESCE(SUM(CRC32(CONCAT_WS(',', ${all || "''"}))), 0) FROM ${shape.name}`
-              : `SELECT ${all || '1'} FROM ${shape.name} LIMIT ${UNDO_MAX_ROWS + 1}`;
-    return { sql, answer: answerOf((await db.read(sql)).rows) };
-}
 
 interface Master {
     type: string;
@@ -705,29 +611,13 @@ async function sqliteSchema(db: ImageSource, statements: StatementClassification
                 const rows = t && before.rows.get(t.id);
                 if (!t || !rows) throw new CannotUndo(`The rows of ${o.name} were not saved.`);
                 const shape = shapeOf(before.model, t, 'sqlite');
-                statementsBack.push(...insertAll(shape.name, shape.columns, rows, 'sqlite'));
+                statementsBack.push(...insertAll(shape, rows, 'sqlite'));
             }
             const again = before.objects.filter((o) => o.type !== 'table' && (gone.includes(o) || (goneTables.some((g) => g.name.toLowerCase() === o.table.toLowerCase()) && !own.every((x) => x.name !== o.name || x.sql !== o.sql)) ));
             for (const o of again) statementsBack.push(o.sql);
             return { tables, schema: { statements: statementsBack, guards, foreignKeysOff: rebuilt.size > 0, summary: summarise(gone.map((o) => [o.type, o.name]), made.map((o) => [o.type, o.name])) } };
         },
     };
-}
-
-/** "brings back table a, drops index b" from what went and what came. */
-function summarise(gone: [string, string][], made: [string, string][]): string {
-    const key = ([t, n]: [string, string]) => `${t} ${n}`;
-    const went = new Set(gone.map(key));
-    const came = new Set(made.map(key));
-    const list = (label: string, names: string[]) => (names.length ? `${label} ${names.slice(0, 4).join(', ')}${names.length > 4 ? ` and ${names.length - 4} more` : ''}` : '');
-    const text = [
-        list('rebuilds', [...went].filter((n) => !came.has(n))),
-        list('drops', [...came].filter((n) => !went.has(n))),
-        list('puts back the old', [...went].filter((n) => came.has(n))),
-    ]
-        .filter(Boolean)
-        .join('; ');
-    return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /** The ALTER TABLE that reverses `ALTER TABLE ... RENAME`. */
@@ -1004,7 +894,7 @@ async function postgresSchema(db: ImageSource, statements: StatementClassificati
                     for (const row of before) early.push(`UPDATE ${shape.name} SET ${set(row)} WHERE ${shape.key.map((k) => `${quoteName(k, 'postgres')} = ${row[shape.columns.indexOf(k)]}`).join(' AND ')}`);
                 } else {
                     // No key to match the rows by: all of them again, as they were.
-                    early.push(`DELETE FROM ${shape.name}`, ...insertAll(shape.name, shape.columns, before, 'postgres', shape.identity ? ' OVERRIDING SYSTEM VALUE' : ''));
+                    early.push(`DELETE FROM ${shape.name}`, ...insertAll(shape, before, 'postgres'));
                 }
             }
 
@@ -1029,7 +919,7 @@ async function postgresSchema(db: ImageSource, statements: StatementClassificati
                 const rows = t && x.rows.get(t.id);
                 if (!t || !rows) throw new CannotUndo(`The rows of ${o.name} were not saved.`);
                 const shape = shapeOf(x.model, t, 'postgres');
-                if (shape.columns.length) create.push(...insertAll(shape.name, shape.columns, rows, 'postgres', shape.identity ? ' OVERRIDING SYSTEM VALUE' : ''));
+                if (shape.columns.length) create.push(...insertAll(shape, rows, 'postgres'));
                 for (const c of columns.filter((z) => z.identity)) {
                     create.push(`SELECT setval(pg_get_serial_sequence(${q(o.name)}, ${q(c.name.replace(/^"|"$/g, '').replace(/""/g, '"'))}), coalesce((SELECT max(${c.name}) FROM ${o.name}), 0) + 1, false)`);
                 }
@@ -1237,7 +1127,7 @@ async function mysqlSchema(db: ImageSource, statements: StatementClassification[
                     }
                     if (rows.length) {
                         // No key to match the rows by: all of them again, as they were.
-                        out.push(`ALTER TABLE ${n(o.name)} ${strict.join(', ')}`, `DELETE FROM ${shape.name}`, ...insertAll(shape.name, shape.columns, rows, 'mysql'));
+                        out.push(`ALTER TABLE ${n(o.name)} ${strict.join(', ')}`, `DELETE FROM ${shape.name}`, ...insertAll(shape, rows, 'mysql'));
                         continue;
                     }
                 }
@@ -1257,7 +1147,7 @@ async function mysqlSchema(db: ImageSource, statements: StatementClassification[
                 const rows = x.rows.get(o.name);
                 if (!t || !rows) throw new CannotUndo(`The rows of ${o.name} were not saved.`);
                 const shape = shapeOf(x.model, t, 'mysql');
-                out.push(...insertAll(shape.name, shape.columns, rows, 'mysql'));
+                out.push(...insertAll(shape, rows, 'mysql'));
             }
             for (const o of gone.filter((g) => g.kind !== 'table' && g.kind !== 'trigger')) out.push(o.sql);
             for (const o of gone.filter((g) => g.kind === 'trigger')) out.push(o.sql);
@@ -1298,21 +1188,29 @@ const OPAQUE = new Set(['DO', 'CALL', 'EXECUTE']);
 
 /** Whether a statement is one nothing is left of to undo. */
 export const leavesNothing = (s: StatementClassification): boolean =>
-    s.kind === 'read' || s.kind === 'session' || (NOTHING.has(s.verb) && !(s.verb === 'EXPLAIN' && s.kind !== 'ddl' && s.verb === 'EXPLAIN' && /\bANALY[SZ]E\b/i.test(s.sql)));
+    s.dialect === 'mssql' || s.dialect === 'oracle' ? leavesNothingOnServer(s) : s.kind === 'read' || s.kind === 'session' || (NOTHING.has(s.verb) && !(s.verb === 'EXPLAIN' && s.kind !== 'ddl' && s.verb === 'EXPLAIN' && /\bANALY[SZ]E\b/i.test(s.sql)));
+
+export interface ImageOptions {
+    /** An import's rows, when the statement is only its summary. */
+    imported?: { columns: string[]; rows: unknown[][] };
+    /** The pictures are taken in a transaction that is only for this write, and short. */
+    lock?: boolean;
+}
 
 /**
  * How to picture what `statements` change. Null when they change nothing.
  * Throws `CannotUndo`, with the reason in a sentence.
  */
-export async function imageFor(db: ImageSource, statements: StatementClassification[], imported?: { columns: string[]; rows: unknown[][] }): Promise<Image | null> {
+export async function imageFor(db: ImageSource, statements: StatementClassification[], options: ImageOptions = {}): Promise<Image | null> {
+    const { imported } = options;
     const writes = statements.filter((s) => !leavesNothing(s));
     if (!writes.length) return null;
     for (const s of writes) {
         const words = tokenize(s.sql, db.dialect).filter((t) => t.depth === 0 && t.kind === 'word').map((t) => t.value);
-        if (['GRANT', 'REVOKE', 'REASSIGN', 'SECURITY', 'COMMENT', 'IMPORT', 'LOAD'].includes(s.verb)) {
-            throw new CannotUndo(s.verb === 'GRANT' || s.verb === 'REVOKE' ? 'Permission changes cannot be undone.' : `${s.verb} cannot be undone.`);
+        if (['GRANT', 'REVOKE', 'DENY', 'REASSIGN', 'SECURITY', 'COMMENT', 'IMPORT', 'LOAD'].includes(s.verb)) {
+            throw new CannotUndo(['GRANT', 'REVOKE', 'DENY'].includes(s.verb) ? 'Permission changes cannot be undone.' : `${s.verb} cannot be undone.`);
         }
-        if (DDL.has(s.verb) && ['DATABASE', 'USER', 'ROLE', 'TABLESPACE', 'SERVER', 'PUBLICATION', 'SUBSCRIPTION', 'EXTENSION', 'SYSTEM', 'POLICY'].includes(words[1] ?? '')) {
+        if (DDL.has(s.verb) && ['DATABASE', 'USER', 'ROLE', 'TABLESPACE', 'SERVER', 'PUBLICATION', 'SUBSCRIPTION', 'EXTENSION', 'SYSTEM', 'POLICY', 'LOGIN', 'PROFILE', 'CERTIFICATE'].includes(words[1] ?? '')) {
             throw new CannotUndo(`Undo does not cover a change to a ${words[1].toLowerCase()}.`);
         }
         if (db.dialect === 'sqlite' && DDL.has(s.verb) && (/^\s*CREATE\s+TEMP/i.test(s.sql) || /^\s*\w+\s+(UNIQUE\s+)?\w+\s+(IF\s+(NOT\s+)?EXISTS\s+)?temp\s*\./i.test(s.sql))) {
@@ -1322,14 +1220,17 @@ export async function imageFor(db: ImageSource, statements: StatementClassificat
     }
     // PRAGMA user_version and the like: a setting, not rows.
     if (writes.every((s) => s.verb === 'PRAGMA')) throw new CannotUndo('A PRAGMA cannot be undone.');
-    const ddl = writes.some((s) => DDL.has(s.verb) || OPAQUE.has(s.verb) || (s.verb === 'SELECT' && s.kind === 'ddl'));
+    const server = db.dialect === 'mssql' || db.dialect === 'oracle';
+    if (server && writes.some((s) => changesSchema(s) || runsCode(s))) return serverSchema(db, writes);
+    const ddl = !server && writes.some((s) => DDL.has(s.verb) || OPAQUE.has(s.verb) || (s.verb === 'SELECT' && s.kind === 'ddl'));
     if (ddl) {
         if (db.dialect === 'sqlite') return sqliteSchema(db, writes);
         return db.dialect === 'postgres' ? postgresSchema(db, writes) : mysqlSchema(db, writes);
     }
     if (imported && imported.rows.length > UNDO_MAX_ROWS) throw new CannotUndo(`It adds more than ${MAX} rows, too many to keep a copy of.`);
-    const model = await loadModel(db);
+    const model = await modelOf(db);
     const start = new Set<Table>();
     for (const s of writes) for (const t of targets(model, s, db.dialect)) start.add(t);
-    return rowsImage(db, model, writes, reach(model, start, db.dialect), imported);
+    const reached = reach(model, start, db.dialect);
+    return { ...(await rowsImage(db, model, writes, reached, options)), partial: hiddenTriggers(reached.keys(), db.dialect) };
 }

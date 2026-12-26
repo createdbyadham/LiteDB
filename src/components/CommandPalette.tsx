@@ -42,6 +42,7 @@ import { emitAppCommand, SETTINGS_SHORTCUT, setPendingCommand, shortcutLabel, ty
 import { activateConnection, closeConnection, openSqliteFile, useConnections, visibleTables } from '@/lib/db/connections';
 import { colorSwatch, describeSaved, listSavedConnections } from '@/lib/db/savedConnections';
 import { isDataFile } from '@/lib/db/dataFiles';
+import { SERVER_ENGINES, SERVERS } from '@/lib/db/serverUrls';
 import { tauriService } from '@/lib/tauri';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import type { SafetyPolicy } from '@/lib/sqlPolicy';
@@ -246,24 +247,17 @@ export function CommandPalette() {
                     <span className="truncate text-xs text-muted-foreground">{describeSaved(s)}</span>
                   </CommandItem>
                 ))}
-              <CommandItem value="new postgres connection" onSelect={() => run(() => {
-                if (location.pathname === '/') emitAppCommand({ type: 'newPostgres' });
-                else {
-                  setPendingCommand({ type: 'newPostgres' });
-                  navigate('/');
-                }
-              })}>
-                <Server /> New Postgres connection…
-              </CommandItem>
-              <CommandItem value="new mysql mariadb connection" onSelect={() => run(() => {
-                if (location.pathname === '/') emitAppCommand({ type: 'newMySql' });
-                else {
-                  setPendingCommand({ type: 'newMySql' });
-                  navigate('/');
-                }
-              })}>
-                <Server /> New MySQL connection…
-              </CommandItem>
+              {SERVER_ENGINES.map((engine) => (
+                <CommandItem key={engine} value={`new ${SERVERS[engine].label} ${engine} connection`} onSelect={() => run(() => {
+                  if (location.pathname === '/') emitAppCommand({ type: 'newServer', engine });
+                  else {
+                    setPendingCommand({ type: 'newServer', engine });
+                    navigate('/');
+                  }
+                })}>
+                  <Server /> New {SERVERS[engine].name} connection…
+                </CommandItem>
+              ))}
               <CommandItem value="open file sqlite csv excel json spreadsheet" onSelect={() => openFile(false)}>
                 <FolderOpen /> Open file…
               </CommandItem>

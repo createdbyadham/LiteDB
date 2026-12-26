@@ -26,6 +26,7 @@ type Equal = (name: string, actual: unknown, expected: unknown) => void;
 const TABLE = 'litedb_bintext';
 const COPY = 'litedb_bintext_copy';
 const MANY = 'litedb_bintext_many';
+const LOG = 'litedb_bintext_many_log';
 const ENUMS = 'litedb_enums';
 const BIN = 'CHARACTER SET utf8mb4 COLLATE utf8mb4_bin';
 
@@ -114,7 +115,7 @@ export async function mysqlTextChecks(check: Check, equal: Equal): Promise<void>
     };
 
     try {
-        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}`);
+        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}, ${LOG}`);
         await exec(`CREATE TABLE ${TABLE} (${COLUMNS})`);
         await exec(
             `INSERT INTO ${TABLE} VALUES ('é1', ${lit(JSON_TEXT)}, ${lit(BODY)}, 'é', 'x,y', X'C3A9', X'616263', X'61626364'),
@@ -213,13 +214,20 @@ export async function mysqlTextChecks(check: Check, equal: Equal): Promise<void>
             check(`undone: ${sql.replace(TABLE, 't')}`, changed !== bytesBefore && (await stored(TABLE)) === bytesBefore);
         }
 
-        // A table too large to picture, changed by a statement that names its key: the record holds the rows as the driver read them.
+        // A table too large to picture whole, by a statement that writes every column, the key as it was.
         const digits = `(SELECT 0 AS d ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `UNION ALL SELECT ${n}`).join(' ')})`;
         await exec(`CREATE TABLE ${MANY} (${COLUMNS.replace('CHARACTER SET latin1 COLLATE latin1_bin', BIN)})`);
         await exec(`INSERT INTO ${MANY} (code, body) SELECT CONCAT('r', a.d, b.d, c.d, e.d), 'filler' FROM ${digits} a, ${digits} b, ${digits} c, ${digits} e`);
         await exec(`INSERT INTO ${MANY} SELECT * FROM ${TABLE}`);
         const manyBefore = await stored(MANY);
         const sql = `UPDATE ${MANY} SET code = code, data = '{"n": 1}', body = 'é', photo = X'C3' WHERE code IN ('é1', 'É1')`;
+        const pictured = await captured(sql);
+        const whole = await undone(pictured);
+        check("a large table's UPDATE that sets its key to what it was is pictured, and undone", pictured.kind === 'change' && whole.restore === 2 && whole.skipped === 0 && (await stored(MANY)) === manyBefore, `${pictured.kind}, ${whole.skipped} skipped`);
+
+        // A trigger that may write to another table as large keeps it from being pictured: the record then holds the rows as the driver read them.
+        await exec(`CREATE TABLE ${LOG} AS SELECT code FROM ${MANY}`);
+        await exec(`CREATE TRIGGER ${LOG}_trigger AFTER UPDATE ON ${MANY} FOR EACH ROW DELETE FROM ${LOG} WHERE code = 'no such row'`);
         const record = await captured(sql);
         const held = record.rows.flat().map((v) => (v !== null && typeof v === 'object' ? 'bytes' : v));
         check("a large table's UPDATE is saved by its rows, text as text and bytes as bytes", record.kind === 'update' && held.includes(JSON_TEXT) && held.includes(BODY) && held.filter((v) => v === 'bytes').length === 6, JSON.stringify(record).slice(0, 400));
@@ -240,7 +248,7 @@ export async function mysqlTextChecks(check: Check, equal: Equal): Promise<void>
     } catch (error) {
         check('the _bin text checks ran to the end', false, error instanceof Error ? error.stack : String(error));
     } finally {
-        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}, ${ENUMS}`).catch(() => undefined);
+        await exec(`DROP TABLE IF EXISTS ${TABLE}, ${COPY}, ${MANY}, ${LOG}, ${ENUMS}`).catch(() => undefined);
         await conn.end();
     }
 }

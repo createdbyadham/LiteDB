@@ -409,6 +409,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
       setMode('data');
       return;
     }
+    // Oracle's too: the editor writes `orders` as ORDERS.
     const fold = (name: string) => (conn.dialect === 'postgres' ? name : name.toLowerCase());
     const fresh = getOpenConnection(conn.id)?.tables ?? [];
     const found = fresh.find((t) => fold(t.table ?? t.name) === fold(saved.table) && (saved.schema === undefined || t.schema === saved.schema));
@@ -485,7 +486,7 @@ function Workspace({ conn }: { conn: OpenConnection }) {
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value="all">All schemas</SelectItem>
+        <SelectItem value="all">All {conn.dialect === 'mysql' ? 'databases' : 'schemas'}</SelectItem>
         {schemas.map((schema) => (
           <SelectItem key={schema} value={schema}>
             {schema}

@@ -6,7 +6,7 @@
 //
 // Pure: shared with the self-test and the eval harness.
 
-import { quoteCharFor, serializeSchema, withoutThinking } from '../promptBuilder';
+import { dialectLines, quoteCharFor, serializeSchema, withoutThinking } from '../promptBuilder';
 import type { SentCell } from '../privacy/session';
 import type { DatabaseSchema } from '../schemaTypes';
 
@@ -91,7 +91,7 @@ export function systemPrompt(schema: DatabaseSchema | null, o: PromptOptions): s
     const context = schema
         ? `
   <database>
-    <dialect>${schema.dialect}</dialect>
+${dialectLines(schema.dialect).replace(/^/gm, '  ')}
     <quote_char>${quoteCharFor(schema.dialect)}</quote_char>
     <schema>
 ${serializeSchema(schema)}

@@ -361,8 +361,8 @@ export function SampleTour({ conn }: { conn: OpenConnection }) {
 
             {finished && (
               <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                The same works on your own SQLite, Postgres and MySQL databases. Tag one as production and agents can only
-                read it.
+                The same works on your own databases, SQLite, Postgres, MySQL, SQL Server or Oracle. Tag one as production
+                and agents can only read it.
               </p>
             )}
           </div>

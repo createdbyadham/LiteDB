@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -10,12 +10,12 @@ import { AlertCircle, Check, FolderOpen, Link2, Loader2, ShieldAlert } from 'luc
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { tauriService } from '@/lib/tauri';
-import { pgSslHint, pgSupabaseDirectHint } from '@/lib/pgSslHint';
+import { connectHint } from '@/lib/pgSslHint';
 import { clearPolicyFor } from '@/lib/queryGate';
-import { mysqlConnectionId, postgresConnectionId, sqliteConnectionId } from '@/lib/connectionId';
-import { SSL_MODES, parseMySqlUrl, parsePostgresUrl, type SslMode } from '@/lib/db/pgUrl';
-import type { PgConnectConfig } from '@/lib/db/native';
-import { openMySql, openPostgres, testMySql, testPostgres, updateOpenConnectionMeta } from '@/lib/db/connections';
+import { sqliteConnectionId } from '@/lib/connectionId';
+import { SSL_MODES, type SslMode } from '@/lib/db/pgUrl';
+import { parseServerUrl, SERVER_ENGINES, SERVERS, serverTitle, type ServerEngine } from '@/lib/db/serverUrls';
+import { openServer, serverConnectionId, testServer, updateOpenConnectionMeta, type ServerConfig } from '@/lib/db/connections';
 import {
   CONNECTION_COLORS,
   loadPassword,
@@ -43,8 +43,14 @@ interface Form {
   production: boolean;
   host: string;
   port: string;
+  /** SQL Server: a named instance, in place of the port. */
+  instance: string;
   database: string;
+  /** Oracle: `database` is a SID. */
+  sid: boolean;
   username: string;
+  /** Oracle: '' signs in as an ordinary user. */
+  role: '' | 'sysdba' | 'sysoper';
   password: string;
   savePassword: boolean;
   sslMode: SslMode;
@@ -60,14 +66,6 @@ interface Form {
   saveSshSecret: boolean;
 }
 
-/** Which server a connection dialog is for. */
-export type ServerEngine = 'postgres' | 'mysql';
-
-const DEFAULTS: Record<ServerEngine, { port: string; username: string; label: string; url: string }> = {
-  postgres: { port: '5432', username: 'postgres', label: 'Postgres', url: 'postgresql://user:password@host:5432/database' },
-  mysql: { port: '3306', username: 'root', label: 'MySQL', url: 'mysql://user:password@host:3306/database' },
-};
-
 const EMPTY: Form = {
   engine: 'postgres',
   name: '',
@@ -75,8 +73,11 @@ const EMPTY: Form = {
   production: false,
   host: 'localhost',
   port: '5432',
+  instance: '',
   database: '',
+  sid: false,
   username: 'postgres',
+  role: '',
   password: '',
   savePassword: true,
   sslMode: 'disable',
@@ -92,8 +93,17 @@ const EMPTY: Form = {
   saveSshSecret: false,
 };
 
+/** A blank form, with what this server usually has filled in. */
+const blank = (engine: ServerEngine): Form => ({
+  ...EMPTY,
+  engine,
+  port: String(SERVERS[engine].port),
+  username: SERVERS[engine].username,
+  sslMode: SERVERS[engine].sslMode,
+});
+
 function fromSaved(entry: SavedConnection): Form {
-  const engine: ServerEngine = entry.kind === 'mysql' ? 'mysql' : 'postgres';
+  const engine: ServerEngine = entry.kind === 'sqlite' ? 'postgres' : entry.kind;
   return {
     ...EMPTY,
     engine,
@@ -101,9 +111,12 @@ function fromSaved(entry: SavedConnection): Form {
     color: entry.color,
     production: entry.production,
     host: entry.host ?? 'localhost',
-    port: String(entry.port ?? DEFAULTS[engine].port),
+    port: String(entry.port ?? SERVERS[engine].port),
+    instance: entry.instance ?? '',
     database: entry.database ?? '',
+    sid: entry.sid ?? false,
     username: entry.username ?? '',
+    role: entry.role ?? '',
     savePassword: entry.hasPassword ?? false,
     sslMode: entry.sslMode ?? 'disable',
     sslRootCert: entry.sslRootCert ?? '',
@@ -189,33 +202,36 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
   const [urlNote, setUrlNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<'test' | 'save' | 'connect' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** What Connect saved before it failed: the next try is the same connection, not another one. */
+  const savedId = useRef<string | undefined>(undefined);
   const isSqlite = initial?.kind === 'sqlite';
   const editing = !!initial;
-  const mysql = form.engine === 'mysql';
+  const server = SERVERS[form.engine];
 
   /** Switch server, carrying over what was typed, with the other server's default port and user. */
   const chooseEngine = (engine: ServerEngine) =>
     setForm((f) => {
       if (f.engine === engine) return f;
-      const was = DEFAULTS[f.engine];
+      const was = SERVERS[f.engine];
       return {
         ...f,
         engine,
-        port: f.port === was.port ? DEFAULTS[engine].port : f.port,
-        username: f.username === was.username ? DEFAULTS[engine].username : f.username,
-        sslMode: engine === 'mysql' && f.sslMode === 'disable' ? 'prefer' : f.sslMode,
+        port: f.port === String(was.port) ? String(SERVERS[engine].port) : f.port,
+        username: f.username === was.username ? SERVERS[engine].username : f.username,
+        sslMode: f.sslMode === was.sslMode ? SERVERS[engine].sslMode : f.sslMode,
       };
     });
 
   useEffect(() => {
     if (!open) return;
+    savedId.current = undefined;
     setError(null);
     setUrlNote(null);
     setUrl('');
     if (initial) {
       setForm(fromSaved(initial));
     } else {
-      setForm({ ...EMPTY, ...(initialEngine === 'mysql' ? { engine: 'mysql', port: '3306', username: 'root', sslMode: 'prefer' } : {}) });
+      setForm(blank(initialEngine ?? 'postgres'));
       if (prefillUrl) applyUrl(prefillUrl);
     }
   }, [open, initial, prefillUrl, initialEngine]);
@@ -224,22 +240,25 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
 
   function applyUrl(text: string) {
     setUrl(text);
-    const asMySql = parseMySqlUrl(text);
-    const parsed = asMySql ?? parsePostgresUrl(text);
+    const parsed = parseServerUrl(text);
     if (!parsed) {
-      setUrlNote(text.trim() ? 'Not a postgres:// or mysql:// URL.' : null);
+      setUrlNote(text.trim() ? 'Not a connection string LiteDB can read.' : null);
       return;
     }
     setForm((f) => ({
       ...f,
-      engine: asMySql ? 'mysql' : 'postgres',
+      engine: parsed.engine,
       host: parsed.host,
       port: String(parsed.port),
+      instance: parsed.instance ?? '',
       database: parsed.database,
-      username: parsed.username || f.username,
+      sid: parsed.sid ?? false,
+      role: parsed.role ?? '',
+      // The other server's usual name is not this one's.
+      username: parsed.username || (f.engine === parsed.engine ? f.username : SERVERS[parsed.engine].username),
       // A placeholder is not a password, and must not wipe one already typed.
       password: parsed.passwordPlaceholder ? f.password : parsed.password || f.password,
-      sslMode: parsed.sslMode ?? (/(neon\.tech|supabase\.co|supabase\.com|rds\.amazonaws\.com|render\.com|railway\.app|azure\.com|aivencloud\.com|digitalocean\.com|psdb\.cloud|tidbcloud\.com)/i.test(parsed.host) ? 'require' : asMySql ? 'prefer' : f.sslMode),
+      sslMode: parsed.sslMode ?? (/(neon\.tech|supabase\.co|supabase\.com|rds\.amazonaws\.com|render\.com|railway\.app|azure\.com|aivencloud\.com|digitalocean\.com|psdb\.cloud|tidbcloud\.com|database\.windows\.net)/i.test(parsed.host) ? 'require' : f.engine === parsed.engine ? f.sslMode : SERVERS[parsed.engine].sslMode),
       sslRootCert: parsed.sslRootCert ?? f.sslRootCert,
     }));
     setUrlNote(
@@ -254,12 +273,19 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
     [form.database, form.host],
   );
 
-  const config = async (): Promise<PgConnectConfig> => {
+  /** What only this server's connections have. */
+  const extras = () => ({
+    instance: form.engine === 'mssql' ? form.instance.trim() || undefined : undefined,
+    sid: (form.engine === 'oracle' && form.sid) || undefined,
+    role: form.engine === 'oracle' ? form.role || undefined : undefined,
+  });
+
+  const config = async (): Promise<ServerConfig> => {
     const port = Number(form.port);
     if (!form.host.trim()) throw new Error('Enter the host.');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Enter a port between 1 and 65535.');
-    if (!form.database.trim() && !mysql) throw new Error('Enter the database name.');
-    if (!form.username.trim()) throw new Error('Enter the username.');
+    if (!form.database.trim() && !server.databaseOptional) throw new Error(form.engine === 'oracle' ? `Enter the ${form.sid ? 'SID' : 'service name'}.` : 'Enter the database name.');
+    if (!form.username.trim() && form.engine !== 'mssql') throw new Error('Enter the username.');
     // A saved secret is read here, at the moment of connecting, not held.
     let password = form.password;
     if (!password && initial?.hasPassword) password = (await loadPassword(initial.id)) ?? '';
@@ -273,6 +299,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
       password,
       sslMode: form.sslMode,
       sslRootCert: form.sslRootCert.trim() || undefined,
+      ...extras(),
       ssh: form.sshEnabled
         ? {
             host: form.sshHost.trim(),
@@ -289,7 +316,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
 
   const describeError = (e: unknown): string => {
     const message = e instanceof Error ? e.message : String(e);
-    const hint = mysql ? null : (pgSslHint(message, form.sslMode !== 'disable') ?? pgSupabaseDirectHint(form.host, message));
+    const hint = connectHint(form.engine, message, { host: form.host, sslMode: form.sslMode });
     return hint ? `${hint}\n\n${message}` : message;
   };
 
@@ -307,11 +334,11 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
       updateOpenConnectionMeta(saved.id, { name: saved.name, color: saved.color, production: saved.production });
       return saved;
     }
-    const port = Number(form.port) || Number(DEFAULTS[form.engine].port);
+    const port = Number(form.port) || server.port;
     const sshSecret = form.sshAuth === 'password' ? form.sshPassword : form.sshPassphrase;
     const saved = await saveConnection(
       {
-        id: initial?.id,
+        id: initial?.id ?? savedId.current,
         kind: form.engine,
         name: form.name.trim() || defaultName,
         color: form.color,
@@ -322,6 +349,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
         username: form.username.trim(),
         sslMode: form.sslMode,
         sslRootCert: form.sslRootCert.trim() || undefined,
+        ...extras(),
         ssh: form.sshEnabled
           ? {
               host: form.sshHost.trim(),
@@ -339,11 +367,10 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
         sshSecret: form.sshEnabled && form.saveSshSecret && form.sshAuth !== 'agent' ? (sshSecret ? sshSecret : undefined) : null,
       },
     );
+    savedId.current = saved.id;
     // Turning the tag on should mean read-only now, not whatever was chosen before.
     if (form.production && !initial?.production) {
-      clearPolicyFor(
-        mysql ? mysqlConnectionId(saved.host!, saved.port!, saved.database ?? '') : postgresConnectionId(saved.host!, saved.port!, saved.database!, saved.username ?? ''),
-      );
+      clearPolicyFor(serverConnectionId(form.engine, { host: saved.host!, port: saved.port!, database: saved.database ?? '', username: saved.username ?? '', instance: saved.instance }));
     }
     updateOpenConnectionMeta(saved.id, { name: saved.name, color: saved.color, production: saved.production });
     return saved;
@@ -353,12 +380,10 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
     setBusy('test');
     setError(null);
     try {
-      const info = mysql ? await testMySql(await config()) : await testPostgres(await config());
-      const server = mysql ? (info.engine === 'mariadb' ? 'MariaDB' : 'MySQL') : 'PostgreSQL';
-      const version = info.serverVersion ? `${server} ${info.serverVersion.split(/[ -]/)[0]}` : server;
+      const info = await testServer(form.engine, await config());
       toast({
         title: 'Connection works',
-        description: [version, ...info.notices].join(' · '),
+        description: [serverTitle(form.engine, info), ...info.notices].join(' · '),
       });
     } catch (e) {
       setError(describeError(e));
@@ -386,7 +411,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
     try {
       const cfg = await config();
       const saved = await persist();
-      const conn = await (mysql ? openMySql : openPostgres)(cfg, {
+      const conn = await openServer(form.engine, cfg, {
         profileId: saved.id,
         name: saved.name,
         color: saved.color,
@@ -409,19 +434,19 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
       <DialogContent className="sm:max-w-[560px] max-h-[88vh] flex flex-col gap-0 p-0">
         <DialogHeader className="px-6 pt-6 pb-3">
           <DialogTitle>
-            {isSqlite ? 'Edit connection' : editing ? `Edit ${initial?.name}` : `New ${DEFAULTS[form.engine].label} connection`}
+            {isSqlite ? 'Edit connection' : editing ? `Edit ${initial?.name}` : `New ${server.name} connection`}
           </DialogTitle>
           <DialogDescription>
             {isSqlite
               ? initial?.path
-              : 'Paste a connection URL, or fill in the fields. A password you choose to remember goes to your OS keychain.'}
+              : 'Paste a connection string, or fill in the fields. A password you choose to remember goes to your OS keychain.'}
           </DialogDescription>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-4 space-y-5">
           {!isSqlite && !editing && (
             <div className="inline-flex rounded-md border p-0.5" role="radiogroup" aria-label="Server">
-              {(['postgres', 'mysql'] as const).map((engine) => (
+              {SERVER_ENGINES.map((engine) => (
                 <button
                   key={engine}
                   type="button"
@@ -433,16 +458,16 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
                     form.engine === engine ? 'bg-secondary text-foreground' : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
-                  {engine === 'postgres' ? 'PostgreSQL' : 'MySQL / MariaDB'}
+                  {SERVERS[engine].label}
                 </button>
               ))}
             </div>
           )}
           {!isSqlite && (
             <Field
-              label="Connection URL"
+              label={form.engine === 'postgres' || form.engine === 'mysql' ? 'Connection URL' : 'Connection string'}
               htmlFor="pg-url"
-              hint={urlNote ?? (mysql ? 'What PlanetScale, Railway, Aiven and most hosts give you.' : 'What Neon, Supabase, Railway and most hosts give you.')}
+              hint={urlNote ?? server.urlHint}
             >
               <div className="relative">
                 <Link2 className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -450,7 +475,7 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
                   id="pg-url"
                   value={url}
                   onChange={(e) => applyUrl(e.target.value)}
-                  placeholder={DEFAULTS[form.engine].url}
+                  placeholder={server.url}
                   className="pl-8 font-mono text-xs"
                   autoComplete="off"
                   spellCheck={false}
@@ -487,12 +512,49 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
                   <Input id="pg-port" value={form.port} onChange={(e) => set('port', e.target.value.replace(/\D/g, ''))} inputMode="numeric" />
                 </Field>
               </div>
-              <Field label="Database" htmlFor="pg-db">
-                <Input id="pg-db" value={form.database} onChange={(e) => set('database', e.target.value)} spellCheck={false} />
-              </Field>
+              {form.engine === 'mssql' && (
+                <Field label="Instance" htmlFor="ms-instance" hint={form.instance.trim() ? 'The server is asked which port it is on, so the one above is not used.' : undefined}>
+                  <Input id="ms-instance" value={form.instance} onChange={(e) => set('instance', e.target.value)} placeholder="Only for a named one, such as SQLEXPRESS" spellCheck={false} />
+                </Field>
+              )}
+              {form.engine === 'oracle' ? (
+                <div className="grid grid-cols-[1fr_140px] gap-3">
+                  <Field label={form.sid ? 'SID' : server.database} htmlFor="pg-db">
+                    <Input id="pg-db" value={form.database} onChange={(e) => set('database', e.target.value)} placeholder={form.sid ? 'ORCL' : 'FREEPDB1'} spellCheck={false} />
+                  </Field>
+                  <Field label="Find it by">
+                    <Select value={form.sid ? 'sid' : 'service'} onValueChange={(v) => set('sid', v === 'sid')}>
+                      <SelectTrigger className="h-9" aria-label="Find the database by">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="service">Service name</SelectItem>
+                        <SelectItem value="sid">SID</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </div>
+              ) : (
+                <Field label={server.database} htmlFor="pg-db">
+                  <Input
+                    id="pg-db"
+                    value={form.database}
+                    onChange={(e) => set('database', e.target.value)}
+                    placeholder={form.engine === 'mssql' ? 'Blank opens the one your login starts in' : ''}
+                    spellCheck={false}
+                  />
+                </Field>
+              )}
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Username" htmlFor="pg-user">
-                  <Input id="pg-user" value={form.username} onChange={(e) => set('username', e.target.value)} spellCheck={false} autoComplete="off" />
+                <Field label="Username" htmlFor="pg-user" hint={form.engine === 'mssql' && !form.username.trim() ? 'Signs in as your Windows account.' : undefined}>
+                  <Input
+                    id="pg-user"
+                    value={form.username}
+                    onChange={(e) => set('username', e.target.value)}
+                    placeholder={form.engine === 'mssql' ? 'Blank for Windows sign-in' : ''}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
                 </Field>
                 <Field label="Password" htmlFor="pg-pass">
                   <Input
@@ -505,6 +567,20 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
                   />
                 </Field>
               </div>
+              {form.engine === 'oracle' && (
+                <Field label="Sign in as">
+                  <Select value={form.role || 'user'} onValueChange={(v) => set('role', v === 'user' ? '' : (v as Form['role']))}>
+                    <SelectTrigger className="h-9 w-[180px]" aria-label="Sign in as">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="user">Normal user</SelectItem>
+                      <SelectItem value="sysdba">SYSDBA</SelectItem>
+                      <SelectItem value="sysoper">SYSOPER</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
               <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
                 <Checkbox checked={form.savePassword} onCheckedChange={(v) => set('savePassword', v === true)} />
                 Remember the password in the OS keychain
@@ -646,14 +722,15 @@ export function ConnectionDialog({ open, onOpenChange, initial, prefillUrl, init
               </div>
             </>
           )}
-
-          {error && (
-            <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive whitespace-pre-wrap break-words">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
         </div>
+
+        {/* Outside the scrolling part: at its end, below the fields, nobody saw it. */}
+        {error && (
+          <div role="alert" className="mx-6 mb-4 flex max-h-32 shrink-0 gap-2 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive whitespace-pre-wrap break-words">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span className="min-w-0">{error}</span>
+          </div>
+        )}
 
         <DialogFooter className="px-6 py-4 border-t gap-2 sm:justify-between">
           {!isSqlite ? (

@@ -11,6 +11,7 @@
 // a stand-in for it.
 
 import type { DatabaseSchema, SqlDialect } from '../schemaTypes';
+import { textLiteral } from '../sqlDialect';
 import { tokenize, type SqlToken } from '../sqlTokenizer';
 import { columnKind, concealed, type ColumnLevel } from './columns';
 import { withoutEveryday, type LookupResult, type Person } from './lookup';
@@ -147,16 +148,24 @@ export class MaskSession {
      * comment is put back as text.
      */
     unmaskSql(sql: string, dialect: SqlDialect): string {
+        if (dialect === 'oracle') sql = withoutOwnQuotes(sql);
         const matches = [...sql.matchAll(STAND_IN)];
         if (!matches.length) return sql;
         const tokens = tokenize(sql, dialect);
         let out = sql;
+        /** A SQL Server string that now holds letters its plain strings lose, still to get its N. */
+        let widen: number | null = null;
+        const widened = () => {
+            if (widen !== null) out = `${out.slice(0, widen)}N${out.slice(widen)}`;
+            widen = null;
+        };
         for (const m of matches.reverse()) {
             const entry = this.lookup(m[1], m[2]);
             if (!entry) continue;
             const start = m.index ?? 0;
             const end = start + m[0].length;
             const token = tokens.find((t) => t.start <= start && start < t.end);
+            if (widen !== null && token?.start !== widen) widened();
             let value: string;
             if (token?.kind === 'string' && isQuoted(token.value)) {
                 const quote = token.value[0];
@@ -166,12 +175,15 @@ export class MaskSession {
             } else if (token?.kind === 'string') {
                 value = entry.plain; // dollar-quoted: nothing to escape
             } else if (token) {
-                value = entry.numeric ? entry.plain : `'${escapeIn(entry.plain, "'", dialect === 'mysql')}'`;
+                value = entry.numeric ? entry.plain : dialect === 'mssql' || dialect === 'oracle' ? textLiteral(entry.plain, dialect) : `'${escapeIn(entry.plain, "'", dialect === 'mysql')}'`;
             } else {
                 value = entry.plain.replace(/\*\//g, '* /').replace(/[\r\n]+/g, ' '); // a comment, and it stays one
             }
             out = out.slice(0, start) + value + out.slice(end);
+            // eslint-disable-next-line no-control-regex -- anything past ASCII.
+            if (dialect === 'mssql' && token?.kind === 'string' && token.value[0] === "'" && /[^\x00-\x7f]/.test(value) && !/N$/i.test(sql.slice(0, token.start))) widen = token.start;
         }
+        widened();
         return out;
     }
 
@@ -226,6 +238,25 @@ export class MaskSession {
 
 function isQuoted(raw: string): boolean {
     return raw[0] === "'" || raw[0] === '"';
+}
+
+/** The text inside Oracle's `q'[ ... ]'`, a string between quotes of its own choosing, and where it starts. */
+function ownQuotes(token: SqlToken): { from: number; text: string } | null {
+    const from = /^n?q'./i.exec(token.value)?.[0].length;
+    return from ? { from, text: token.value.slice(from, token.unterminated ? undefined : -2) } : null;
+}
+
+/**
+ * Such strings as ordinary ones, where they hold a stand-in: the value it
+ * stands for could have the closing quotes in it, and end the string early.
+ */
+function withoutOwnQuotes(sql: string): string {
+    let out = sql;
+    for (const token of tokenize(sql, 'oracle').reverse()) {
+        const own = token.kind === 'string' && token.value.search(STAND_IN) >= 0 ? ownQuotes(token) : null;
+        if (own) out = `${out.slice(0, token.start)}${/^n/i.test(token.value) ? 'N' : ''}'${own.text.replace(/'/g, "''")}'${out.slice(token.end)}`;
+    }
+    return out;
 }
 
 function escapeIn(value: string, quote: string, backslash: boolean): string {
@@ -402,6 +433,13 @@ export async function maskSql(sql: string, session: MaskSession, ctx: MaskContex
             literals.push({
                 token, index, contentStart: token.start + tag.length, contentEnd: token.start + tag.length + inner.length,
                 raw: inner, plain: inner, quote: null, column: null,
+            });
+        }
+        const own = ctx.dialect === 'oracle' ? ownQuotes(token) : null;
+        if (own) {
+            literals.push({
+                token, index, contentStart: token.start + own.from, contentEnd: token.start + own.from + own.text.length,
+                raw: own.text, plain: own.text, quote: null, column: columnOf(index),
             });
         }
         // Anything else is a SQLite parameter (:name), which stands for a value it does not show.

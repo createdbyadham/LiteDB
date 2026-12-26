@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SQL Server and Oracle.** Choose either in the connection form, or paste the connection string you have: a URL, `Server=...;Database=...`, JDBC, or `user/password@host/service`. Azure SQL, named instances, Windows sign-in, SIDs and SYSDBA are there too, with SSL and SSH tunnels. Nothing else to install: no Oracle client and no ODBC driver. They work as the other databases do: the grid, the SQL editor with plans, the structure editor, import and export, scripts with `GO` or `/`, Text to SQL, Ask Star and masking. A change is counted and shown before it runs, and can be undone, created and dropped tables included. T-SQL and PL/SQL have readers of their own, so a `DELETE` right after a `SELECT` with no `;` between them, or inside a block, is seen for what it is. Tested on SQL Server 2022 and Oracle 26ai.
+- **Agents on SQL Server and Oracle**, through `LiteDB --mcp`. The npm package `litedb-mcp` has no driver for them, and says to use the app instead.
+- [Least privilege for agents](docs/least-privilege.md) has the accounts to make on both.
+
+### Changed
+
+- **Scripts of many writes are much faster**, both the check before you approve and the run, on all five databases. LiteDB asked the database about each statement one question at a time, more than 3,000 of them for a script of 150 `UPDATE`s. It now asks many at once and reads the tables, keys and triggers once for the whole script instead of before every statement. On Postgres, MySQL, SQL Server and Oracle someone else can change those while your script runs. LiteDB looks again before it commits, and if a table you write to has changed, it rolls the script back and runs it again, so every statement can still be undone. That needs Transaction to be on.
+- **The first screen shows each database's own icon**, on the cards to connect and in the list of saved connections, instead of the same server icon for all of them.
+
+### Fixed
+
+- **Undo of a changed key in a table of more than 5,000 rows.** After an `UPDATE` that gave a row another primary key, Undo skipped the row, though LiteDB had saved the change as one it could undo. When several columns were set together, as in `SET (id, v) = (7, 1)`, or an upsert changed the key, it put the old row back and left the new one beside it. Rows are now found under their new key, and what refers to them follows. Where LiteDB cannot work out the new key beforehand, such as a random one, it says before the change runs that it cannot be undone.
+- **Undo of a deletion in a table that refers to itself**, such as categories with a parent category, when it has more than 5,000 rows. Deleting a row takes the rows below it along, and the rows below those. LiteDB kept only some of them for Undo and did not say so. It now keeps all of them, and says before the change runs when they go deeper than it follows, which is 100 levels.
+- **Undo of a changed key that other rows refer to.** Undo could fail, and where those rows are deleted together with the one they refer to (`ON DELETE CASCADE`), it could delete them. It now puts the old key back, and those rows stay.
+- **Undo in a database with more than 10,000 columns in all.** LiteDB read only the first 10,000, and a change to a table after those was not saved for Undo, or not in a way that could be put back, without a word. It now reads all of them, up to 500,000, and says so when there are more.
+- On Postgres and MySQL, an agent that listed tables got "unknown size" for the ones in another schema or database. It now gets their row counts.
+- When a connection failed, the reason was at the end of the form, below what you could see. It is now right above the buttons.
+- Each failed Connect left another copy of the connection in the saved list. Trying again now updates the one that is there.
+
 ## [2.15.1] - 2026-12-24
 
 ### Added

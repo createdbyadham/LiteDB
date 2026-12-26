@@ -24,11 +24,17 @@
 //      MySQL's sql_mode could change the reading, the worst reading counts.
 //      Without a dialect it is made for each engine, and the worst counts;
 //      where they end statements in different places, none is trusted.
+//   6. SQL Server needs no `;` between statements, and Oracle runs whole
+//      programs in one. Both have a reader of their own (classifyTsql.ts,
+//      classifyOracle.ts), called from here.
 //
 // Kept free of browser, Tauri and network imports so the eval harness can
 // exercise it directly.
 
+import { classifyOracle } from './classifyOracle';
+import { classifyTsql } from './classifyTsql';
 import type { SqlDialect } from './schemaTypes';
+import { effectiveKind, KIND_SEVERITY, listOf, type StatementClassification, type StatementKind } from './statementKinds';
 import {
     EXECUTABLE_COMMENT,
     objectAt,
@@ -40,63 +46,7 @@ import {
     type SqlToken,
 } from './sqlTokenizer';
 
-export type StatementKind =
-    /** Returns rows, changes nothing. */
-    | 'read'
-    /** Changes rows, bounded by a predicate. */
-    | 'write'
-    /** Unbounded row change, or removal of a schema object. */
-    | 'destructive'
-    /** Creates or alters a schema object without destroying data. */
-    | 'ddl'
-    /** Changes engine or session state: transactions, SET, PRAGMA writes. */
-    | 'session'
-    /** Unrecognised. Gated as if destructive, see `effectiveKind`. */
-    | 'unknown';
-
-/**
- * Ordering used to reduce a multi-statement script to a single risk level, and
- * to compare a statement against a policy ceiling. Not a claim that DDL is
- * always safer than a write, it is the order in which the gate escalates.
- */
-export const KIND_SEVERITY: Record<StatementKind, number> = {
-    read: 0,
-    session: 1,
-    ddl: 2,
-    write: 3,
-    destructive: 4,
-    unknown: 5,
-};
-
-/**
- * What a statement is gated *as*. An unrecognised statement is treated as
- * destructive rather than waved through: the classifier not recognising
- * something is precisely when it is least safe to assume it is harmless.
- */
-export function effectiveKind(kind: StatementKind): Exclude<StatementKind, 'unknown'> {
-    return kind === 'unknown' ? 'destructive' : kind;
-}
-
-export interface StatementClassification {
-    /** The statement as written, trimmed, without its terminating semicolon. */
-    sql: string;
-    kind: StatementKind;
-    /** Leading keyword, uppercased. Empty when the statement has no keyword. */
-    verb: string;
-    /** Write target, schema-qualified as written. Null when not identifiable. */
-    table: string | null;
-    /**
-     * True for an UPDATE, DELETE or TRUNCATE with no predicate of its own,
-     * the case the spec calls out for hard interception.
-     */
-    unbounded: boolean;
-    /** The top-level WHERE predicate, verbatim. Feeds the row-count preview. */
-    predicate: string | null;
-    /** Plain-language justification, shown to the user in the approval dialog. */
-    reason: string;
-    /** The dialect it was read as, for whatever reads its tokens again. */
-    dialect?: SqlDialect;
-}
+export { effectiveKind, KIND_SEVERITY, type StatementClassification, type StatementKind } from './statementKinds';
 
 /** Verbs that can begin a statement, used to find the target of an EXPLAIN. */
 const STATEMENT_VERBS = new Set([
@@ -238,6 +188,46 @@ export function losesData(statement: StatementClassification): boolean {
     return words.includes('CASCADE') || words.slice(1, 3).some((w) => DROP_LOSES_ROWS.has(w));
 }
 
+/** Oracle commits what is open before and after any change to the schema or to permissions. */
+const ORACLE_COMMITS = new Set([
+    'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'COMMENT', 'ANALYZE', 'AUDIT', 'NOAUDIT',
+    'PURGE', 'FLASHBACK', 'ASSOCIATE', 'DISASSOCIATE',
+]);
+
+/** Changes SQL Server refuses inside a transaction, by verb and the word after it. */
+const MSSQL_ALONE = new Set([
+    'CREATE DATABASE', 'ALTER DATABASE', 'DROP DATABASE', 'CREATE FULLTEXT', 'ALTER FULLTEXT', 'DROP FULLTEXT', 'BACKUP DATABASE',
+    'BACKUP LOG', 'RESTORE DATABASE', 'RESTORE LOG',
+]);
+
+/**
+ * Why statements cannot run as all or nothing on this engine, or null when
+ * they can. A single statement always can.
+ */
+export function notAtomic(sqls: string[], dialect: SqlDialect): { statement: number; message: string } | null {
+    if (dialect === 'mysql') return mysqlNotAtomic(sqls);
+    if (sqls.length < 2 || (dialect !== 'oracle' && dialect !== 'mssql')) return null;
+    for (const [statement, sql] of sqls.entries()) {
+        const [first, second] = tokenize(sql, dialect);
+        if (first?.kind !== 'word') continue;
+        if (dialect === 'mssql') {
+            const verb = `${first.value} ${second?.value ?? ''}`;
+            if (MSSQL_ALONE.has(verb) && !(second && tokenize(sql, dialect)[2]?.value === 'SCOPED')) {
+                return { statement, message: `SQL Server runs ${verb} only outside a transaction, so these statements cannot run as all or nothing. Nothing ran. Run them one at a time, or with Transaction off.` };
+            }
+            continue;
+        }
+        // ALTER SESSION changes a setting, and commits nothing.
+        if (ORACLE_COMMITS.has(first.value) && !(first.value === 'ALTER' && second?.value === 'SESSION')) {
+            return {
+                statement,
+                message: `Oracle commits at ${first.value}, so these statements cannot run as all or nothing. Nothing ran. Run them one at a time, or with Transaction off.`,
+            };
+        }
+    }
+    return null;
+}
+
 /** MySQL commits what is open before and after these, whatever transaction they are in. */
 const MYSQL_COMMITS = new Set([
     'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'LOCK', 'UNLOCK', 'GRANT', 'REVOKE',
@@ -263,11 +253,6 @@ export function mysqlNotAtomic(sqls: string[]): { statement: number; message: st
         }
     }
     return null;
-}
-
-/** "a", "a and b", "a, b and c". */
-function listOf(items: string[]): string {
-    return items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
 /** Index of the first top-level `WHERE`, or -1. */
@@ -351,7 +336,7 @@ function sliceEnclosingGroup(sql: string, tokens: SqlToken[], index: number): st
 export function classifyStatement(sql: string, dialect?: SqlDialect): StatementClassification {
     const first = { ...classifyReading(sql, { dialect }, 0), dialect };
     if (!dialect) return worstOfEngines(sql, first);
-    if (dialect === 'sqlite' || !sql.includes('\\')) return first;
+    if ((dialect !== 'mysql' && dialect !== 'postgres') || !sql.includes('\\')) return first;
     // A backslash next to a quote means one thing or another by the server's
     // sql_mode in MySQL, and by standard_conforming_strings in Postgres. Both
     // can change under the session. The worst reading counts.
@@ -438,6 +423,10 @@ function classifyReading(sql: string, reading: Reading, recursionDepth: number):
     if (!trimmed || tokens.length === 0) {
         return { ...base, kind: 'unknown', verb: '', reason: 'empty statement' };
     }
+
+    // Neither ends its statements the way the others do, nor uses the same verbs.
+    if (dialect === 'mssql') return classifyTsql(trimmed, tokens);
+    if (dialect === 'oracle') return classifyOracle(trimmed, tokens);
 
     // MySQL runs what is inside /*! ... */, some of it only on some versions.
     if (tokens.some((t) => t.kind === 'punct' && t.value === EXECUTABLE_COMMENT)) {

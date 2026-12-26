@@ -4,7 +4,7 @@
 // and never to an engine directly. The engine-specific parts, catalog
 // queries, quoting, how a row without a key is addressed, are the abstract
 // methods; everything built on them (paging, filters, edits, import, export)
-// is written once here, so SQLite and Postgres behave the same.
+// is written once here, so every engine behaves the same.
 
 import { quoteIdent, primaryKeyColumns, escapeLike, ROW_LOCATOR } from '@/lib/types';
 import type {
@@ -19,12 +19,13 @@ import type {
     TableQuery,
 } from '@/lib/types';
 import type { SqlDialect } from '@/lib/schemaTypes';
+import { pageClause } from '@/lib/sqlDialect';
 import { classifyStatement } from '@/lib/sqlClassifier';
 import { assertWritable } from '@/lib/queryGate';
 import { UNDO_MAX_ROWS } from '@/lib/undoWrite';
 import { dbClose, dbRun, QueryError, type RunOptions, type RunResponse, type StatementResult } from './native';
-import { sqlLiteral } from './sqlLiteral';
-import { isSerializationFailure } from '../../../mcp/src/undoCapture';
+import { formatRows, sqlLiteral } from './sqlLiteral';
+import { isolationFor, isSerializationFailure, ISOLATED_TRIES } from '../../../mcp/src/undoCapture';
 import { withReturning, type PreparedWrite, type UndoCollector } from './undoCapture';
 import { columnDefinition, definitionDefault, type ForeignKeyShape, type StructureContext, type TableShape } from './structure';
 
@@ -89,6 +90,12 @@ export abstract class DbClient {
 
     protected abstract loadTables(): Promise<TableInfo[]>;
     abstract getColumns(table: string): Promise<ColumnInfo[]>;
+    /** The columns of several tables, in their order. One after the other, unless the engine reads them together. */
+    async columnsOf(tables: string[]): Promise<ColumnInfo[][]> {
+        const columns: ColumnInfo[][] = [];
+        for (const table of tables) columns.push(await this.getColumns(table));
+        return columns;
+    }
     abstract getForeignKeys(table: string): Promise<ForeignKeyInfo[]>;
     abstract getIndexes(table: string): Promise<IndexInfo[]>;
     abstract getReferencingKeys(table: string): Promise<ReferencingKey[]>;
@@ -101,7 +108,7 @@ export abstract class DbClient {
     /** WHERE condition naming one row by the address `rowLocator` returned. */
     protected abstract locatorWhere(value: unknown): string;
     /** A column read as text and matched case-insensitively against a LIKE pattern. */
-    protected abstract containsExpr(column: string, pattern: string): string;
+    protected abstract containsExpr(column: string, pattern: string, info: ColumnInfo): string;
     /** How a column is selected for display (pgvector needs a cast). */
     protected abstract selectExpr(column: ColumnInfo): string;
     /**
@@ -109,6 +116,28 @@ export abstract class DbClient {
      * or null when that value cannot be compared reliably (a blob, an object).
      * It may let a change through, never refuse an edit nobody else made.
      */
+    /**
+     * A value as SQL for this column. Where a plain literal would be read by
+     * the login's language or lose letters, the column's type says how to write it.
+     */
+    protected literal(value: unknown, _column?: ColumnInfo): string {
+        return sqlLiteral(value, this.dialect);
+    }
+    /** Whether `literal` needs the column to be right, so an insert reads the columns first. */
+    protected readonly typedLiterals: boolean = false;
+    /** One INSERT of several rows. `rows` are literals already. */
+    protected insertMany(table: string, columns: string[], rows: string[][], _info: ColumnInfo[]): string {
+        const names = columns.map((c) => quoteIdent(c, 'column', this.dialect)).join(', ');
+        return `INSERT INTO ${this.qualified(table)} (${names}) VALUES ${rows.map((row) => `(${row.join(', ')})`).join(', ')}`;
+    }
+    /** A write as it is sent, once its values are in it. */
+    protected finished(sql: string): string {
+        return sql;
+    }
+    /** An INSERT of a row that is all defaults. */
+    protected insertDefaults(table: string, _info: ColumnInfo[]): string {
+        return `INSERT INTO ${this.qualified(table)} DEFAULT VALUES`;
+    }
     protected unchangedExpr(column: ColumnInfo, value: unknown): string | null {
         // SQLite: `IS` is equality that treats two NULLs as equal.
         if (!isComparable(value)) return null;
@@ -199,7 +228,8 @@ export abstract class DbClient {
     // --- the grid ---------------------------------------------------------------
 
     private filterExpr(filter: ColumnFilter, columns: ColumnInfo[]): string | null {
-        if (!columns.some((c) => c.name === filter.column)) return null;
+        const info = columns.find((c) => c.name === filter.column);
+        if (!info) return null;
         const col = quoteIdent(filter.column, 'column', this.dialect);
         switch (filter.op) {
             case 'is null':
@@ -207,10 +237,10 @@ export abstract class DbClient {
             case 'is not null':
                 return `${col} IS NOT NULL`;
             case 'contains':
-                return this.containsExpr(col, sqlLiteral(`%${escapeLike(String(filter.value ?? ''))}%`, this.dialect));
+                return this.containsExpr(col, sqlLiteral(`%${escapeLike(String(filter.value ?? ''))}%`, this.dialect), info);
             default: {
                 if (filter.value === null) return filter.op === '!=' ? `${col} IS NOT NULL` : `${col} IS NULL`;
-                return `${col} ${filter.op} ${sqlLiteral(filter.value, this.dialect)}`;
+                return `${col} ${filter.op} ${this.literal(filter.value, info)}`;
             }
         }
     }
@@ -232,7 +262,7 @@ export abstract class DbClient {
         const search = q.search?.trim();
         if (search) {
             const pattern = sqlLiteral(`%${escapeLike(search)}%`, this.dialect);
-            conditions.push(`(${names.map((n) => this.containsExpr(quoteIdent(n, 'column', this.dialect), pattern)).join(' OR ')})`);
+            conditions.push(`(${columns.map((c) => this.containsExpr(quoteIdent(c.name, 'column', this.dialect), pattern, c)).join(' OR ')})`);
         }
         for (const filter of q.filters ?? []) {
             const expr = this.filterExpr(filter, columns);
@@ -243,7 +273,8 @@ export abstract class DbClient {
         let order = '';
         if (q.sortColumn && names.includes(q.sortColumn)) {
             const col = quoteIdent(q.sortColumn, 'column', this.dialect);
-            if (this.dialect === 'postgres') {
+            // The same order everywhere: the other engines put NULL below every value.
+            if (this.dialect === 'postgres' || this.dialect === 'oracle') {
                 order = q.sortDirection === 'desc' ? ` ORDER BY ${col} DESC NULLS LAST` : ` ORDER BY ${col} ASC NULLS FIRST`;
             } else {
                 order = ` ORDER BY ${col} ${q.sortDirection === 'desc' ? 'DESC' : 'ASC'}`;
@@ -256,7 +287,7 @@ export abstract class DbClient {
 
         const [count, page] = await Promise.all([
             this.countRows(from, where),
-            this.query(`SELECT ${select} FROM ${from}${where}${order} LIMIT ${limit} OFFSET ${offset}`),
+            this.query(`SELECT ${select} FROM ${from}${where}${order}${pageClause(limit, offset, this.dialect, order !== '')}`),
         ]);
 
         return {
@@ -294,7 +325,7 @@ export abstract class DbClient {
                 const value = row[col.name];
                 if (value === undefined) throw new Error(`The row is missing its key column ${col.name}.`);
                 const quoted = quoteIdent(col.name, 'column', this.dialect);
-                return value === null ? `${quoted} IS NULL` : `${quoted} = ${sqlLiteral(value, this.dialect)}`;
+                return value === null ? `${quoted} IS NULL` : `${quoted} = ${this.literal(value, col)}`;
             })
             .join(' AND ');
     }
@@ -306,11 +337,10 @@ export abstract class DbClient {
     async insertRow(table: string, values: RowData, undo?: UndoCollector): Promise<string> {
         this.assertTableWritable(table, `the insert into ${table}`);
         const entries = Object.entries(values).filter(([column, value]) => column !== ROW_LOCATOR && value !== undefined);
+        const info = this.typedLiterals ? await this.getColumns(table) : [];
         const sql = entries.length === 0
-            ? `INSERT INTO ${this.qualified(table)} DEFAULT VALUES`
-            : `INSERT INTO ${this.qualified(table)} (${entries.map(([c]) => quoteIdent(c, 'column', this.dialect)).join(', ')}) VALUES (${entries
-                  .map(([, v]) => sqlLiteral(v, this.dialect))
-                  .join(', ')})`;
+            ? this.insertDefaults(table, info)
+            : this.finished(this.insertMany(table, entries.map(([c]) => c), [entries.map(([c, v]) => this.literal(v, info.find((i) => i.name === c)))], info));
         const prepared = await undo?.prepare(sql, { returning: true, around: true });
         const response = await this.runPictured([prepared?.sql ?? sql], prepared);
         if (response.errors.length > 0) throw new QueryError(response.errors[0]);
@@ -330,18 +360,18 @@ export abstract class DbClient {
             ([column, value]) => column !== ROW_LOCATOR && value !== oldRow[column],
         );
         if (changed.length === 0) return null;
-        const set = changed.map(([column, value]) => `${quoteIdent(column, 'column', this.dialect)} = ${sqlLiteral(value, this.dialect)}`).join(', ');
+        const columns = await this.getColumns(table);
+        const set = changed.map(([column, value]) => `${quoteIdent(column, 'column', this.dialect)} = ${this.literal(value, columns.find((c) => c.name === column))}`).join(', ');
         const where = this.keyWhere(keyColumns, oldRow);
         // Each edited cell must still hold what it held when the grid read it,
         // so saving never overwrites a value someone else wrote meanwhile.
-        const columns = await this.getColumns(table);
         const unchanged = changed
             .map(([name]) => {
                 const column = columns.find((c) => c.name === name);
                 return column ? this.unchangedExpr(column, oldRow[name]) : null;
             })
             .filter((condition): condition is string => condition !== null);
-        const sql = `UPDATE ${this.qualified(table)} SET ${set} WHERE ${[where, ...unchanged].join(' AND ')}`;
+        const sql = this.finished(`UPDATE ${this.qualified(table)} SET ${set} WHERE ${[where, ...unchanged].join(' AND ')}`);
         const prepared = await undo?.prepare(sql, { around: true });
         const response = await this.runRowWrites([sql], 1, prepared);
         const affected = response.results[response.results.length - 1]?.rowsAffected ?? 0;
@@ -374,7 +404,7 @@ export abstract class DbClient {
 
     /**
      * Grid writes that name rows with `keyWhere`. `expected` is how many rows
-     * the user meant to change. Both engines roll the transaction back when
+     * the user meant to change. Every engine rolls the transaction back when
      * more than that would change, so one address shared by every partition,
      * or a key that is not unique, cannot rewrite the rest.
      */
@@ -392,11 +422,12 @@ export abstract class DbClient {
     private async runPictured(statements: string[], prepared?: PreparedWrite, options: RunOptions = {}): Promise<RunResponse> {
         const around = prepared?.around;
         if (!around) return this.run(statements, { ...options, transaction: true });
-        const { queries, isolation, pictures } = around;
-        const first = isolation.length + queries.length;
+        const { queries, dialect, pictures } = around;
         for (let attempt = 0; ; attempt++) {
+            const isolation = isolationFor(dialect, attempt);
+            const first = isolation.length + queries.length;
             const response = await this.run([...isolation, ...queries, ...statements, ...queries], { ...options, transaction: true, maxRows: UNDO_MAX_ROWS * 2 });
-            if (attempt < 4 && response.errors.some((e) => isSerializationFailure(e.message))) continue;
+            if (attempt < ISOLATED_TRIES && response.errors.some((e) => isSerializationFailure(e.message))) continue;
             const rows = (from: number) => queries.map((_, i) => response.results.filter((r) => r.statement === from + i).pop()?.rows ?? []);
             const own = (n: number) => Math.min(Math.max(n - first, 0), statements.length - 1);
             if (response.errors.length === 0) await pictures(rows(isolation.length), rows(first + statements.length));
@@ -421,14 +452,15 @@ export abstract class DbClient {
     ): Promise<{ inserted: number; statements: number }> {
         this.assertTableWritable(table, `the import into ${table}`);
         if (rows.length === 0) return { inserted: 0, statements: 0 };
-        const head = `INSERT INTO ${this.qualified(table)} (${columns.map((c) => quoteIdent(c, 'column', this.dialect)).join(', ')}) VALUES `;
+        const info = this.typedLiterals ? await this.getColumns(table) : [];
+        const types = columns.map((c) => info.find((i) => i.name === c));
         let statements: string[] = [];
         for (let i = 0; i < rows.length; i += IMPORT_CHUNK_ROWS) {
             const chunk = rows.slice(i, i + IMPORT_CHUNK_ROWS);
-            statements.push(head + chunk.map((row) => `(${row.map((v) => sqlLiteral(v, this.dialect)).join(', ')})`).join(', '));
+            statements.push(this.finished(this.insertMany(table, columns, chunk.map((row) => row.map((v, at) => this.literal(v, types[at]))), info)));
         }
-        // One record for the whole import, saved under its audit entry: SQLite
-        // and MySQL read the rows back, Postgres keeps what the chunks return.
+        // One record for the whole import, saved under its audit entry: Postgres
+        // keeps what the chunks return, the others read the rows back.
         let prepared = null;
         if (undo) {
             if (this.dialect !== 'sqlite' && rows.length > UNDO_MAX_ROWS) {
@@ -514,8 +546,8 @@ export abstract class DbClient {
             shape: {
                 name: this.bareName(table),
                 columns: columns.map((c) => {
-                    let value = (this.dialect === 'postgres' ? null : written(c.name)) ?? c.defaultValue ?? '';
-                    if (this.dialect === 'mysql' && /^null$/i.test(value)) value = '';
+                    let value = (this.dialect === 'sqlite' || this.dialect === 'mysql' ? written(c.name) : null) ?? c.defaultValue ?? '';
+                    if (this.dialect !== 'sqlite' && this.dialect !== 'postgres' && /^null\s*$/i.test(value)) value = '';
                     return {
                         name: c.name,
                         type: c.type,
@@ -547,7 +579,7 @@ export abstract class DbClient {
             const prepared = await undo?.prepare(statements, { around: true });
             const response = prepared?.around
                 ? await this.runPictured(statements, prepared)
-                : await this.run(statements, { transaction: this.dialect !== 'mysql' });
+                : await this.run(statements, { transaction: this.dialect !== 'mysql' && this.dialect !== 'oracle' });
             if (response.errors.length > 0) {
                 prepared?.dropped();
                 throw new QueryError(response.errors[0]);
@@ -569,5 +601,25 @@ export abstract class DbClient {
             { fullBlobs: true },
         );
         return { columns: columns.map((c) => c.name), rows: rowsToObjects(result) };
+    }
+
+    /** Rows as INSERT statements that can be run again, here or in another tool. */
+    async insertScript(table: string, columns: string[], rows: RowData[]): Promise<string> {
+        const quoted = (names: string[]) => names.map((c) => quoteIdent(c, 'column', this.dialect));
+        const target = this.qualified(table);
+        if (!this.typedLiterals) {
+            return formatRows(columns, rows.map((row) => columns.map((c) => row[c])), 'insert', { dialect: this.dialect, table: target, quotedColumns: quoted(columns) });
+        }
+        const info = new Map((await this.getColumns(table)).map((c) => [c.name, c]));
+        // The table works these out itself, and refuses a value for them.
+        const given = columns.filter((c) => !info.get(c)?.computed);
+        const into = `INSERT INTO ${target} (${quoted(given).join(', ')})`;
+        const lines = rows.map((row) => `${this.finished(`${into} VALUES (${given.map((c) => this.literal(row[c], info.get(c))).join(', ')})`)};`);
+        return this.withOwnNumbers(table, given, [...info.values()], lines).join('\n');
+    }
+
+    /** Statements that insert `columns`, with what the engine needs around them to accept values for a column that counts by itself. */
+    protected withOwnNumbers(_table: string, _columns: string[], _info: ColumnInfo[], statements: string[]): string[] {
+        return statements;
     }
 }

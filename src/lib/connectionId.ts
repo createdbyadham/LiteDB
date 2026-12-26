@@ -17,6 +17,25 @@ export function mysqlConnectionId(host: string, port: number | string, database:
     return `mysql:${host.trim().toLowerCase()}:${port}/${database.trim()}`;
 }
 
+/**
+ * Identity for a SQL Server database, by the same rule. A named instance is
+ * found by its name, whatever port it has today, so the port stays out.
+ */
+export function mssqlConnectionId(host: string, port: number | string, database: string, instance?: string): string {
+    const server = host.trim().toLowerCase();
+    const named = instance?.trim().toLowerCase();
+    return `mssql:${named ? `${server}\\${named}` : `${server}:${port}`}/${database.trim()}`;
+}
+
+/**
+ * Identity for an Oracle database. The one engine whose username belongs in
+ * it: a user there is a schema, as a database is in MySQL, and two of them on
+ * one service hold different tables.
+ */
+export function oracleConnectionId(host: string, port: number | string, service: string, username: string): string {
+    return `oracle:${host.trim().toLowerCase()}:${port}/${service.trim().toLowerCase()}/${username.trim().toLowerCase()}`;
+}
+
 /** Identity for a loaded SQLite file. In-memory databases share one key. */
 export function sqliteConnectionId(filePath?: string | null): string {
     return filePath ? `sqlite:${filePath}` : 'sqlite:in-memory';

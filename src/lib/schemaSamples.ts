@@ -14,6 +14,7 @@
 // eval harness both depend on it, and must apply identical rules.
 
 import type { ColumnSchema, DatabaseSchema, SqlDialect } from './schemaTypes';
+import { countUpTo, firstRows, quoteName } from './sqlDialect';
 
 export const SAMPLE_LIMITS = {
     /** Above this many distinct values a column is not an enumeration. */
@@ -45,6 +46,9 @@ const FREE_TEXT_NAME =
 /** ISO dates and timestamps, which SQLite stores in TEXT columns. */
 const DATE_LIKE = /^\d{4}-\d{2}-\d{2}([T ]|$)/;
 
+/** Long text these two will not compare, so there is no asking for its distinct values. */
+const NOT_COMPARED: Partial<Record<SqlDialect, RegExp>> = { mssql: /^n?text$/i, oracle: /^(n?clob|long)$/i };
+
 /** `keyColumns`: how many columns the table's primary key has. Alone a key never repeats; one of several, such as the domain of a table of codes, does. */
 export function isSampleCandidate(column: ColumnSchema, keyColumns = 1): boolean {
     if (column.isPrimaryKey && keyColumns < 2) return false;
@@ -60,6 +64,7 @@ export function isSampleCandidate(column: ColumnSchema, keyColumns = 1): boolean
  */
 export function buildRowProbeQuery(table: string, dialect: SqlDialect): string | null {
     if (!IDENT_RE.test(table)) return null;
+    if (dialect === 'mssql' || dialect === 'oracle') return countUpTo(quoteName(table, dialect), ROW_PROBE_LIMIT, dialect);
     const q = dialect === 'postgres' ? '"' : '`';
     return `SELECT COUNT(*) FROM (SELECT 1 FROM ${q}${table}${q} LIMIT ${ROW_PROBE_LIMIT}) sub`;
 }
@@ -76,6 +81,10 @@ export function buildDistinctQuery(
     dialect: SqlDialect,
 ): string | null {
     if (!IDENT_RE.test(table) || !IDENT_RE.test(column)) return null;
+    if (dialect === 'mssql' || dialect === 'oracle') {
+        const name = quoteName(column, dialect);
+        return firstRows({ distinct: true, columns: name, from: `FROM ${quoteName(table, dialect)} WHERE ${name} IS NOT NULL` }, SAMPLE_LIMITS.maxDistinct + 1, dialect);
+    }
     const q = dialect === 'postgres' ? '"' : '`';
     // One more than the cap, so "hit the limit" distinguishes a genuine
     // enumeration from a high-cardinality column without a COUNT scan.
@@ -162,7 +171,7 @@ export async function attachSampleValues(
                 table.columns.map(async (column) => {
                     if (!isSampleCandidate(column)) return column;
 
-                    const sql = buildDistinctQuery(table.name, column.name, schema.dialect);
+                    const sql = NOT_COMPARED[schema.dialect]?.test(column.type) ? null : buildDistinctQuery(table.name, column.name, schema.dialect);
                     if (!sql) return column;
 
                     try {

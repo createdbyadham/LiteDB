@@ -22,6 +22,7 @@ import { acknowledgeYolo, hasAcknowledgedYolo } from '@/lib/queryGate';
 import type { SafetyPolicy } from '@/lib/sqlPolicy';
 import type { OpenConnection } from '@/lib/db/connections';
 import { dataFileKind } from '@/lib/db/dataFiles';
+import { serverTitle } from '@/lib/db/serverUrls';
 import { cn } from '@/lib/utils';
 
 /**
@@ -66,8 +67,8 @@ interface StatusBarProps {
 function engineLabel(conn: OpenConnection): string {
   if (conn.dataFile) return `${dataFileKind(conn.detail) ?? 'File'}, read-only copy`;
   const version = conn.info.serverVersion.split(' ')[0];
-  const name = conn.dialect === 'postgres' ? 'PostgreSQL' : conn.dialect === 'mysql' ? (conn.info.engine === 'mariadb' ? 'MariaDB' : 'MySQL') : 'SQLite';
-  return version ? `${name} ${version}` : name;
+  if (conn.dialect !== 'sqlite') return serverTitle(conn.dialect, conn.info);
+  return version ? `SQLite ${version}` : 'SQLite';
 }
 
 const StatusBar = ({ conn, tableCount = 0, onSaveCopy }: StatusBarProps) => {

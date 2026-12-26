@@ -16,7 +16,9 @@
 // Kept free of browser, Tauri and network imports so the eval harness can
 // exercise it directly.
 
+import { oracleStatements } from './plsql';
 import type { SqlDialect } from './schemaTypes';
+import { tsqlStatements } from './tsql';
 
 /**
  * How to read the text. The engines disagree on where a comment or a string
@@ -61,7 +63,8 @@ export type TokenKind =
     /** A quoted identifier: "col", `col`, [col]. Never matched as a keyword. */
     | 'ident'
     /**
-     * A string literal, including Postgres dollar-quoted bodies. Also a
+     * A string literal, including Postgres dollar-quoted bodies and Oracle's
+     * q'[...]'. SQL Server's N'...' is the word N and a string. Also a
      * SQLite parameter, $name, :name, @name or #name, which stands for one.
      */
     | 'string'
@@ -95,6 +98,30 @@ const DIGIT = /[0-9]/;
 const SPACE = /[ \t\n\v\f\r]/;
 /** SQLite skips a byte order mark as space, and refuses a vertical tab. */
 const SQLITE_SPACE = /[ \t\n\f\r\uFEFF]/;
+/**
+ * What SQL Server takes for a space, found by trying every character on a
+ * 2022 server: control characters, the no-break space and Unicode's others.
+ * Read as part of a name, one would hide the word after it: `a\u00A0DROP`.
+ */
+const isMssqlSpace = (ch: string): boolean => {
+    const code = ch.charCodeAt(0);
+    return code <= 0x20 || (code >= 0x80 && /[\u0085\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]/.test(ch));
+};
+/** The same for Oracle 23, which knows only one past ASCII. */
+const ORACLE_SPACE = /[ \t\n\v\f\r\u3000]/;
+/** A currency sign, which in SQL Server starts a number: `\u20AC5DROP` is 5 euros, then DROP. */
+const MSSQL_MONEY = /[$\u00a2-\u00a5\u09f2\u09f3\u0e3f\u17db\u20a0-\u20b1\ufdfc\ufe69\uff04\uffe0\uffe1\uffe5\uffe6]/;
+/** SQL Server names may hold @, # and $, and start with the first two: @total, #temp, @@ROWCOUNT. */
+const MSSQL_WORD_START = /[A-Za-z_@#\u0080-\uffff]/;
+const MSSQL_WORD_CHAR = /[A-Za-z0-9_@#$\u0080-\uffff]/;
+const ORACLE_WORD_START = /[A-Za-z\u0080-\uffff]/;
+const ORACLE_WORD_CHAR = /[A-Za-z0-9_$#\u0080-\uffff]/;
+/** Numbers may run straight into the word after them: `1UPDATE`, `0x1FUPDATE` and `1eEXEC` are two tokens each. Sticky. */
+const MSSQL_NUMBER = /0[xX][0-9A-Fa-f]*|\d+(?:\.\d*)?(?:[eE](?:[+-]?\d+)?)?/y;
+/** `1..10` in PL/SQL is a range, and 1.5f and 2d are floats. */
+const ORACLE_NUMBER = /\d+(?:\.(?!\.)\d*)?(?:[eE][+-]?\d+)?(?:[fFdD](?![A-Za-z0-9_$#]))?/y;
+/** Oracle's q'[ ... ]': any character may open it, and a bracket is closed by its partner. */
+const ORACLE_Q_CLOSERS: Record<string, string> = { '[': ']', '{': '}', '(': ')', '<': '>' };
 /** What ends a SQLite parameter's (...): space as its isspace() has it. */
 const SQLITE_PARAMETER_STOP = /[ \t\n\v\f\r)]/;
 /** A Postgres $tag$: letters, past ASCII too, digits after the first, and _. Sticky, set lastIndex. */
@@ -114,10 +141,14 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
     const reading: Reading = typeof how === 'string' ? { dialect: how } : how;
     const mysql = reading.dialect === 'mysql';
     const postgres = reading.dialect === 'postgres';
-    const sqlite = !mysql && !postgres;
+    const mssql = reading.dialect === 'mssql';
+    const oracle = reading.dialect === 'oracle';
+    const sqlite = !mysql && !postgres && !mssql && !oracle;
     const escapes = reading.backslash ?? 'both';
-    const wordStart = mysql ? MYSQL_WORD_START : WORD_START;
-    const space = sqlite ? SQLITE_SPACE : SPACE;
+    const wordStart = mysql ? MYSQL_WORD_START : mssql ? MSSQL_WORD_START : oracle ? ORACLE_WORD_START : WORD_START;
+    const wordChar = mssql ? MSSQL_WORD_CHAR : oracle ? ORACLE_WORD_CHAR : WORD_CHAR;
+    const spaces = sqlite ? SQLITE_SPACE : oracle ? ORACLE_SPACE : SPACE;
+    const isSpace = mssql ? isMssqlSpace : (ch: string) => spaces.test(ch);
     const tokens: SqlToken[] = [];
     const n = sql.length;
     let i = 0;
@@ -126,16 +157,16 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
     while (i < n) {
         const ch = sql[i];
 
-        if (space.test(ch)) {
+        if (isSpace(ch)) {
             i++;
             continue;
         }
 
         // -- line comment. MySQL wants a space or control character after it,
-        // DEL included: `5 --1` there is 5 minus -1. Postgres ends one at a
-        // carriage return too, the others at a line feed alone.
+        // DEL included: `5 --1` there is 5 minus -1. Postgres and SQL Server
+        // end one at a carriage return too, the others at a line feed alone.
         if (ch === '-' && sql[i + 1] === '-' && (!mysql || i + 2 >= n || sql.charCodeAt(i + 2) <= 32 || sql.charCodeAt(i + 2) === 127)) {
-            while (i < n && sql[i] !== '\n' && !(postgres && sql[i] === '\r')) i++;
+            while (i < n && sql[i] !== '\n' && !((postgres || mssql) && sql[i] === '\r')) i++;
             continue;
         }
 
@@ -145,11 +176,11 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
             continue;
         }
 
-        // /* block comment */. Nested in Postgres only: ending one early can
+        // /* block comment */. Nested in Postgres and SQL Server: ending one early can
         // leave an apostrophe that swallows the statements after it.
         if (ch === '/' && sql[i + 1] === '*') {
             const start = i;
-            if (postgres) {
+            if (postgres || mssql) {
                 let open = 1;
                 i += 2;
                 while (i < n && open > 0) {
@@ -202,6 +233,19 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
             }
         }
 
+        // Oracle's q'[it's]' and nq'...': no quote inside needs doubling.
+        if (oracle && /[qQnN]/.test(ch)) {
+            const quote = /[nN]/.test(ch) && /[qQ]/.test(sql[i + 1] ?? '') ? i + 2 : /[qQ]/.test(ch) ? i + 1 : -1;
+            const opener = sql[quote + 1];
+            if (quote > 0 && sql[quote] === "'" && opener !== undefined && !/[ \t\r\n]/.test(opener)) {
+                const close = sql.indexOf(`${ORACLE_Q_CLOSERS[opener] ?? opener}'`, quote + 2);
+                const end = close === -1 ? n : close + 2;
+                tokens.push({ value: sql.slice(i, end), kind: 'string', depth, start: i, end, ...(close === -1 ? { unterminated: true } : {}) });
+                i = end;
+                continue;
+            }
+        }
+
         // 'string literal', with '' as the escape. A backslash escapes too in
         // MySQL, whose "double quotes" are strings as well, and in a Postgres
         // E'string', or any Postgres string read as with
@@ -247,15 +291,16 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
 
         // Quoted identifier. Emitted as `ident`, never `word`, so a column
         // named "delete" cannot be mistaken for the statement verb.
-        // [name] is SQLite's alone; elsewhere a bracket indexes an array, or is an error.
-        const closer = ch === '[' && (mysql || postgres) ? undefined : IDENT_QUOTES[ch];
-        if (closer && !(postgres && ch === '`')) {
+        // [name] is SQLite's and SQL Server's; elsewhere a bracket indexes an array, or is an error.
+        // SQL Server reads "name" as a string while QUOTED_IDENTIFIER is off, which ends in the same place.
+        const closer = ch === '[' && !sqlite && !mssql ? undefined : IDENT_QUOTES[ch];
+        if (closer && !(ch === '`' && !sqlite && !mysql)) {
             const start = i;
             i++;
             let inner = '';
             while (i < n) {
                 if (sql[i] === closer) {
-                    if (closer !== ']' && sql[i + 1] === closer) {
+                    if ((closer !== ']' || mssql) && sql[i + 1] === closer) {
                         inner += closer;
                         i += 2;
                         continue;
@@ -288,6 +333,13 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
 
         if (DIGIT.test(ch)) {
             const start = i;
+            if (mssql || oracle) {
+                const number = mssql ? MSSQL_NUMBER : ORACLE_NUMBER;
+                number.lastIndex = i;
+                i += number.exec(sql)?.[0].length ?? 1;
+                tokens.push({ value: sql.slice(start, i), kind: 'number', depth, start, end: i });
+                continue;
+            }
             while (i < n && /[0-9.eE+-]/.test(sql[i])) {
                 // Only consume a sign when it is part of an exponent.
                 if ((sql[i] === '+' || sql[i] === '-') && !/[eE]/.test(sql[i - 1])) break;
@@ -297,9 +349,12 @@ export function tokenize(sql: string, how: SqlDialect | Reading = {}): SqlToken[
             continue;
         }
 
-        if (wordStart.test(ch)) {
+        // $action and $identity are words in SQL Server; $5 is money.
+        const word = mssql && MSSQL_MONEY.test(ch) ? /^\$[A-Za-z_]/.test(sql.slice(i, i + 2)) : wordStart.test(ch);
+        if (word) {
             const start = i;
-            while (i < n && WORD_CHAR.test(sql[i])) i++;
+            i++;
+            while (i < n && wordChar.test(sql[i]) && !(mssql && isMssqlSpace(sql[i]))) i++;
             tokens.push({
                 value: sql.slice(start, i).toUpperCase(),
                 kind: 'word',
@@ -616,11 +671,24 @@ function bodyReader(tokens: SqlToken[], at: number, dialect?: SqlDialect): BodyR
  * A trigger, stored routine or event whose body holds statements stays one
  * statement, semicolons and all. Cut at the first, it reached the engine as
  * an unfinished CREATE, followed by its body's statements run on their own.
+ *
+ * For SQL Server and Oracle see tsql.ts and plsql.ts. Oracle's PL/SQL needs
+ * its last `;`, and SQL Server's MERGE too; the drivers put it back
+ * (src-tauri/src/db/mssql.rs, oracle.rs), so here none is ever included.
  */
 export function splitStatements(script: string, how: SqlDialect | Reading = {}): SplitStatement[] {
     const tokens = tokenize(script, how);
     const dialect = typeof how === 'string' ? how : how.dialect;
     const statements: SplitStatement[] = [];
+    // These two end statements by rules of their own: SQL Server needs no `;`
+    // and has GO, and Oracle's blocks are full of `;` and end at a / line.
+    if (dialect === 'mssql' || dialect === 'oracle') {
+        for (const { from, to } of dialect === 'mssql' ? tsqlStatements(script, tokens) : oracleStatements(script, tokens)) {
+            const start = tokens[from].start;
+            statements.push({ sql: script.slice(start, tokens[to - 1].end), start, tokens: tokens.slice(from, to) });
+        }
+        return statements;
+    }
 
     let current: SqlToken[] = [];
     let body: BodyReader | null = null;
@@ -648,4 +716,10 @@ export function splitStatements(script: string, how: SqlDialect | Reading = {}):
     flush(script.length);
 
     return statements;
+}
+
+/** Whether nothing in the text is left open: no string, comment or bracket would take in what is written after it. */
+export function closesItself(sql: string, dialect: SqlDialect): boolean {
+    const last = tokenize(`${sql}\n;`, dialect).pop();
+    return last?.value === ';' && last.depth === 0;
 }

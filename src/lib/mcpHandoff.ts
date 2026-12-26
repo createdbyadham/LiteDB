@@ -20,6 +20,7 @@
 
 import { COLUMN_CHOICES, masksAnything, type ColumnChoice, type Masking } from './privacy/columns';
 import type { SqlDialect } from './schemaTypes';
+import { DIALECT_NAMES } from './sqlDialect';
 import type { SafetyPolicy } from './sqlPolicy';
 
 export const HANDOFF_VERSION = 1 as const;
@@ -112,6 +113,14 @@ export const MYSQL_NOT_HANDED_OFF_MESSAGE =
     'LiteDB has a MySQL or MariaDB connection open, which LiteDB 2.10 and older do not pass to litedb-mcp. ' +
     'Update LiteDB, or set the MCP command to LiteDB --mcp (Settings → Agents copies it), ' +
     'or give litedb-mcp LITEDB_DATABASE_URL=mysql://… of its own.';
+
+/** litedb-mcp has no driver for SQL Server or Oracle: the app runs the tools itself. */
+export function appOnlyMessage(dialect: 'mssql' | 'oracle'): string {
+    return (
+        `litedb-mcp cannot connect to ${DIALECT_NAMES[dialect]}, only the app can. ` +
+        'Open the database in LiteDB and set the MCP command to LiteDB --mcp (Settings → Agents copies it).'
+    );
+}
 
 export class HandoffError extends Error {
     constructor(message: string) {
@@ -214,6 +223,7 @@ export function parseHandoff(contents: string): McpHandoff {
     }
     const raw = parsed as Record<string, unknown>;
     const dialect = raw.dialect;
+    if (dialect === 'mssql' || dialect === 'oracle') throw new HandoffError(appOnlyMessage(dialect));
     if (dialect !== 'sqlite' && dialect !== 'postgres' && dialect !== 'mysql') {
         throw new HandoffError('The LiteDB handoff file has no dialect. Reconnect in the app.');
     }

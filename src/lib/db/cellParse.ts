@@ -28,9 +28,9 @@ export function typeWords(type: string): string {
 // Whole names only. A Postgres enum can be called maintenance_status or
 // sprint, and neither is an integer for the "int" in it.
 const INTEGER = /\b((u|tiny|small|medium|big|long|huge)*int(eger)?\d*|(small|big)?serial\d*)\b/;
-const NUMBER = /\b(real|float\d*|floating|double|numeric|decimal\d*|(small)?money)\b/;
+const NUMBER = /\b(real|float\d*|floating|double|numeric|decimal\d*|(small)?money)\b|^(number|binary_(float|double))\b/;
 
-/** What a column's declared type expects, roughly. Postgres and SQLite spellings both. */
+/** What a column's declared type expects, roughly, in the spelling of any engine. */
 export function typeFamily(type: string): 'integer' | 'number' | 'boolean' | 'json' | 'text' {
     const t = typeWords(type).trim();
     // Postgres arrays and ranges are typed as their text: {1,2} or [1,5).

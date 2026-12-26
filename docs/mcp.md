@@ -24,8 +24,8 @@ exactly what isn't true over MCP.
 Without the app (in CI, or on a machine that has never run LiteDB), the same
 tools ship as [`litedb-mcp`](../mcp/README.md) on npm (Node 22.5+): set
 `LITEDB_SQLITE_PATH` or `LITEDB_DATABASE_URL`. Run alongside the app, it
-follows the window, for SQLite, Postgres and MySQL, through
-`mcp-handoff.json`. For Postgres and MySQL that needs **Let litedb-mcp sign
+follows the window, for SQLite, Postgres and MySQL (not SQL Server and Oracle,
+which only `LiteDB --mcp` serves), through `mcp-handoff.json`. For Postgres and MySQL that needs **Let litedb-mcp sign
 in to Postgres and MySQL** in Settings → Agents, which puts the password in
 that file in plaintext while you are connected;
 [Connect an agent](connect-an-agent.md) says where that file is and when it
@@ -60,7 +60,10 @@ Underneath the classifier, the engine enforces the same boundary on its own:
 SQLite opened read-only, Postgres reads inside a `BEGIN READ ONLY` that is
 always rolled back, and MySQL the same with the session read-only too, since it
 commits DDL outside any transaction. MySQL's read-only does not cover files the
-server writes, so `SELECT ... INTO` is held by the classifier. A statement that beats the parser still meets
+server writes, so `SELECT ... INTO` is held by the classifier. Oracle reads in a
+read-only transaction. SQL Server has none, so there the app's driver checks
+again, apart from the classifier, that a statement is a plain `SELECT`, and rolls
+its transaction back whatever it did. A statement that beats the parser still meets
 `cannot execute UPDATE in a read-only transaction`. Below all of it, the
 database checks every statement, writes included, against the account it runs
 as: [Least privilege for agents](least-privilege.md).

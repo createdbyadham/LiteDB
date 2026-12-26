@@ -13,7 +13,8 @@ through the app's tunnel while LiteDB has it open.
 
 While a Postgres or MySQL connection is on screen, the app also writes that
 connection to `mcp-handoff.json`, so the standalone package `litedb-mcp` can
-follow it. The password is left out unless you turn on **Let litedb-mcp sign
+follow it. SQL Server and Oracle are only for `LiteDB --mcp`: that package has no
+driver for them, and says so. The password is left out unless you turn on **Let litedb-mcp sign
 in to Postgres and MySQL** in Settings → Agents; then it is written in
 plaintext. A connection through SSH is written as the tunnel's local end, so
 that package uses the app's tunnel while it is open.

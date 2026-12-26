@@ -23,15 +23,16 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { FilePlus2, FileSpreadsheet, FolderOpen, HardDrive, Loader2, MoreHorizontal, Plug, Plus, Search, Server, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
+import { FileSpreadsheet, FolderOpen, Loader2, MoreHorizontal, Plug, Plus, Search, ShieldAlert, ShoppingBag, Upload } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
+import { DatabaseIcon } from '@/components/DatabaseIcon';
 import icon from '/titlebaricon2.png';
 import { tauriService } from '@/lib/tauri';
-import { pgSslHint, pgSupabaseDirectHint } from '@/lib/pgSslHint';
-import { formatMySqlUrl, formatPostgresUrl, looksLikeMySqlUrl, looksLikePostgresUrl } from '@/lib/db/pgUrl';
-import { inTauri, type PgConnectConfig } from '@/lib/db/native';
-import { activateConnection, openMySql, openPostgres, openSqliteFile, useConnections } from '@/lib/db/connections';
+import { connectHint } from '@/lib/pgSslHint';
+import { formatServerUrl, parseServerUrl, SERVERS, type ServerEngine } from '@/lib/db/serverUrls';
+import { inTauri } from '@/lib/db/native';
+import { activateConnection, openServer, openSqliteFile, useConnections, type ServerConfig } from '@/lib/db/connections';
 import { isDataFile } from '@/lib/db/dataFiles';
 import {
   colorSwatch,
@@ -47,7 +48,7 @@ import {
 import { takePendingCommand, useAppCommand } from '@/lib/commands';
 import { openSampleDatabase, sampleFirstTable } from '@/lib/sampleDatabase';
 import { restartTour } from '@/lib/sampleTour';
-import { ConnectionDialog, type ServerEngine } from './ConnectionDialog';
+import { ConnectionDialog } from './ConnectionDialog';
 import { SampleCard } from './SampleCard';
 
 function relativeTime(iso: string | null): string {
@@ -59,6 +60,13 @@ function relativeTime(iso: string | null): string {
   if (seconds < 86400 * 30) return `${Math.floor(seconds / 86400)} d ago`;
   return new Date(iso).toLocaleDateString();
 }
+
+const SERVER_CARDS: { engine: ServerEngine; note: string }[] = [
+  { engine: 'postgres', note: 'or paste a postgres:// URL' },
+  { engine: 'mysql', note: 'or MariaDB, or paste a mysql:// URL' },
+  { engine: 'mssql', note: 'or Azure SQL, or paste a connection string' },
+  { engine: 'oracle', note: 'or paste user/password@//host/service' },
+];
 
 interface PasswordPrompt {
   entry: SavedConnection;
@@ -105,17 +113,21 @@ const ConnectionsView = () => {
     [navigate],
   );
 
-  const connectPostgres = useCallback(
+  const connectServer = useCallback(
     async (entry: SavedConnection, password: string | null, sshSecret: string | null) => {
-      const mysql = entry.kind === 'mysql';
-      const config: PgConnectConfig = {
+      if (entry.kind === 'sqlite') return;
+      const engine = entry.kind;
+      const config: ServerConfig = {
         host: entry.host!,
-        port: entry.port ?? (mysql ? 3306 : 5432),
+        port: entry.port ?? SERVERS[engine].port,
         database: entry.database ?? '',
         username: entry.username ?? '',
         password: password ?? '',
         sslMode: entry.sslMode ?? 'disable',
         sslRootCert: entry.sslRootCert,
+        instance: entry.instance,
+        sid: entry.sid,
+        role: entry.role,
         ssh: entry.ssh?.host
           ? {
               host: entry.ssh.host,
@@ -130,7 +142,7 @@ const ConnectionsView = () => {
       };
       setConnecting(entry.id);
       try {
-        const conn = await (mysql ? openMySql : openPostgres)(config, {
+        const conn = await openServer(engine, config, {
           profileId: entry.id,
           name: entry.name,
           color: entry.color,
@@ -140,9 +152,7 @@ const ConnectionsView = () => {
         navigate('/database');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const hint = mysql
-          ? null
-          : (pgSslHint(message, (entry.sslMode ?? 'disable') !== 'disable') ?? pgSupabaseDirectHint(entry.host ?? '', message));
+        const hint = connectHint(engine, message, { host: entry.host ?? '', sslMode: entry.sslMode ?? 'disable' });
         toast({
           title: `Could not connect to ${entry.name}`,
           description: hint ? `${hint} (${message})` : message,
@@ -170,23 +180,23 @@ const ConnectionsView = () => {
       const password = entry.hasPassword ? await loadPassword(entry.id) : null;
       const sshNeedsSecret = !!entry.ssh?.host && entry.ssh.auth === 'password';
       const sshSecret = entry.ssh?.host && entry.ssh.auth !== 'agent' && entry.hasSshSecret ? await loadSshSecret(entry.id) : null;
-      const needsPassword = !entry.hasPassword || password === null;
+      // Signing in as the Windows account takes no password.
+      const needsPassword = (!entry.hasPassword || password === null) && !!entry.username;
       const needsSsh = sshNeedsSecret && sshSecret === null;
       if (needsPassword || needsSsh) {
         setPrompt({ entry, needsPassword, needsSsh });
         return;
       }
-      await connectPostgres(entry, password, sshSecret);
+      await connectServer(entry, password, sshSecret);
     },
-    [open, openFile, connectPostgres, navigate],
+    [open, openFile, connectServer, navigate],
   );
 
   // A command sent from the palette before this view was on screen.
   useEffect(() => {
     const pending = takePendingCommand();
     if (!pending) return;
-    if (pending.type === 'newPostgres') setDialog({ initial: null, url: null });
-    if (pending.type === 'newMySql') setDialog({ initial: null, url: null, engine: 'mysql' });
+    if (pending.type === 'newServer') setDialog({ initial: null, url: null, engine: pending.engine });
     if (pending.type === 'connectSaved') {
       const entry = listSavedConnections().find((c) => c.id === pending.id);
       if (entry) void connectSaved(entry);
@@ -200,8 +210,7 @@ const ConnectionsView = () => {
   };
 
   useAppCommand((command) => {
-    if (command.type === 'newPostgres') setDialog({ initial: null, url: null });
-    if (command.type === 'newMySql') setDialog({ initial: null, url: null, engine: 'mysql' });
+    if (command.type === 'newServer') setDialog({ initial: null, url: null, engine: command.engine });
     // The title bar's + while this screen is up: there is nowhere to navigate to.
     if (command.type === 'openFile') void browse();
     if (command.type === 'connectSaved') {
@@ -236,14 +245,14 @@ const ConnectionsView = () => {
     };
   }, [openFile]);
 
-  // Paste a postgres:// or mysql:// URL anywhere (outside a text field) to start a connection.
+  // Paste a server's connection string anywhere (outside a text field) to start a connection.
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target.tagName))) return;
       if (document.querySelector('[role="dialog"]')) return;
       const text = event.clipboardData?.getData('text') ?? '';
-      if (looksLikePostgresUrl(text) || looksLikeMySqlUrl(text)) {
+      if (parseServerUrl(text)) {
         event.preventDefault();
         setDialog({ initial: null, url: text });
       }
@@ -282,15 +291,18 @@ const ConnectionsView = () => {
 
   const copyUrl = async (entry: SavedConnection) => {
     if (entry.kind === 'sqlite') return;
-    const url = (entry.kind === 'mysql' ? formatMySqlUrl : formatPostgresUrl)({
+    const url = formatServerUrl(entry.kind, {
       host: entry.host!,
-      port: entry.port ?? (entry.kind === 'mysql' ? 3306 : 5432),
+      port: entry.port ?? SERVERS[entry.kind].port,
       database: entry.database ?? '',
       username: entry.username ?? '',
       sslMode: entry.sslMode,
+      instance: entry.instance,
+      sid: entry.sid,
+      role: entry.role,
     });
     await navigator.clipboard.writeText(url);
-    toast({ title: 'Copied', description: 'Connection URL copied, without the password.' });
+    toast({ title: 'Copied', description: 'Connection string copied, without the password.' });
   };
 
   const empty = saved.length === 0;
@@ -312,7 +324,7 @@ const ConnectionsView = () => {
             <p className="text-sm text-muted-foreground">
               {empty
                 ? 'Let AI agents work on your databases. No change runs until you approve it.'
-                : 'Open a file or drop one here, or connect to PostgreSQL or MySQL.'}
+                : 'Open a file or drop one here, or connect to a server.'}
             </p>
           </div>
         </div>
@@ -336,34 +348,26 @@ const ConnectionsView = () => {
             onClick={createDatabase}
             className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
           >
-            <span className="rounded-lg bg-secondary p-2"><FilePlus2 className="h-4 w-4" /></span>
+            <span className="rounded-lg bg-secondary p-1.5"><DatabaseIcon dialect="sqlite" className="h-5 w-5" /></span>
             <span>
               <span className="block text-sm font-medium">New SQLite database</span>
               <span className="block text-xs text-muted-foreground">an empty file</span>
             </span>
           </button>
-          <button
-            type="button"
-            onClick={() => setDialog({ initial: null, url: null })}
-            className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
-          >
-            <span className="rounded-lg bg-secondary p-2"><Server className="h-4 w-4" /></span>
-            <span>
-              <span className="block text-sm font-medium">Connect to Postgres</span>
-              <span className="block text-xs text-muted-foreground">or paste a postgres:// URL</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setDialog({ initial: null, url: null, engine: 'mysql' })}
-            className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
-          >
-            <span className="rounded-lg bg-secondary p-2"><Server className="h-4 w-4" /></span>
-            <span>
-              <span className="block text-sm font-medium">Connect to MySQL</span>
-              <span className="block text-xs text-muted-foreground">or MariaDB, or paste a mysql:// URL</span>
-            </span>
-          </button>
+          {SERVER_CARDS.map(({ engine, note }) => (
+            <button
+              key={engine}
+              type="button"
+              onClick={() => setDialog({ initial: null, url: null, engine })}
+              className="group flex items-center gap-3 rounded-xl border p-4 text-left hover:bg-muted/50 transition-colors"
+            >
+              <span className="rounded-lg bg-secondary p-1.5"><DatabaseIcon dialect={engine} className="h-5 w-5" /></span>
+              <span>
+                <span className="block text-sm font-medium">Connect to {SERVERS[engine].name}</span>
+                <span className="block text-xs text-muted-foreground">{note}</span>
+              </span>
+            </button>
+          ))}
         </div>
 
         {empty ? (
@@ -395,7 +399,6 @@ const ConnectionsView = () => {
               {filtered.map((entry) => {
                 const swatch = colorSwatch(entry.color);
                 const isOpen = open.some((c) => c.profileId === entry.id);
-                const Icon = entry.kind !== 'sqlite' ? Server : entry.path && isDataFile(entry.path) ? FileSpreadsheet : HardDrive;
                 const busy = connecting === entry.id || connecting === entry.path;
                 return (
                   <li key={entry.id} className="group relative flex items-center gap-3 px-4 py-3 hover:bg-muted/40 transition-colors">
@@ -406,7 +409,11 @@ const ConnectionsView = () => {
                       disabled={busy}
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
                     >
-                      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      {entry.path && isDataFile(entry.path) ? (
+                        <FileSpreadsheet className="h-5 w-5 shrink-0 p-0.5 text-muted-foreground" />
+                      ) : (
+                        <DatabaseIcon dialect={entry.kind} titled className="h-5 w-5" />
+                      )}
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-2">
                           <span className="truncate text-sm font-medium">{entry.name}</span>
@@ -428,11 +435,11 @@ const ConnectionsView = () => {
                           <MoreHorizontal className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-44">
+                      <DropdownMenuContent align="end" className="w-52">
                         <DropdownMenuItem onClick={() => void connectSaved(entry)}>{isOpen ? 'Switch to it' : 'Connect'}</DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setDialog({ initial: entry, url: null })}>Edit…</DropdownMenuItem>
                         {entry.kind !== 'sqlite' && <DropdownMenuItem onClick={() => void duplicate(entry)}>Duplicate</DropdownMenuItem>}
-                        {entry.kind !== 'sqlite' && <DropdownMenuItem onClick={() => void copyUrl(entry)}>Copy URL</DropdownMenuItem>}
+                        {entry.kind !== 'sqlite' && <DropdownMenuItem onClick={() => void copyUrl(entry)}>Copy connection string</DropdownMenuItem>}
                         <DropdownMenuSeparator />
                         <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setConfirmDelete(entry)}>
                           Remove
@@ -485,7 +492,7 @@ const ConnectionsView = () => {
           }
           const storedPassword = prompt!.needsPassword ? password : await loadPassword(entry.id);
           const storedSsh = prompt!.needsSsh ? sshSecret : entry.hasSshSecret ? await loadSshSecret(entry.id) : null;
-          await connectPostgres(entry, storedPassword, storedSsh);
+          await connectServer(entry, storedPassword, storedSsh);
         }}
       />
 

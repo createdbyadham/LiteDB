@@ -19,7 +19,7 @@ import {
   rectangularSelection,
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { MySQL, PostgreSQL, SQLDialect, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql';
+import { MSSQL, MySQL, PLSQL, PostgreSQL, SQLDialect, SQLite, sql, type SQLNamespace } from '@codemirror/lang-sql';
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionSource } from '@codemirror/autocomplete';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting, syntaxTree } from '@codemirror/language';
@@ -163,6 +163,26 @@ const theme = EditorView.theme({
  */
 const SQLiteDialect = SQLDialect.define({ ...SQLite.spec, identifierQuotes: '"`', caseInsensitiveIdentifiers: true });
 
+// Brackets first: what a name that needs quotes is completed with.
+const SqlServerDialect = SQLDialect.define({ ...MSSQL.spec, keywords: `${MSSQL.spec.keywords} explain`, identifierQuotes: '["', doubleQuotedStrings: false, caseInsensitiveIdentifiers: true });
+// lang-sql's is SQL*Plus's words and takes "a name" for a string.
+const OracleDialect = SQLDialect.define({
+  ...PLSQL.spec,
+  keywords: `${PLSQL.spec.keywords} apply connect_by_root cross explain fetch first flashback following full inner join left listagg matched merge minus model natural next nulls offset only outer over partition percent pivot preceding purge qualify recursive returning right rownum rows sysdate systimestamp ties unbounded unpivot using within dual`,
+  builtin: '',
+  doubleQuotedStrings: false,
+  identifierQuotes: '"',
+  caseInsensitiveIdentifiers: true,
+});
+
+const LANGUAGES: Record<SqlDialect, SQLDialect> = {
+  sqlite: SQLiteDialect,
+  postgres: PostgreSQL,
+  mysql: MySQL,
+  mssql: SqlServerDialect,
+  oracle: OracleDialect,
+};
+
 /**
  * Bare column names from the tables the statement reads, next to lang-sql's
  * own completions (keywords, tables, and columns after `table.`).
@@ -199,7 +219,7 @@ function columnSource(catalog: () => ColumnCatalog | null): CompletionSource {
 }
 
 function languageFor(dialect: SqlDialect, schema: SQLNamespace, defaultSchema: string | undefined, catalog: () => ColumnCatalog | null): Extension {
-  const lang = dialect === 'postgres' ? PostgreSQL : dialect === 'mysql' ? MySQL : SQLiteDialect;
+  const lang = LANGUAGES[dialect];
   return [
     sql({ dialect: lang, schema, defaultSchema, upperCaseKeywords: true }),
     lang.language.data.of({ autocomplete: columnSource(catalog) }),

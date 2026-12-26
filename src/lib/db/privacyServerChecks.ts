@@ -1,17 +1,19 @@
-// Masking against real Postgres and MySQL servers: the names in a question
+// Masking against real servers: the names in a question
 // are looked up with the SQL the app runs, on tables listed by the app's own
 // clients. SQLite is covered in selftest.ts. What differs here is what a
 // server adds: tables in other schemas, collations, padded and encoded text.
 //
-// MySQL and MariaDB need EVAL_MYSQL_URL, Postgres EVAL_POSTGRES_URL.
+// MySQL and MariaDB need EVAL_MYSQL_URL, Postgres EVAL_POSTGRES_URL. SQL
+// Server and Oracle run from serverSelftest.ts.
 
 import { serializeSchema } from '../promptBuilder';
 import type { DatabaseSchema } from '../schemaTypes';
-import { levelAcross, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
+import { levelBy, type ColumnChoice, type ColumnLevel } from '../privacy/columns';
 import { lookUpValues } from '../privacy/lookup';
 import { resultColumns } from '../privacy/resultColumns';
 import { HIDDEN, MaskSession, maskQuestion, maskRows, maskSql, type MaskContext } from '../privacy/session';
-import { tablesNamed } from '../privacy/tables';
+import { isKnownTable, tablesNamed } from '../privacy/tables';
+import { quoteName } from '../sqlDialect';
 import { aiSchemaOf } from './aiSchema';
 import type { DbClient } from './client';
 import { asTheAppReads } from './mysqlAppRows';
@@ -20,21 +22,33 @@ import type { RunOptions, RunResponse } from './native';
 type Check = (name: string, condition: boolean, detail?: string) => void;
 type Exec = (sql: string) => Promise<unknown[][]>;
 
-const HOME = 'litedb_mask_home';
-const OTHER = 'litedb_mask_crm';
+const PEOPLE = new Set(['customers', 'staff', 'members', 'clients', 'key contacts']);
+
+const OWN = 'litedb_mask_home';
+const SECOND = 'litedb_mask_crm';
+
+type Server = 'postgres' | 'mysql' | 'mssql' | 'oracle';
+
+/** Text that compares byte by byte, or is padded: the kinds a comparison could miss a name in. */
+const ODD: Record<Server, { bytes: string; exact: string; document: string }> = {
+    postgres: { bytes: 'CHAR(60)', exact: 'VARCHAR(60)', document: 'TEXT' },
+    mysql: { bytes: 'VARCHAR(60) CHARACTER SET latin1 COLLATE latin1_bin', exact: 'VARCHAR(60) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin', document: 'JSON' },
+    mssql: { bytes: 'VARCHAR(60) COLLATE Latin1_General_BIN2', exact: 'NVARCHAR(60) COLLATE Latin1_General_BIN2', document: 'NVARCHAR(MAX)' },
+    oracle: { bytes: 'CHAR(60)', exact: 'NVARCHAR2(60)', document: 'CLOB' },
+};
 
 /** The same people on every server, in the connection's own schema and in another one. */
-function fixtureSql(dialect: 'postgres' | 'mysql'): string[] {
-    const q = (name: string) => (dialect === 'mysql' ? `\`${name}\`` : `"${name}"`);
-    const bytes = dialect === 'mysql' ? 'VARCHAR(60) CHARACTER SET latin1 COLLATE latin1_bin' : 'CHAR(60)';
+export function fixtureSql(dialect: Server, HOME = OWN, OTHER = SECOND): string[] {
+    const q = (name: string) => quoteName(name, dialect);
+    const { bytes, exact, document } = ODD[dialect];
     return [
         `CREATE TABLE ${HOME}.customers (id INT PRIMARY KEY, first_name VARCHAR(50), last_name VARCHAR(50), company VARCHAR(50))`,
         `INSERT INTO ${HOME}.customers VALUES (1, 'Grace', 'Okoro', 'Blue Kite'), (2, 'Dara', 'O''Brien', 'Acme'), (3, 'Élodie', 'Martin', 'Acme'), (4, 'JOÃO', 'PEREIRA', 'Acme')`,
         `CREATE TABLE ${HOME}.staff (id INT PRIMARY KEY, full_name ${bytes})`,
         `INSERT INTO ${HOME}.staff VALUES (1, 'Björn Åkesson'), (2, 'Wanjiru Hoffmann')`,
-        `CREATE TABLE ${HOME}.members (id INT PRIMARY KEY, member_name VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''}, surname VARCHAR(60)${dialect === 'mysql' ? ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' : ''}, details ${dialect === 'mysql' ? 'JSON' : 'TEXT'})`,
+        `CREATE TABLE ${HOME}.members (id INT PRIMARY KEY, member_name ${exact}, surname ${exact}, details ${document})`,
         `INSERT INTO ${HOME}.members VALUES (1, 'x', 'Adeyemi', '{"plan": "gold", "email": "funmi@example.com"}')`,
-        `CREATE TABLE ${OTHER}.clients (id INT PRIMARY KEY, first_name VARCHAR(50), last_name TEXT, plan VARCHAR(50))`,
+        `CREATE TABLE ${OTHER}.clients (id INT PRIMARY KEY, first_name VARCHAR(50), last_name ${dialect === 'postgres' || dialect === 'mysql' ? 'TEXT' : 'VARCHAR(80)'}, tier VARCHAR(50))`,
         `INSERT INTO ${OTHER}.clients VALUES (1, 'Zofia', 'Lindqvist', 'gold'), (2, 'Kwame', 'Rosenthal', 'gold'), (3, 'Kwame', 'Rosenthal', 'basic')`,
         `CREATE TABLE ${OTHER}.customers (id INT PRIMARY KEY, first_name VARCHAR(50), last_name VARCHAR(50), company VARCHAR(50))`,
         `INSERT INTO ${OTHER}.customers VALUES (1, 'Hassan', 'Delacroix', 'Red Fern')`,
@@ -43,14 +57,16 @@ function fixtureSql(dialect: 'postgres' | 'mysql'): string[] {
     ];
 }
 
-async function exercise(check: Check, label: string, client: DbClient, exec: Exec): Promise<void> {
-    const dialect = client.dialect as 'postgres' | 'mysql';
+export async function exercise(check: Check, label: string, client: DbClient, exec: Exec, HOME = OWN, OTHER = SECOND): Promise<void> {
+    const dialect = client.dialect as Server;
+    /** A name as the catalog keeps it. */
+    const N = (name: string) => (dialect === 'oracle' ? name.toUpperCase() : name);
     await client.refreshTables();
-    const schema: DatabaseSchema = await aiSchemaOf(client, client.tables.filter((t) => t.schema === HOME || t.schema === OTHER));
+    const schema: DatabaseSchema = await aiSchemaOf(client, client.tables.filter((t) => (t.schema === HOME || t.schema === OTHER) && PEOPLE.has((t.table ?? '').toLowerCase())));
     const choices: Record<string, ColumnChoice> = {};
-    // As levelFor in privacy/index.ts, with the choices held here.
+    // As levelFor in privacy/index.ts, with the choices held here, by name in lower case as the app keeps them.
     const levelOf = (column: string, tables: string[]): ColumnLevel =>
-        levelAcross(column, [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))], (t, c) => choices[`${t}.${c}`]);
+        levelBy({ auto: true, columns: choices }, column, [...new Set(tables.flatMap((t) => tablesNamed(t, schema)))], (t) => isKnownTable(t, schema));
     const refused: string[] = [];
     const read = async (sql: string) => {
         try {
@@ -85,7 +101,7 @@ async function exercise(check: Check, label: string, client: DbClient, exec: Exe
 
     const one = (await ask('What plan is Zofia Lindqvist on?')).session.namesNote() ?? '';
     const two = (await ask('What plan is Kwame Rosenthal on?')).session.namesNote() ?? '';
-    check(`${label}: the model is told which table in another schema a person is in, and how many`, one.includes(`one person in ${OTHER}.clients`) && two.includes(`several people in ${OTHER}.clients`), `${one} | ${two}`);
+    check(`${label}: the model is told which table in another schema a person is in, and how many`, one.includes(`one person in ${OTHER}.${N('clients')}`) && two.includes(`several people in ${OTHER}.${N('clients')}`), `${one} | ${two}`);
 
     // The table names the model is shown are ones the server accepts.
     const shown = serializeSchema(schema).split('\n').map((line) => /^table (.+?): /.exec(line)?.[1] ?? '');
@@ -105,15 +121,15 @@ async function exercise(check: Check, label: string, client: DbClient, exec: Exe
     check(`${label}: ...and hidden, they are not sent`, hidden === JSON.stringify([[HIDDEN, HIDDEN]]), hidden);
 
     // What the user chose for a column holds however the query names its table.
-    choices[`${OTHER}.clients.plan`] = 'hide';
-    choices[`${OTHER}.customers.company`] = 'mask';
-    const q = dialect === 'mysql' ? '`' : '"';
+    choices[`${OTHER.toLowerCase()}.clients.tier`] = 'hide';
+    choices[`${OTHER.toLowerCase()}.customers.company`] = 'mask';
+    const q = (name: string) => quoteName(name, dialect);
     const leaks: string[] = [];
     for (const [sql, secret] of [
-        [`SELECT plan FROM ${OTHER}.clients`, 'gold'],
-        [`SELECT c.plan AS p, c.id FROM ${OTHER}.clients c`, 'gold'],
-        [`SELECT * FROM ${q}${OTHER}${q}.${q}clients${q}`, 'gold'],
-        [`SELECT clients.plan FROM ${OTHER}.clients JOIN ${HOME}.customers h ON h.id = clients.id`, 'gold'],
+        [`SELECT tier FROM ${OTHER}.clients`, 'gold'],
+        [`SELECT c.tier AS p, c.id FROM ${OTHER}.clients c`, 'gold'],
+        [`SELECT * FROM ${q(OTHER)}.${q(N('clients'))}`, 'gold'],
+        [`SELECT clients.tier FROM ${OTHER}.clients JOIN ${HOME}.customers h ON h.id = clients.id`, 'gold'],
         [`SELECT company FROM ${OTHER}.customers`, 'Red Fern'],
     ] as const) {
         const result = await client.query(sql);
@@ -148,7 +164,7 @@ export async function privacyServerChecks(check: Check): Promise<void> {
             const [rows, fields] = await conn.query({ sql, rowsAsArray: true });
             return { rows: Array.isArray(rows) ? asTheAppReads(rows as unknown[][], fields ?? []) : [], columns: Array.isArray(rows) ? (fields ?? []).map((f) => f.name) : [] };
         };
-        const drop = async () => { for (const s of [HOME, OTHER]) await run(`DROP DATABASE IF EXISTS ${s}`); };
+        const drop = async () => { for (const s of [OWN, SECOND]) await run(`DROP DATABASE IF EXISTS ${s}`); };
         const { MySqlClient } = await import('./mysqlClient');
         class Live extends MySqlClient {
             async run(statements: string[], _options: RunOptions = {}): Promise<RunResponse> {
@@ -158,9 +174,9 @@ export async function privacyServerChecks(check: Check): Promise<void> {
         }
         try {
             await drop();
-            for (const s of [HOME, OTHER]) await run(`CREATE DATABASE ${s} CHARACTER SET utf8mb4`);
+            for (const s of [OWN, SECOND]) await run(`CREATE DATABASE ${s} CHARACTER SET utf8mb4`);
             for (const sql of fixtureSql('mysql')) await run(sql);
-            await run(`USE ${HOME}`);
+            await run(`USE ${OWN}`);
             const client = new Live('mask-mysql', 'mask-mysql');
             await client.init();
             await exercise(check, client.mariadb ? 'MariaDB' : 'MySQL', client, async (sql) => (await run(sql)).rows);
@@ -182,7 +198,7 @@ export async function privacyServerChecks(check: Check): Promise<void> {
             const r = await conn.query({ text: sql, rowMode: 'array' });
             return { rows: (r.rows ?? []) as unknown[][], columns: (r.fields ?? []).map((f) => f.name) };
         };
-        const drop = async () => { for (const s of [HOME, OTHER]) await run(`DROP SCHEMA IF EXISTS ${s} CASCADE`); };
+        const drop = async () => { for (const s of [OWN, SECOND]) await run(`DROP SCHEMA IF EXISTS ${s} CASCADE`); };
         const { PgClient } = await import('./pgClient');
         class Live extends PgClient {
             async run(statements: string[], _options: RunOptions = {}): Promise<RunResponse> {
@@ -192,9 +208,9 @@ export async function privacyServerChecks(check: Check): Promise<void> {
         }
         try {
             await drop();
-            for (const s of [HOME, OTHER]) await run(`CREATE SCHEMA ${s}`);
+            for (const s of [OWN, SECOND]) await run(`CREATE SCHEMA ${s}`);
             for (const sql of fixtureSql('postgres')) await run(sql);
-            await run(`SET search_path TO ${HOME}`);
+            await run(`SET search_path TO ${OWN}`);
             const client = new Live('mask-pg', 'mask-pg');
             await client.init();
             await exercise(check, 'Postgres', client, async (sql) => (await run(sql)).rows);

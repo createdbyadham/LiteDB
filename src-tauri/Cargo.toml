@@ -1,7 +1,7 @@
 [package]
 name = "LiteDB"
 version = "2.15.1"
-description = "LiteDB - a desktop client for SQLite, PostgreSQL and MySQL"
+description = "LiteDB - a desktop client for SQLite, PostgreSQL, MySQL, SQL Server and Oracle"
 authors = ["Adham Ehab"]
 edition = "2021"
 
@@ -19,8 +19,9 @@ futures-util = "0.3"
 sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql", "macros", "uuid", "chrono", "json"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.13.2", features = ["json", "rustls"] }
-# Only to install the process-wide crypto provider in main(); see there.
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
+# The process-wide crypto provider that main() installs, see there, and the
+# certificate check of an Oracle connection (src/db/tls.rs).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 url = "2"
 # keyring 3 has no default store: without these features it falls back to an
 # in-memory mock and nothing saved comes back. On Linux, the Secret Service
@@ -44,6 +45,18 @@ getrandom = "0.3"
 csv = "1.4"
 calamine = "0.38"
 encoding_rs = "0.8"
+# SQL Server (src/db/mssql.rs). rustls instead of the default native-tls, as
+# everywhere here; tds80 is every version since SQL Server 2005, the browser finds
+# a named instance, and winauth signs in with the Windows account, on Windows only.
+# tokio-util gives it the socket traits it asks for.
+tiberius = { version = "=0.13.0", default-features = false, features = ["rustls", "tds80", "sql-browser-tokio", "winauth"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+# Oracle (src/db/oracle.rs): Oracle's own driver in Rust alone, so no Instant
+# Client to install. It has no async side; its calls run on the blocking pool.
+oracledb = "=26.0.0-beta.7"
+# The certificates the system trusts, to check an Oracle server against. Already
+# in the tree through reqwest and tiberius.
+rustls-native-certs = "0.8"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
@@ -61,5 +74,32 @@ tauri-plugin-process = "~2.3"
 #   read VECTOR as bytes. `name()` still calls _bin text VARBINARY or LONGBLOB.
 # - turn on the `mysql-rsa` feature, or MySQL 8 refuses passwords without TLS.
 # - set `.collation("utf8mb4_unicode_ci")`, which 0.8 sent and 0.9 leaves to the server.
+#
+# tiberius 0.13.0 as published, with these changes, each marked "LiteDB:":
+# - money and smallmoney keep every digit. 0.13.0 divides them into an f64.
+# - `Attention` stops the batch that is running, so Cancel ends the query and the
+#   connection lives on. 0.13.0 has `cancel_query`, but not while rows are read.
+# - a stream also yields the end of each statement, with its row count and whether
+#   it was cut short, and `batch` keeps the ones before the first result set. 0.13.0
+#   drops them.
+# - `Column::type_name` is the server's own name of the type, and
+#   `Client::in_transaction` says whether one is open.
+# To drop it, tiberius needs all four.
+#
+# oracledb 26.0.0-beta.7 as published, with these changes, each marked "LiteDB:":
+# - `Interrupt` stops a call from another thread. The driver can break a call off
+#   by itself, but only after a timeout set beforehand.
+# - `Config::set_tls_verifier`: a server certificate check of our own, for the SSL
+#   modes that trust any certificate or a CA file. The driver knows the public
+#   authorities and a wallet. A host that is no valid name is an error, no panic.
+# - a login has a time limit, and a panic with the connection locked is not
+#   followed by a second one.
+# - `Connection::transaction_in_progress` is public, a TIMESTAMP WITH TIME ZONE
+#   keeps its offset, and a BLOB stays a locator that knows its size.
+# - no post-quantum key exchange, which its rustls features would turn on for every
+#   connection in the app; no guide, examples, tests or binaries.
+# To drop it, the first three have to be possible without the change.
 [patch.crates-io]
 sqlx-mysql = { path = "vendor/sqlx-mysql" }
+tiberius = { path = "vendor/tiberius" }
+oracledb = { path = "vendor/oracledb" }

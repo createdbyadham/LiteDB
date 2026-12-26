@@ -6,7 +6,7 @@ cask "litedb" do
 
   url "https://github.com/createdbyadham/LiteDB/releases/download/v#{version}/LiteDB_#{version}_#{arch}.dmg"
   name "LiteDB"
-  desc "SQLite, PostgreSQL and MySQL client where AI agents' writes wait for approval"
+  desc "SQL database client where AI agents' writes wait for approval"
   homepage "https://github.com/createdbyadham/LiteDB"
 
   livecheck do

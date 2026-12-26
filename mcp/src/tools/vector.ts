@@ -212,7 +212,7 @@ export async function semanticSearch(
     }
 
     // Resolved against the catalogue, never interpolated from the caller.
-    const quotedTable = ctx.db.quote(table);
+    const quotedTable = ctx.db.tableSql(table);
     const quotedVector = ctx.db.quote(target.column);
     const limit = Math.max(1, Math.min(args.limit, ctx.config.maxRows));
 

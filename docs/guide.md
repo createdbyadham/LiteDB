@@ -17,6 +17,16 @@
   `mariadb://` URL. SSL and SSH work as for Postgres. MySQL commits CREATE, ALTER,
   DROP and the like by itself, so a script holding one cannot run as all or
   nothing: turn Transaction off for it.
+- **SQL Server and Azure SQL:** choose SQL Server in the same form, or paste a
+  `mssql://` URL, a `Server=...;Database=...` string or a `jdbc:sqlserver:` one.
+  For a named instance, such as `SQLEXPRESS`, fill in *Instance* in place of the
+  port. Leave *Username* blank on Windows to sign in as your Windows account.
+  Microsoft Entra ID sign-in is not supported yet.
+- **Oracle:** choose Oracle, or paste an `oracle://` URL, `user/password@host/service`
+  as for SQL*Plus, or a `jdbc:oracle:thin:` string. The database is a service name
+  or a SID. No Oracle client is needed. SSL needs a port the server has set up
+  for it, and wallets are not supported yet. Like MySQL, Oracle commits CREATE, ALTER and DROP by
+  itself, so turn Transaction off for a script with one.
 - **CSV, Excel and JSON files:** *Open file* or drop it, as for SQLite. A
   `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`, `.json` or `.jsonl` file opens like
   a database: a table per file, sheet or JSON array, with column types read
@@ -68,7 +78,8 @@ read-only asks first. The modes are described in
 Edits in the grid follow the connection's safety mode: in read-only they are
 refused. A row is named by its whole primary key, composite or not. A
 table without one is named by its rowid in SQLite and the row's physical
-address in Postgres; in MySQL it is edited in the SQL editor. Saving writes only the cells you
+address in Postgres, SQL Server and Oracle; in MySQL it is edited in the SQL
+editor. Saving writes only the cells you
 changed, and only while they still hold what you saw: if someone else changed
 one since, nothing is saved and the grid shows their value. Every change goes in the audit log, and **Undo** there puts it back
 ([what Undo covers](write-safety.md#undo)).

@@ -21,8 +21,9 @@ import { canPreviewExactly } from './sqlPolicy';
 import { canValidate } from './sqlValidator';
 import { guardReadOnly } from './sqlGuard';
 import type { SqlDialect } from './schemaTypes';
-import { tokenize } from './sqlTokenizer';
+import { tokenize, type SqlToken } from './sqlTokenizer';
 import { ROW_PROBE_LIMIT } from './schemaSamples';
+import { countUpTo } from './sqlDialect';
 
 /** Rows come back as arrays from SQLite and as objects from Postgres. */
 export type PreviewRunner = (
@@ -64,7 +65,36 @@ export interface ImpactEstimate {
  */
 export function buildCountQuery(statement: StatementClassification): string | null {
     if (!canPreviewExactly(statement)) return null;
-    return `SELECT COUNT(*) FROM ${statement.table} WHERE ${statement.predicate}`;
+    const from = rowSource(statement);
+    return from && `SELECT COUNT(*) FROM ${from} WHERE ${statement.predicate}`;
+}
+
+const isTop = (t: SqlToken | undefined, ...words: string[]) => !!t && t.kind === 'word' && t.depth === 0 && words.includes(t.value);
+
+/**
+ * What an UPDATE or DELETE changes, as a FROM would have it: `orders o` for
+ * SQL Server's `DELETE o FROM orders o`, whose WHERE goes by the alias. Null
+ * when the WHERE alone does not say which rows: TOP takes fewer, and a join
+ * picks them by another table.
+ */
+export function rowSource(statement: StatementClassification): string | null {
+    const { sql, table, dialect, verb } = statement;
+    if ((dialect !== 'mssql' && dialect !== 'oracle') || (verb !== 'UPDATE' && verb !== 'DELETE')) return table;
+    const tokens = tokenize(sql, dialect);
+    if (dialect === 'mssql' && isTop(tokens[1], 'TOP')) return null;
+    const start = isTop(tokens[1], 'FROM') ? 2 : 1;
+    const until = (from: number, ...words: string[]) => {
+        const at = tokens.findIndex((t, i) => i > from && isTop(t, ...words));
+        return at < 0 ? tokens.length : at;
+    };
+    const set = verb === 'UPDATE' ? until(start, 'SET') : start;
+    const sources = until(set, 'FROM');
+    const inFrom = sources < until(set, 'WHERE');
+    const [from, to] = inFrom ? [sources + 1, until(sources + 1, 'WHERE', 'OPTION', 'RETURNING', 'LOG')] : [start, verb === 'UPDATE' ? set : until(start, 'OUTPUT', 'WHERE', 'OPTION', 'RETURNING', 'LOG')];
+    const named = tokens.slice(from, to);
+    if (!named.length || named.some((t) => isTop(t, 'JOIN', 'APPLY', 'PIVOT', 'UNPIVOT') || (t.depth === 0 && t.kind === 'punct' && t.value === ','))) return null;
+    const source = sql.slice(named[0].start, named[named.length - 1].end);
+    return !inFrom || (table && source.startsWith(table)) ? source : null;
 }
 
 /**
@@ -91,15 +121,34 @@ export function insertedRows(sql: string, dialect?: SqlDialect): number | null {
 /** Words that make an INSERT add fewer rows than it lists, or change some that are there. */
 const NOT_ALL_ADDED = new Set(['CONFLICT', 'DUPLICATE', 'IGNORE', 'REPLACE', 'OVERRIDING']);
 
+/**
+ * SQL Server wants a name for every column of a query in FROM, and `SELECT 1, 2`
+ * has none. The INSERT's own column list says how many there are.
+ */
+function derivedColumns(sql: string, head: SqlToken[]): string {
+    const open = head.findIndex((t) => t.kind === 'punct' && t.value === '(');
+    const close = head.findIndex((t, i) => i > open && t.kind === 'punct' && t.value === ')');
+    if (open < 0 || close < 0) return '';
+    const names = tokenize(sql.slice(head[open].end, head[close].start), 'mssql').filter((t) => t.kind !== 'punct').length;
+    return ` (${Array.from({ length: names }, (_, i) => `c${i + 1}`).join(', ')})`;
+}
+
 /** Counts the rows of an `INSERT ... SELECT` by its SELECT; null for any other INSERT. */
 function buildInsertCountQuery({ sql, dialect }: StatementClassification): string | null {
     const top = tokenize(sql, dialect).filter((t) => t.depth === 0);
     const word = (...values: string[]) => top.findIndex((t) => t.kind === 'word' && values.includes(t.value));
     const [from, into, end] = [word('SELECT', 'WITH'), word('INTO'), word('RETURNING')];
-    if (from < 0 || into < 0 || from < into || word('VALUES') >= 0) return null;
-    const source = sql.slice(top[from].start, end > from ? top[end].start : undefined).replace(/[\s;]+$/, '');
+    // T-SQL may leave INTO out, and TOP adds fewer than its SELECT gives.
+    const target = into >= 0 ? into : dialect === 'mssql' ? word('INSERT') : -1;
+    if (from < 0 || target < 0 || from < target || word('VALUES') >= 0) return null;
+    if (dialect === 'mssql' && top[word('INSERT') + 1]?.value === 'TOP') return null;
+    // SQL Server allows a query in FROM no order of its own, which counts nothing here anyway.
+    const ordered = dialect === 'mssql' && !['TOP', 'DISTINCT'].includes(top[from + 1]?.value) && word('OFFSET') < 0 ? word('ORDER') : -1;
+    const stop = Math.max(end, ordered);
+    const source = sql.slice(top[from].start, stop > from ? top[stop].start : undefined).replace(/[\s;]+$/, '');
     // On its own line: a comment at its end must not swallow the bracket.
-    return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows`;
+    if (dialect === 'oracle') return `SELECT COUNT(*) FROM (\n${source}\n) litedb_rows`;
+    return `SELECT COUNT(*) FROM (\n${source}\n) AS litedb_rows${dialect === 'mssql' ? derivedColumns(sql, top.slice(target, from)) : ''}`;
 }
 
 /** The INSERT adds exactly the rows it gives: no upsert, no skipped duplicates. */
@@ -117,6 +166,9 @@ const addsAll = ({ sql, dialect }: StatementClassification): boolean =>
  */
 export function buildTableCountQuery(statement: StatementClassification): string | null {
     if (!statement.table) return null;
+    // T-SQL deletes from a query named in WITH, which is no table to count.
+    if (statement.dialect === 'mssql' && statement.verb === 'WITH') return null;
+    if (statement.dialect === 'mssql' || statement.dialect === 'oracle') return countUpTo(statement.table, ROW_PROBE_LIMIT, statement.dialect);
     return `SELECT COUNT(*) FROM (SELECT 1 FROM ${statement.table} LIMIT ${ROW_PROBE_LIMIT}) sub`;
 }
 
@@ -127,7 +179,8 @@ export function buildTableCountQuery(statement: StatementClassification): string
  * the one thing this must not do is add it for better numbers.
  */
 export function buildExplainQuery(sql: string, dialect: SqlDialect): string {
-    if (dialect === 'mysql') return `EXPLAIN ${sql}`;
+    // T-SQL has no EXPLAIN and Oracle's writes to a table: the drivers take this for the plan alone (src-tauri/src/db).
+    if (dialect !== 'postgres' && dialect !== 'sqlite') return `EXPLAIN ${sql}`;
     return dialect === 'postgres'
         ? `EXPLAIN (FORMAT JSON) ${sql}`
         : `EXPLAIN QUERY PLAN ${sql}`;
@@ -169,6 +222,73 @@ export function readMySqlPlan(rows: unknown[][] | Record<string, unknown>[] | nu
         .map((l) => `${l.table ?? '(no table)'}: ${l.type ?? 'no access'}${l.key ? `, index ${l.key}` : ''}${l.rows == null ? '' : `, about ${l.rows} rows`}`)
         .join('\n');
     return { rows: toCount(lines[0].rows ?? undefined), text };
+}
+
+type Rows = unknown[][] | Record<string, unknown>[] | null;
+
+/**
+ * SQL Server's plan, which is XML: one line per operator, indented by depth.
+ * Read by its tags, since the MCP server and the self-tests have no DOM.
+ */
+export function readMsSqlPlan(rows: Rows): { rows: number | null; text: string | null } {
+    const xml = firstCell(rows);
+    if (typeof xml !== 'string') return { rows: null, text: null };
+    const decode = (text: string) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    const attribute = (tag: string, name: string) => {
+        const value = new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1];
+        return value === undefined ? undefined : decode(value);
+    };
+    const lines: { depth: number; what: string; on: string; rows: number | null }[] = [];
+    const open: number[] = [];
+    let first: number | null = null;
+    for (const [tag, closing, name] of xml.matchAll(/<(\/?)(RelOp|Object)\b[^>]*>/g)) {
+        if (name === 'RelOp' && closing) open.pop();
+        else if (name === 'RelOp') {
+            const estimate = toCount(attribute(tag, 'EstimateRows'));
+            const count = estimate === null ? null : Math.round(estimate);
+            if (first === null) first = count;
+            lines.push({ depth: open.length, what: attribute(tag, 'PhysicalOp') ?? 'Operator', on: '', rows: count });
+            if (!tag.endsWith('/>')) open.push(lines.length - 1);
+        } else if (!closing && open.length) {
+            const line = lines[open[open.length - 1]];
+            const table = attribute(tag, 'Table');
+            const index = attribute(tag, 'Index');
+            if (table && !line.on) line.on = ` on ${table}${index ? `, index ${index}` : ''}`;
+        }
+    }
+    const text = lines.map((l) => `${'  '.repeat(l.depth)}${l.what}${l.on}${l.rows === null ? '' : ` (rows=${l.rows})`}`).join('\n');
+    return { rows: first, text: text || null };
+}
+
+/**
+ * What an EXPLAIN run in the editor shows on SQL Server and Oracle, as lines of
+ * fixed-width text, or null for a result that is no plan. The drivers answer it
+ * with a single column: XML on SQL Server, a table drawn in text on Oracle.
+ */
+export function planText(statement: string, rows: unknown[][], dialect: SqlDialect): string | null {
+    if ((dialect !== 'mssql' && dialect !== 'oracle') || !/^\s*EXPLAIN\b/i.test(statement)) return null;
+    if (rows.length === 0 || rows.some((row) => row.length !== 1)) return null;
+    return dialect === 'mssql' ? readMsSqlPlan(rows).text : rows.map((row) => String(row[0] ?? '')).join('\n');
+}
+
+/** Oracle's plan, which comes as a table drawn in text. Its first line is the whole statement, with the rows it expects. */
+export function readOraclePlan(rows: Rows): { rows: number | null; text: string | null } {
+    if (!rows || rows.length === 0) return { rows: null, text: null };
+    const lines = rows.map((row) => String((Array.isArray(row) ? row[0] : Object.values(row)[0]) ?? ''));
+    const cells = (line: string) => line.split('|').map((c) => c.trim());
+    const header = lines.find((l) => /\|\s*Id\s*\|/.test(l));
+    const at = header ? cells(header).indexOf('Rows') : -1;
+    const whole = lines.find((l) => /^\|\*?\s*0\s*\|/.test(l));
+    const count = at >= 0 && whole ? /^(\d+)([KMGT]?)$/.exec(cells(whole)[at] ?? '') : null;
+    const units: Record<string, number> = { '': 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12 };
+    // A line a step, set in as the others' plans are, by the spaces before its operation.
+    const steps = lines.filter((l) => /^\|\*?\s*\d+\s*\|/.test(l)).map((l) => {
+        const [, , operation = '', name = ''] = l.split('|');
+        const expected = at >= 0 ? cells(l)[at] : '';
+        const depth = Math.max(0, operation.length - operation.trimStart().length - 1);
+        return `${'  '.repeat(depth)}${operation.trim()}${name.trim() ? ` ${name.trim()}` : ''}${expected ? ` (rows=${expected})` : ''}`;
+    });
+    return { rows: count ? Number(count[1]) * units[count[2]] : null, text: (steps.length ? steps : lines).join('\n').trim() || null };
 }
 
 interface PlanNode {
@@ -253,8 +373,12 @@ function readSqlitePlan(rows: unknown[][] | Record<string, unknown>[] | null): s
 export async function previewStatement(
     statement: StatementClassification,
     dialect: SqlDialect,
-    run: PreviewRunner,
+    ask: PreviewRunner,
+    /** `ask` sends what is asked in the same moment together, so ask what there is to ask before any of it is needed. */
+    ahead = false,
 ): Promise<ImpactEstimate> {
+    const asked = new Map<string, ReturnType<PreviewRunner>>();
+    const run: PreviewRunner = (sql) => asked.get(sql) ?? ask(sql);
     const estimate: ImpactEstimate = {
         statement,
         exactRows: null,
@@ -268,13 +392,25 @@ export async function previewStatement(
     const safeRun = async (
         sql: string,
     ): Promise<unknown[][] | Record<string, unknown>[] | null> => {
-        const verdict = guardReadOnly(sql);
+        const verdict = guardReadOnly(sql, dialect);
         // Refusing our own generated query means the statement was shaped in a
         // way this file did not anticipate. Reporting that is correct; running
         // it anyway is not.
         if (!verdict.ok) throw new Error(`preview query rejected by guard: ${verdict.reason}`);
         return run(verdict.sql);
     };
+
+    if (ahead) {
+        const count = buildCountQuery(statement);
+        for (const sql of [count, count || statement.unbounded ? buildTableCountQuery(statement) : null]) {
+            const verdict = sql ? guardReadOnly(sql, dialect) : null;
+            if (verdict?.ok) asked.set(verdict.sql, ask(verdict.sql));
+        }
+        const plan = buildExplainQuery(statement.sql, dialect);
+        if (canValidate(statement, dialect)) asked.set(plan, ask(plan));
+        // Each is read below, where a failure is told; one that is not needed after all may fail in silence.
+        for (const answer of asked.values()) answer.catch(() => undefined);
+    }
 
     try {
         const countSql = buildCountQuery(statement);
@@ -303,6 +439,7 @@ export async function previewStatement(
     // a capped 200 would invent an exact number we never measured.
     if (
         statement.unbounded &&
+        rowSource(statement) !== null &&
         estimate.exactRows === null &&
         estimate.tableRows !== null &&
         !estimate.tableRowsCapped
@@ -327,6 +464,10 @@ export async function previewStatement(
             estimate.plan = text;
         } else if (dialect === 'mysql') {
             const { rows: planRows, text } = readMySqlPlan(rows);
+            estimate.estimatedRows = planRows;
+            estimate.plan = text;
+        } else if (dialect === 'mssql' || dialect === 'oracle') {
+            const { rows: planRows, text } = dialect === 'mssql' ? readMsSqlPlan(rows) : readOraclePlan(rows);
             estimate.estimatedRows = planRows;
             estimate.plan = text;
         } else {
@@ -418,7 +559,10 @@ export async function previewImpact(
     statements: StatementClassification[],
     dialect: SqlDialect,
     run: PreviewRunner,
+    /** `run` sends what is asked in the same moment together, so ask about every statement at once. */
+    atOnce = false,
 ): Promise<ImpactEstimate[]> {
+    if (atOnce) return Promise.all(statements.filter((s) => s.kind !== 'read').map((s) => previewStatement(s, dialect, run, dialect === 'postgres')));
     const previews: ImpactEstimate[] = [];
     for (const statement of statements) {
         if (statement.kind === 'read') continue;

@@ -6,6 +6,8 @@
 // Free of browser and Tauri imports so the self-test can run it.
 
 import type { SqlDialect } from '../schemaTypes';
+import { BYTES_FUNCTION } from '../plsql';
+import { textLiteral } from '../sqlDialect';
 import { OmittedBlob } from './blob';
 
 function hex(bytes: Uint8Array): string {
@@ -15,8 +17,7 @@ function hex(bytes: Uint8Array): string {
 }
 
 export function quoteString(text: string): string {
-    if (text.includes('\0')) throw new Error('Text containing a NUL character cannot be written as SQL.');
-    return `'${text.replace(/'/g, "''")}'`;
+    return textLiteral(text, 'sqlite');
 }
 
 /**
@@ -24,13 +25,75 @@ export function quoteString(text: string): string {
  * it is doubled. The app's own MySQL connections turn NO_BACKSLASH_ESCAPES off
  * (src-tauri/src/db/mysql.rs), so the doubled backslash always means one.
  */
-function mysqlString(text: string): string {
-    if (text.includes('\0')) throw new Error('Text containing a NUL character cannot be written as SQL.');
-    return `'${text.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+const mysqlString = (text: string): string => textLiteral(text, 'mysql');
+
+/** A number as it is written, for a column of numbers: inside quotes the session's own settings would read it. */
+export const isPlainNumber = (text: string): boolean => /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(text.trim());
+
+/** Bytes Oracle takes in one literal; a string there ends at 4,000 characters, two to a byte. */
+const ORACLE_BYTES = 2000;
+
+/** Past this, Oracle takes longer to read the statement than anybody waits: 300 KB is a second, 1 MB over eight. */
+const ORACLE_MAX_BYTES = 500_000;
+
+/**
+ * Bytes too long for one of Oracle's literals. `text` is hex. SQL there joins
+ * text of any length but not bytes, so it is handed over as text to a function
+ * the statement brings along (Oracle 12c and later).
+ */
+function longBytes(text: string): string {
+    if (text.length > ORACLE_MAX_BYTES * 2) {
+        throw new Error(`LiteDB writes at most ${ORACLE_MAX_BYTES.toLocaleString('en-US')} bytes of binary data into one Oracle value.`);
+    }
+    const parts = text.match(/.{1,4000}/g) ?? [];
+    return `(${BYTES_FUNCTION} SELECT litedb_bytes(${parts.map((p) => `TO_CLOB('${p}')`).join(' || ')}) FROM dual)`;
+}
+
+/** A statement holding `longBytes`, with the hint Oracle wants before it lets one bring a function. */
+export function withBytesHint(sql: string): string {
+    return sql.includes(BYTES_FUNCTION) ? sql.replace(/^\s*\w+/, (verb) => `${verb} /*+ WITH_PLSQL */`) : sql;
+}
+
+/** Bytes as SQL for Oracle, from hex. */
+export function oracleBytes(text: string): string {
+    if (text.length === 0) return 'EMPTY_BLOB()';
+    return text.length > ORACLE_BYTES * 2 ? longBytes(text) : `HEXTORAW('${text}')`;
+}
+
+/** One of Oracle's own literals, as Undo reads them, in parts where it is longer than one may be. */
+export function longOracleLiteral(literal: string): string {
+    // Characters, not bytes: 1,333 of any kind fit, and most text is longer than that before it is looked at.
+    if (literal.length <= 1333) return literal;
+    const match = /^((?:\w+\()*)(N?)'((?:[^']|'')*)'((?:, '[^']*')?\)*)$/.exec(literal);
+    if (!match) return literal;
+    const [, before, , text, after] = match;
+    if (/HEXTORAW\($/.test(before)) return text.length > ORACLE_BYTES * 2 ? oracleBytes(text) : literal;
+    const whole = textLiteral(text.replace(/''/g, "'"), 'oracle');
+    if (!whole.startsWith('(')) return literal;
+    return /^TO_CLOB\($/.test(before) ? whole : `${before}${whole}${after}`;
+}
+
+/** The two where a literal is also a matter of type: what they share, and where they part. */
+function serverLiteral(value: unknown, dialect: 'mssql' | 'oracle'): string {
+    if (value === null || value === undefined) return 'NULL';
+    if (value instanceof OmittedBlob) throw new Error('This blob is too large to copy into SQL text.');
+    if (value instanceof Uint8Array) {
+        return dialect === 'mssql' ? `0x${hex(value)}` : oracleBytes(hex(value));
+    }
+    if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
+    if (typeof value === 'bigint') return value.toString();
+    if (typeof value === 'boolean') return value ? '1' : '0';
+    if (value instanceof Date) {
+        const iso = value.toISOString().slice(0, 23);
+        // With the T, SQL Server reads it the same whatever language the login has.
+        return dialect === 'mssql' ? `N'${iso}'` : `TIMESTAMP '${iso.replace('T', ' ')}'`;
+    }
+    return textLiteral(typeof value === 'object' ? JSON.stringify(value) : String(value), dialect);
 }
 
 /** A SQL literal for a cell value. */
 export function sqlLiteral(value: unknown, dialect: SqlDialect): string {
+    if (dialect === 'mssql' || dialect === 'oracle') return serverLiteral(value, dialect);
     if (dialect === 'mysql') {
         if (value === null || value === undefined) return 'NULL';
         if (value instanceof OmittedBlob) throw new Error('This blob is too large to copy into SQL text.');

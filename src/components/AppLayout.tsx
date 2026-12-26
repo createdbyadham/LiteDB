@@ -6,6 +6,7 @@ import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSidebar } from '@/contexts/SidebarContext';
 import { cn } from '@/lib/utils';
+import type { SqlDialect } from '@/lib/schemaTypes';
 import {
   Table2,
   GitBranch,
@@ -31,7 +32,7 @@ interface AppLayoutProps {
   activeTab?: string;
   onTabChange?: (tab: string) => void;
   isConnected?: boolean;
-  connectionType?: 'sqlite' | 'postgres' | 'mysql' | null;
+  connectionType?: SqlDialect | null;
   databaseName?: string;
   hasPgVector?: boolean;
   /** Sits under the navigation, at the bottom, like the sample guide. */

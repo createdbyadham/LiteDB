@@ -12,6 +12,7 @@
 // self-test can run it.
 
 import type { SqlDialect } from './schemaTypes';
+import { quoteName } from './sqlDialect';
 import { tokenize, type SqlToken } from './sqlTokenizer';
 import { completionName } from './types';
 
@@ -28,7 +29,7 @@ export interface CatalogTable {
 }
 
 export interface ColumnCatalog {
-    dialect: 'sqlite' | 'postgres' | 'mysql';
+    dialect: SqlDialect;
     /** Postgres: where an unqualified table name resolves. */
     defaultSchema: string | null;
     tables: CatalogTable[];
@@ -170,8 +171,8 @@ export function findTable(catalog: ColumnCatalog, ref: TableRef): CatalogTable |
         const name = ref.table.name.toLowerCase();
         return catalog.tables.find((t) => t.table.toLowerCase() === name) ?? null;
     }
-    if (catalog.dialect === 'mysql') {
-        // MySQL: names compare without case on most servers, columns always.
+    if (catalog.dialect === 'mysql' || catalog.dialect === 'mssql') {
+        // Names compare without case on most servers of both, and columns always in MySQL.
         const table = ref.table.name.toLowerCase();
         const schema = ref.schema?.name.toLowerCase() ?? (catalog.defaultSchema ?? '').toLowerCase();
         return (
@@ -179,7 +180,7 @@ export function findTable(catalog: ColumnCatalog, ref: TableRef): CatalogTable |
             (ref.schema ? null : catalog.tables.find((t) => t.table.toLowerCase() === table) ?? null)
         );
     }
-    const fold = (p: NamePart) => (p.quoted ? p.name : p.name.toLowerCase());
+    const fold = (p: NamePart) => (p.quoted ? p.name : catalog.dialect === 'oracle' ? p.name.toUpperCase() : p.name.toLowerCase());
     const table = fold(ref.table);
     if (ref.schema) {
         const schema = fold(ref.schema);
@@ -192,8 +193,14 @@ export function findTable(catalog: ColumnCatalog, ref: TableRef): CatalogTable |
 }
 
 /** A name as the statement wrote it, quoted again if it was quoted there. */
-function written(part: NamePart): string {
-    return part.quoted ? `"${part.name.replace(/"/g, '""')}"` : part.name;
+function written(part: NamePart, dialect: SqlDialect): string {
+    return part.quoted ? quoteName(part.name, dialect) : part.name;
+}
+
+/** What a list of names shows: Oracle's in small letters where they can be written so. */
+function shown(name: string, dialect: SqlDialect): string {
+    const plain = dialect === 'oracle' ? completionName(name, dialect) : name;
+    return plain.startsWith('"') ? name : plain;
 }
 
 /** One entry per column name across the whole catalog, for a statement with no FROM yet. */
@@ -207,7 +214,7 @@ function everyColumn(catalog: ColumnCatalog, key: (name: string) => string): Col
         }
     }
     return [...byName.values()].map(({ column, tables }) => ({
-        label: column.name,
+        label: shown(column.name, catalog.dialect),
         apply: completionName(column.name, catalog.dialect),
         detail: tables.length === 1 ? `${tables[0]} · ${column.type}` : `${tables[0]} +${tables.length - 1}`,
         boost: 0,
@@ -224,7 +231,7 @@ export function columnOptions(catalog: ColumnCatalog, statement: string, offset:
     if (tokens[0]?.kind === 'word' && tokens[0].value === 'CREATE') return null;
     if (positionAt(tokens, offset) !== 'column') return null;
 
-    const key = (name: string) => (catalog.dialect === 'postgres' ? name : name.toLowerCase());
+    const key = (name: string) => (catalog.dialect === 'postgres' || catalog.dialect === 'oracle' ? name : name.toLowerCase());
     const scoped: { ref: TableRef; table: CatalogTable }[] = [];
     for (const ref of readTables(tokens, statement)) {
         const table = findTable(catalog, ref);
@@ -246,14 +253,14 @@ export function columnOptions(catalog: ColumnCatalog, statement: string, offset:
                 // Labelled with the bare name so typing `i` finds `o.id`:
                 // a one-letter query only matches the start of a label.
                 options.push({
-                    label: column.name,
-                    display: `${qualifier.name}.${column.name}`,
-                    apply: `${written(qualifier)}.${name}`,
+                    label: shown(column.name, catalog.dialect),
+                    display: `${qualifier.name}.${shown(column.name, catalog.dialect)}`,
+                    apply: `${written(qualifier, catalog.dialect)}.${name}`,
                     detail: `${table.table} · ${column.type}`,
                     boost: 2,
                 });
             } else {
-                options.push({ label: column.name, apply: name, detail: `${table.table} · ${column.type}`, boost: 2 });
+                options.push({ label: shown(column.name, catalog.dialect), apply: name, detail: `${table.table} · ${column.type}`, boost: 2 });
             }
         }
     }

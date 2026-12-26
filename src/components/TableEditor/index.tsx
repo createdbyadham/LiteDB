@@ -62,7 +62,6 @@ import { copyText } from '@/lib/clipboard';
 import {
   FILTER_OPS,
   primaryKeyColumns,
-  quoteIdent,
   type ColumnFilter,
   type ColumnInfo,
   type FilterOp,
@@ -281,12 +280,15 @@ const TableEditor = ({
 
   const copyRows = async (rows: RowData[], format: CopyFormat) => {
     try {
-      const text = formatRows(
-        columns,
-        rows.map((row) => columns.map((c) => row[c])),
-        format,
-        { dialect, table: client.qualified(tableName), quotedColumns: columns.map((c) => quoteIdent(c, 'column', dialect)) },
-      );
+      const text =
+        format === 'insert'
+          ? await client.insertScript(tableName, columns, rows)
+          : formatRows(
+              columns,
+              rows.map((row) => columns.map((c) => row[c])),
+              format,
+              { dialect },
+            );
       await copyText(text);
       toast({ title: 'Copied', description: `${rows.length.toLocaleString()} ${rows.length === 1 ? 'row' : 'rows'} as ${COPY_FORMATS.find((f) => f.value === format)?.label.split(' (')[0]}.` });
     } catch (error) {

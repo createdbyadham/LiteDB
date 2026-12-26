@@ -94,8 +94,10 @@ export function masksAnything(masking: Masking): boolean {
 }
 
 /** The engines' own tables that keep samples of other tables' values, and the columns they keep them in. */
-const STATISTICS_TABLE = /(^|\.)(pg_stats(_ext(_exprs)?)?|pg_statistic(_ext_data)?|sqlite_stat[34]|column_statistics|column_stats)$/i;
-const STATISTICS_VALUES = /^(most_common_(vals|base_freqs|elems)|histogram_bounds|range_bounds_histogram|stavalues\d|stxd(mcv|expr)|sample|histogram|min_value|max_value)$/i;
+const STATISTICS_TABLE = /(^|\.)(pg_stats(_ext(_exprs)?)?|pg_statistic(_ext_data)?|sqlite_stat[34]|column_statistics|column_stats|(all|dba|user)_(tab|part|subpart)_(histograms|columns|cols|col_statistics)|(all|dba|user)_(part|subpart)_col_statistics)$/i;
+const STATISTICS_VALUES = /^(most_common_(vals|base_freqs|elems)|histogram_bounds|range_bounds_histogram|stavalues\d|stxd(mcv|expr)|sample|histogram|min_value|max_value|low_value|high_value|endpoint_value|endpoint_actual_value(_raw)?)$/i;
+/** SQL Server's, which come from a function or from DBCC SHOW_STATISTICS and not from a table. */
+const SAMPLED_KEY = /^range_hi(gh)?_key$/i;
 
 /** The strictest choice that conceals a column of this name in any table. */
 function concealedAnywhere(rules: MaskRules, column: string): ColumnChoice | undefined {
@@ -111,7 +113,7 @@ function concealedAnywhere(rules: MaskRules, column: string): ColumnChoice | und
  * they chose for a column of that name in any table counts.
  */
 export function levelBy(rules: MaskRules, column: string, tables: string[], isTable: (table: string) => boolean = () => true): ColumnLevel {
-    if (STATISTICS_VALUES.test(column) && tables.some((t) => STATISTICS_TABLE.test(t))) return 'hide';
+    if (SAMPLED_KEY.test(column) || (STATISTICS_VALUES.test(column) && tables.some((t) => STATISTICS_TABLE.test(t)))) return 'hide';
     const choiceOf = (table: string, name: string): ColumnChoice | undefined =>
         rules.columns[`${table}.${name}`.toLowerCase()] ?? (isTable(table) ? undefined : concealedAnywhere(rules, name));
     if (rules.auto) return levelAcross(column, tables, choiceOf);

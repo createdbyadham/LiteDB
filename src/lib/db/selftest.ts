@@ -80,6 +80,10 @@ import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
 import { runScriptWithUndo, statementOutcomes } from './runWithUndo';
 import { structureChecks } from './structureChecks';
 import { sampleGuideChecks } from './sampleGuideChecks';
+import { scriptCallChecks } from './scriptCallChecks';
+import { largeUndoChecks } from './largeUndoChecks';
+import { scriptServerChecks } from './scriptServerChecks';
+import { openMySqlForTests, openPostgresForTests } from './serverTestDriver';
 import { defaultExpression, editDefinition, readDefinition } from './structure';
 import type { RunError, RunOptions, RunResponse, StatementResult } from './native';
 import type { UndoCollector } from './undoCapture';
@@ -134,6 +138,7 @@ import {
 } from '../privacy/requests';
 import { askStarChecks } from '../askStar/selftest';
 import { asTheAppReads } from './mysqlAppRows';
+import { dialectChecks } from './dialectChecks';
 import { mysqlTextChecks } from './mysqlTextChecks';
 import { pgTypeChecks } from './pgTypeChecks';
 import { privacyServerChecks } from './privacyServerChecks';
@@ -398,12 +403,12 @@ equal('type families', [typeFamily('character varying(20)'), typeFamily('serial'
 for (const type of ["enum('print','web')", "set('boolean','real')", "ENUM('floating','doubles','numeric','decimal','money','serial')", "enum('it''s an int','json')"]) {
     equal(`${type} holds text, whatever its values say`, [typeFamily(type), parseCellText(col(type), 'web')], ['text', { ok: true, value: 'web' }]);
 }
-for (const type of ['maintenance_status', 'sprint', '"Print Int"', 'crm.real_estate', 'boolean_like', 'json_kind', 'integer[]', 'INT4[]', 'numeric(10,2)[]', 'boolean[]', 'jsonb[]', 'int8range', 'int4multirange', 'numrange']) {
+for (const type of ['maintenance_status', 'sprint', '"Print Int"', 'crm.real_estate', 'number_plate', 'boolean_like', 'json_kind', 'integer[]', 'INT4[]', 'numeric(10,2)[]', 'boolean[]', 'jsonb[]', 'int8range', 'int4multirange', 'numrange']) {
     equal(`Postgres ${type} is edited as text`, typeFamily(type), 'text');
 }
 const FAMILIES: Record<string, string[]> = {
     integer: ['INTEGER', 'INT', 'int2', 'int4', 'int8', 'INT64', 'uint32', 'smallint', 'bigint(20) unsigned', 'mediumint', 'tinyint(1) unsigned', 'int(10) unsigned zerofill', 'UNSIGNED BIG INT', 'LONG INTEGER', 'serial', 'bigserial', 'SMALLSERIAL'],
-    number: ['REAL', 'FLOAT', 'float8', 'FLOATING POINT', 'double', 'double precision', 'DOUBLE UNSIGNED', 'numeric', 'numeric(10,2)', 'DECIMAL(10,2) unsigned', 'money'],
+    number: ['REAL', 'FLOAT', 'float8', 'FLOATING POINT', 'double', 'double precision', 'DOUBLE UNSIGNED', 'numeric', 'numeric(10,2)', 'DECIMAL(10,2) unsigned', 'money', 'smallmoney', 'NUMBER', 'NUMBER(10,2)', 'BINARY_DOUBLE'],
     boolean: ['bool', 'BOOLEAN'],
     json: ['json', 'JSONB'],
     text: ['point', 'interval', 'INTERVAL DAY', 'varchar(20)', 'timestamp with time zone', 'uuid', 'vector(3)', 'BLOB', ''],
@@ -1675,6 +1680,10 @@ async function runnerChecks(): Promise<void> {
         },
     };
     const collector = {
+        altered: false,
+        keepCatalog() {},
+        catalogHeld: async () => true,
+        mayGoOn: async () => true,
         async transactionEnded() {},
         setInTransaction(inTransaction: boolean) {
             events.push(`in transaction: ${inTransaction}`);
@@ -2075,7 +2084,19 @@ function sqlFileChecks(): void {
         'UNLOCK TABLES;',
     ].join('\n');
     const mysql = planOf(mysqlDump, 'mysql');
-    equal('a mysqldump file runs as written, since MySQL commits at its statements', [mysql.transaction, mysql.asWritten], [false, 'mysql-commits']);
+    equal('a mysqldump file runs as written, since MySQL commits at its statements', [mysql.transaction, mysql.asWritten], [false, 'commits']);
+    // SQL*Plus and sqlcmd files: Oracle needs no BEGIN, and a T-SQL BEGIN alone opens a block.
+    const shape = (text: string, dialect: SqlDialect) => {
+        const { transaction, asWritten, unwrapped, statements } = planOf(text, dialect);
+        return [transaction, asWritten, unwrapped, statements.length];
+    };
+    equal('an Oracle file of rows and a COMMIT is one transaction', shape("INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nCOMMIT;\n", 'oracle'), [true, null, true, 2]);
+    equal('one with tables runs as written, since Oracle commits at them', shape('CREATE TABLE t (a NUMBER);\nINSERT INTO t VALUES (1);\nCOMMIT;\n', 'oracle'), [false, 'commits', false, 3]);
+    equal('so does one that commits partway', shape('INSERT INTO t VALUES (1);\nCOMMIT;\nINSERT INTO t VALUES (2);\nCOMMIT;\n', 'oracle'), [false, 'transactions', false, 4]);
+    equal('a PL/SQL block is not the start of a transaction', shape("BEGIN\n  INSERT INTO t VALUES (1);\nEND;\n/\nINSERT INTO t VALUES (2);\n", 'oracle'), [true, null, false, 2]);
+    equal('a SQL Server file with tables is one transaction', shape('BEGIN TRANSACTION;\nCREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\nCOMMIT TRANSACTION;\nGO\n', 'mssql'), [true, null, true, 2]);
+    equal('a T-SQL block is not the start of one', shape('BEGIN\n  INSERT INTO t VALUES (1);\nEND\nGO\nINSERT INTO t VALUES (2);\n', 'mssql'), [true, null, false, 2]);
+    equal('CREATE DATABASE runs outside one', shape('CREATE DATABASE d;\nGO\nCREATE TABLE t (a INT);\n', 'mssql'), [false, 'commits', false, 2]);
     const drops = describeSqlFile(mysql.statements).find((g) => g.label.startsWith('Drops'));
     equal('its DROP reads as destructive, the table without its quotes', [drops?.label, drops?.kind, drops?.tables], ['Drops 1 table', 'destructive', ['t']]);
     equal('MySQL rows alone still run in one transaction', planOf('INSERT INTO t VALUES (1);\nUPDATE t SET a = 2 WHERE id = 1;', 'mysql').transaction, true);
@@ -2792,8 +2813,16 @@ void privacyChecks()
     .then(mysqlClientChecks)
     .then(() => mysqlTextChecks(check, equal))
     .then(() => pgTypeChecks(check, equal))
+    .then(() => dialectChecks(check))
     .then(() => structureChecks(check))
     .then(() => sampleGuideChecks(check, equal))
+    .then(() => scriptCallChecks(check, equal))
+    .then(() => largeUndoChecks(check))
+    .then(async () => {
+        const { EVAL_POSTGRES_URL: postgres, EVAL_MYSQL_URL: mysql } = process.env;
+        if (postgres) await scriptServerChecks(check, 'postgres', () => openPostgresForTests(postgres));
+        if (mysql) await scriptServerChecks(check, 'mysql', () => openMySqlForTests(mysql));
+    })
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);
