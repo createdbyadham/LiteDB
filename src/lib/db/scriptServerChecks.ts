@@ -62,6 +62,11 @@ export async function scriptServerChecks(check: Check, dialect: Server, open: ()
     };
     /** Oracle notes a change to the second. Right after one it reads the catalog again, to be safe. */
     const settled = () => new Promise((done) => setTimeout(done, dialect === 'oracle' ? 3100 : 0));
+    /** A change by someone else, and the second it was made in over: a run that begins within it cannot tell it from a later one, and is taken back once more. */
+    const changes = async (...sqls: string[]) => {
+        for (const sql of sqls) await other.rows(sql);
+        if (dialect === 'oracle') await new Promise((done) => setTimeout(done, 1100));
+    };
     const look = async (tables = TABLES.slice(1)) => JSON.stringify(await Promise.all(tables.map(async (t) => (await other.rows(`SELECT * FROM ${t} WHERE v <> 0 OR ${t === 'lc_big' ? 'id > 6000' : '1 = 1'} ORDER BY 1, 2`)).map((r) => r.map(String)))));
 
     const globals = globalThis as unknown as Record<string, unknown>;
@@ -141,7 +146,7 @@ export async function scriptServerChecks(check: Check, dialect: Server, open: ()
         });
         await part('someone adds a trigger to a table the script has yet to write: what it writes is undone too', async () => {
             const start = await look();
-            const { response, records, tries, said } = await run(script, { at: third, work: async (time) => time === 1 && other.rows(TRIGGER[dialect]) });
+            const { response, records, tries, said } = await run(script, { at: third, work: async (time) => time === 1 && changes(TRIGGER[dialect]) });
             const did = await look();
             const during = tablesOf(records[3]);
             // SQL Server switches the trigger off while it undoes, so it has to be there.
@@ -153,18 +158,15 @@ export async function scriptServerChecks(check: Check, dialect: Server, open: ()
             const start = await look();
             const { response, records, tries, said } = await run([...updates(3), 'DELETE FROM lc_late WHERE id = 2'], {
                 at: third,
-                work: async (time) => {
-                    if (time > 1) return;
-                    await other.rows('CREATE TABLE lc_kid (id INT PRIMARY KEY, v INT, late INT, FOREIGN KEY (late) REFERENCES lc_late (id) ON DELETE CASCADE)');
-                    await other.rows('INSERT INTO lc_kid VALUES (1, 1, 2)');
-                },
+                work: async (time) =>
+                    time === 1 && changes('CREATE TABLE lc_kid (id INT PRIMARY KEY, v INT, late INT, FOREIGN KEY (late) REFERENCES lc_late (id) ON DELETE CASCADE)', 'INSERT INTO lc_kid VALUES (1, 1, 2)'),
             });
             await undoAll(records);
             const kids = (await other.rows('SELECT COUNT(*) FROM lc_kid'))[0][0];
             return [!response.errors.length && tries === 2 && Number(kids) === 1 && (await look()) === start, `${tries} tries; ${said}; ${kids} rows; ${tablesOf(records[3])}`];
         });
         await part('a column it was going to keep is dropped meanwhile: the script still runs', async () => {
-            const { response, records, tries, said } = await run(script, { at: third, work: async (time) => time === 1 && other.rows('ALTER TABLE lc_late DROP COLUMN extra') });
+            const { response, records, tries, said } = await run(script, { at: third, work: async (time) => time === 1 && changes('ALTER TABLE lc_late DROP COLUMN extra') });
             await undoAll(records);
             return [!response.errors.length && tries === 2 && Number((await other.rows('SELECT COUNT(*) FROM lc_late WHERE v = 0'))[0][0]) === 3, `${tries} tries; ${said}`];
         });
