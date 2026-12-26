@@ -80,6 +80,10 @@ import { nameParts, withReturning } from '../../../mcp/src/undoCapture';
 import { runScriptWithUndo, statementOutcomes } from './runWithUndo';
 import { structureChecks } from './structureChecks';
 import { sampleGuideChecks } from './sampleGuideChecks';
+import { scriptCallChecks } from './scriptCallChecks';
+import { largeUndoChecks } from './largeUndoChecks';
+import { scriptServerChecks } from './scriptServerChecks';
+import { openMySqlForTests, openPostgresForTests } from './serverTestDriver';
 import { defaultExpression, editDefinition, readDefinition } from './structure';
 import type { RunError, RunOptions, RunResponse, StatementResult } from './native';
 import type { UndoCollector } from './undoCapture';
@@ -1676,6 +1680,10 @@ async function runnerChecks(): Promise<void> {
         },
     };
     const collector = {
+        altered: false,
+        keepCatalog() {},
+        catalogHeld: async () => true,
+        mayGoOn: async () => true,
         async transactionEnded() {},
         setInTransaction(inTransaction: boolean) {
             events.push(`in transaction: ${inTransaction}`);
@@ -2808,6 +2816,13 @@ void privacyChecks()
     .then(() => dialectChecks(check))
     .then(() => structureChecks(check))
     .then(() => sampleGuideChecks(check, equal))
+    .then(() => scriptCallChecks(check, equal))
+    .then(() => largeUndoChecks(check))
+    .then(async () => {
+        const { EVAL_POSTGRES_URL: postgres, EVAL_MYSQL_URL: mysql } = process.env;
+        if (postgres) await scriptServerChecks(check, 'postgres', () => openPostgresForTests(postgres));
+        if (mysql) await scriptServerChecks(check, 'mysql', () => openMySqlForTests(mysql));
+    })
     .catch((error: unknown) => {
         failures++;
         process.stdout.write(`  FAIL the suggester checks threw, ${String(error)}\n`);

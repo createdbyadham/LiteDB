@@ -445,5 +445,29 @@ export async function undoEdges(check: Check, server: TestServer, dialect: Diale
     if (!ora) {
         await case_('a TOP that says less than its WHERE', `UPDATE TOP (2) lu_many SET n = 4 WHERE id > 5990`);
     }
+    // Rows that go, or change, with others by a foreign key.
+    await server.rows('DROP TABLE lu_many' + (ora ? ' PURGE' : ''));
+    if (ora) {
+        for (const sql of [
+            `CREATE TABLE lu_tree (id INT PRIMARY KEY, boss INT REFERENCES lu_tree (id) ON DELETE CASCADE, lead_id INT REFERENCES lu_tree (id) ON DELETE SET NULL)`,
+            `CREATE TABLE lu_leaf (id INT PRIMARY KEY, tree INT REFERENCES lu_tree (id) ON DELETE CASCADE)`,
+            `INSERT INTO lu_tree SELECT LEVEL, NULL, NULL FROM dual CONNECT BY LEVEL <= 6000`,
+            `INSERT INTO lu_leaf SELECT LEVEL, LEVEL FROM dual CONNECT BY LEVEL <= 6000`,
+            `UPDATE lu_tree SET boss = CASE WHEN id <= 110 THEN 100 WHEN id <= 115 THEN 101 ELSE 111 END WHERE id BETWEEN 101 AND 116`,
+            `UPDATE lu_tree SET lead_id = 111 WHERE id BETWEEN 201 AND 205`,
+        ]) await server.rows(sql);
+        await case_('a delete that takes three levels of its own large table along, and what refers to those', `DELETE FROM lu_tree WHERE id = 100`);
+        await case_('an update of a row that others of its large table refer to', `UPDATE lu_tree SET boss = 3 WHERE id = 100`);
+    } else {
+        for (const sql of [
+            `CREATE TABLE lu_head (id INT PRIMARY KEY, name VARCHAR(20))`,
+            `CREATE TABLE lu_part (id INT PRIMARY KEY, head INT REFERENCES lu_head (id) ON UPDATE CASCADE ON DELETE CASCADE)`,
+            `INSERT INTO lu_head VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')`,
+            `INSERT INTO lu_part VALUES (1, 1), (2, 2), (3, 3), (4, 4), (11, 1)`,
+        ]) await server.rows(sql);
+        await case_('a key and a value, with rows that refer to it', `UPDATE lu_head SET id = 9, name = 'z' WHERE id = 1`);
+        await case_('keys that all move by one, with rows that refer to them', `UPDATE lu_head SET id = id - 1 WHERE id <= 4`);
+        await case_('the same with a value', `UPDATE lu_head SET id = id - 1, name = 'z' WHERE id <= 4`);
+    }
     await clearUndo(server, dialect);
 }

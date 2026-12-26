@@ -29,8 +29,12 @@ export interface TableShape {
     triggers: { name: string; sql: string }[];
     /** Foreign keys out of it, to order the restoring writes by. */
     parents: string[];
-    /** Foreign keys into it whose rule changes or deletes the rows that refer to it. */
-    children: { table: string; columns: string[]; refs: string[] }[];
+    /**
+     * Foreign keys into it, its own among them, whose rule changes or deletes
+     * the rows that refer to it. `deletes`: those go with it. Not told, nor its
+     * own listed, in records of 2.14.0 and before.
+     */
+    children: { table: string; columns: string[]; refs: string[]; deletes?: boolean }[];
     /** Foreign keys to itself. MySQL checks them row by row, so there rows have an order. */
     self: { columns: string[]; refs: string[] }[];
     /** A column that counts by itself and takes no other value unless told to: GENERATED ALWAYS, or SQL Server's IDENTITY. */
@@ -42,6 +46,7 @@ export interface TableShape {
 export interface TableChange extends TableShape {
     added: Row[];
     removed: Row[];
+    /** Found by the key of `after`. That of `before` is another one where a row is known to have moved. */
     changed: { before: Row; after: Row }[];
 }
 
@@ -98,6 +103,155 @@ export function diffRows(shape: TableShape, before: Row[], after: Row[]): TableC
     }
     change.removed.push(...were.values());
     return change;
+}
+
+/** A value may be written with quotes and without. */
+const text = (values: string[]) => values.map((v) => v.replace(/^'([\s\S]*)'$/, '$1')).join(SEP);
+
+type Pair = TableChange['changed'][number];
+const moves = (t: TableShape, c: Pair) => t.key.length > 0 && at(t, c.before) !== at(t, c.after);
+
+/**
+ * The order in which rows can get the key they had back, one at a time: each
+ * after the one that has that key now. `round`: those that swapped keys in a
+ * circle, of which none can go first.
+ */
+function freeFirst(t: TableShape, changed: Pair[]): { order: Pair[]; round: Set<Pair> } {
+    const moving = changed.filter((c) => moves(t, c));
+    const holder = new Map(moving.map((c) => [at(t, c.after), c]));
+    const order = changed.filter((c) => !moves(t, c));
+    const round = new Set<Pair>();
+    const done = new Set<Pair>();
+    for (const start of moving) {
+        const chain: Pair[] = [];
+        let c: Pair | undefined = start;
+        for (; c && !done.has(c); c = holder.get(at(t, c.before))) {
+            chain.push(c);
+            done.add(c);
+        }
+        if (c === start) for (const one of chain) round.add(one);
+        order.push(...chain.reverse());
+    }
+    return { order, round };
+}
+
+/**
+ * What turned `before` into `after`, with each row that is known to have
+ * another key now as one row changed rather than one gone and one added, so
+ * that it is changed back and what refers to it follows. `known` holds their
+ * keys before and after.
+ */
+export function diffMoved(shape: TableShape, before: Row[], after: Row[], known: [string[], string[]][]): TableChange {
+    const byKey = (rows: Row[]) => new Map(rows.map((row) => [text(shape.key.map((k) => row[shape.columns.indexOf(k)])), row]));
+    const were = byKey(before);
+    const are = byKey(after);
+    const found = known.flatMap(([from, to]): Pair[] => {
+        const was = were.get(text(from));
+        const is = are.get(text(to));
+        return was && is && moves(shape, { before: was, after: is }) ? [{ before: was, after: is }] : [];
+    });
+    // In a circle, every key is still there: the rows are told apart by it as they are now.
+    const { round } = freeFirst(shape, found);
+    const pairs = found.filter((c) => !round.has(c));
+    const paired = new Set(pairs.flatMap((c) => [c.before, c.after]));
+    const change = diffRows(shape, before.filter((r) => !paired.has(r)), after.filter((r) => !paired.has(r)));
+    return { ...change, changed: [...change.changed, ...pairs] };
+}
+
+/** Foreign keys into a table that act on the rows that refer to it, its own among them. */
+const links = (t: TableShape): TableShape['children'] => {
+    const own = t.children.some((c) => c.table === t.name) ? [] : t.self.map((s) => ({ table: t.name, ...s }));
+    return [...t.children, ...own];
+};
+
+/** What a row has in these columns, or null when one of them is not kept. */
+function reader(t: TableShape, columns: string[]): ((row: Row) => string[]) | null {
+    const at = columns.map((c) => t.columns.indexOf(c));
+    return at.includes(-1) ? null : (row) => at.map((i) => row[i]);
+}
+
+/**
+ * The keys that rows of `t` had and have now, going by the rows elsewhere that
+ * followed them: whatever refers to a row says which one it became.
+ */
+export function followed(t: TableShape, before: Row[], after: Row[], others: { shape: TableShape; before: Row[]; after: Row[] }[]): [string[], string[]][] {
+    const key = reader(t, t.key);
+    // A number the database gives by itself cannot be written back into the row.
+    if (!t.key.length || !key || t.identity) return [];
+    const to = new Map<string, string>();
+    const from = new Map<string, string>();
+    const known: [string[], string[]][] = [];
+    for (const link of links(t)) {
+        const child = others.find((o) => o.shape.name === link.table);
+        const refs = reader(t, link.refs);
+        const at = child && reader(child.shape, link.columns);
+        const id = child?.shape.key.length ? reader(child.shape, child.shape.key) : null;
+        if (!child || !refs || !at || !id) continue;
+        const byRefs = (rows: Row[]) => new Map(rows.map((r) => [text(refs(r)), r]));
+        const were = byRefs(before);
+        const are = byRefs(after);
+        const child0 = new Map(child.before.map((r) => [text(id(r)), r]));
+        const steps: [string, string][] = [];
+        /** What a row refers to before and after is still there, or another by the same name. */
+        const stays = new Set<string>();
+        for (const row of child.after) {
+            const was = child0.get(text(id(row)));
+            if (!was || at(was).includes('NULL') || at(row).includes('NULL')) continue;
+            const [a, b] = [text(at(was)), text(at(row))];
+            if (a === b) stays.add(a);
+            else steps.push([a, b]);
+        }
+        for (const [a, b] of steps) {
+            const was = were.get(a);
+            const is = are.get(b);
+            if (!was || !is || stays.has(a) || stays.has(b)) continue;
+            // Its own rows may have moved too, and are then not told apart by their key: only where one is gone and one is new.
+            if (link.table === t.name && (are.has(a) || were.has(b))) continue;
+            const [k, l] = [text(key(was)), text(key(is))];
+            if (k === l || to.has(k) || from.has(l)) continue;
+            to.set(k, l);
+            from.set(l, k);
+            known.push([key(was), key(is)]);
+        }
+    }
+    return known;
+}
+
+/**
+ * With each row that was given another key as one row changed, where what is
+ * saved tells: by what followed it, or by being the same but for its key. It
+ * is then changed back, and what refers to it follows rather than being
+ * orphaned or deleted.
+ */
+function paired(t: TableChange, tables: TableChange[]): TableChange {
+    if (!t.key.length || !t.added.length || !t.removed.length) return t;
+    let out = t;
+    // Saved before LiteDB told which row became which.
+    if (!t.changed.some((c) => moves(t, c))) {
+        const others = tables.map((x) => ({ shape: x, before: x.changed.map((c) => c.before), after: x.changed.map((c) => c.after) }));
+        const known = followed(t, t.removed, t.added, others);
+        if (known.length) out = { ...t, ...diffMoved(t, [...t.removed, ...t.changed.map((c) => c.before)], [...t.added, ...t.changed.map((c) => c.after)], known) };
+    }
+    // Its own number is the one thing about a row that never changes there.
+    if (out.added.length > CHUNK || (t.identityColumn && t.key.includes(t.identityColumn))) return out;
+    const rest = (row: Row) => row.filter((_, i) => !t.key.includes(t.columns[i])).join(SEP);
+    const alike = (rows: Row[]) => {
+        const by = new Map<string, Row[]>();
+        for (const row of rows) by.set(rest(row), [...(by.get(rest(row)) ?? []), row]);
+        return by;
+    };
+    const added = alike(out.added);
+    const pairs: Pair[] = [];
+    for (const [same, gone] of alike(out.removed)) {
+        const now = added.get(same);
+        // A lone pair is one row moved even when only its key is left to tell.
+        if (gone.length === 1 && now?.length === 1) pairs.push({ before: gone[0], after: now[0] });
+    }
+    const { round } = freeFirst(t, pairs);
+    const mine = pairs.filter((c) => !round.has(c));
+    if (!mine.length) return out;
+    const taken = new Set(mine.flatMap((c) => [c.before, c.after]));
+    return { ...out, added: out.added.filter((x) => !taken.has(x)), removed: out.removed.filter((x) => !taken.has(x)), changed: [...out.changed, ...mine] };
 }
 
 export const isEmpty = (t: TableChange): boolean => t.added.length + t.removed.length + t.changed.length === 0;
@@ -254,7 +408,8 @@ export function stateQueries(change: Change, dialect: SqlDialect): StateQuery[] 
     const out: StateQuery[] = [];
     change.schema?.guards.forEach((g, index) => out.push({ sql: g.sql, table: -1, kind: 'guard', index }));
     change.tables.forEach((t, table) => {
-        const rows = [...t.added, ...t.removed, ...t.changed.map((c) => c.after)];
+        // Where a row is to go back to another key, whether that one is free.
+        const rows = [...t.added, ...t.removed, ...t.changed.flatMap((c) => (moves(t, c) ? [c.after, c.before] : [c.after]))];
         if (t.key.length === 0) {
             // Several at a time where a trip to the server is long, each kind of row once.
             const size = dialect === 'mssql' || dialect === 'oracle' ? 50 : 1;
@@ -350,12 +505,13 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         }
     }
 
-    const now = change.tables.map(() => [] as Row[]);
+    const tables = change.tables.map((t) => paired(t, change.tables));
+    const now = tables.map(() => [] as Row[]);
     queries.forEach((q, i) => {
         if (q.kind === 'rows') now[q.table].push(...results[i].map((r) => r.map(String)));
     });
     let skipped = 0;
-    const applied: TableChange[] = change.tables.map((t, i) => {
+    const applied: TableChange[] = tables.map((t, i) => {
         const held = new Map<string, Row>();
         const spare = new Map<string, number>();
         for (const row of now[i]) {
@@ -383,21 +539,27 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         };
         const added = keep(t.added, (row) => (t.key.length ? held.get(at(t, row))?.join(SEP) === row.join(SEP) : take(row)));
         const out = new Set(added.map((row) => at(t, row)));
-        return {
-            ...t,
-            added,
-            removed: keep(t.removed, (row) => !t.key.length || !held.has(at(t, row)) || out.has(at(t, row))),
-            changed: keep(t.changed, (c) => {
-                const row = held.get(at(t, c.after));
-                return !!row && c.after.every((v, n) => v === c.before[n] || v === row[n]);
-            }),
-        };
+        /** Keys that rows before it in the list have given back. */
+        const free = new Set<string>();
+        const changed = keep(freeFirst(t, t.changed).order, (c) => {
+            const row = held.get(at(t, c.after));
+            const from = at(t, c.before);
+            if (moves(t, c) && held.has(from) && !out.has(from) && !free.has(from)) return false;
+            const still = !!row && c.after.every((v, n) => v === c.before[n] || v === row[n]);
+            if (still && moves(t, c)) free.add(at(t, c.after));
+            return still;
+        });
+        const removed = keep(t.removed, (row) => {
+            const key = at(t, row);
+            return !t.key.length || !held.has(key) || out.has(key) || free.has(key);
+        });
+        return { ...t, added, removed, changed };
     });
 
     // Deleting a row may take others with it. Only ones this change made may go.
     for (const [q, query] of queries.entries()) {
         if (query.kind !== 'child') continue;
-        const child = change.tables[query.table].children[query.index];
+        const child = tables[query.table].children[query.index];
         const own = applied.find((x) => x.name === child.table);
         const mine = new Set([...(own?.added ?? []), ...(own?.changed.map((c) => c.after) ?? [])].map((r) => (own?.key.length ? at(own, r) : r.join(SEP))));
         const others = own
@@ -430,30 +592,29 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         t.key.length ? t.key.map((k) => `${ident(k)} = ${row[t.columns.indexOf(k)]}`).join(' AND ') : wholeRow(t, row, dialect);
     const differing = (t: TableChange, from: Row, to: Row) => t.columns.flatMap((c, i): [string, string][] => (from[i] === to[i] ? [] : [[c, to[i]]]));
 
-    // A row whose key was changed: changed back as one row, so that what
-    // refers to it follows rather than being orphaned or deleted.
-    const moved = new Map<TableChange, { added: Set<Row>; removed: Set<Row> }>();
+    // A row that was there before and refers to one that is to go now: it gets
+    // what it referred to back first, or it would go too.
     for (const t of order) {
-        const pairs = { added: new Set<Row>(), removed: new Set<Row>() };
-        moved.set(t, pairs);
-        if (!t.key.length || !t.added.length || t.added.length > CHUNK) continue;
-        // Its own number is the one thing about a row that never changes there.
-        if (t.identityColumn && t.key.includes(t.identityColumn)) continue;
-        const rest = (row: Row) => row.filter((_, i) => !t.key.includes(t.columns[i])).join(SEP);
-        for (const gone of t.removed) {
-            const same = t.added.filter((a) => rest(a) === rest(gone));
-            const twins = t.removed.filter((r) => rest(r) === rest(gone));
-            // A lone pair is one row moved even when only its key is left to tell.
-            if (same.length !== 1 || twins.length !== 1) continue;
-            pairs.added.add(same[0]);
-            pairs.removed.add(gone);
-            statements.push(...updateRows(t.name, [{ set: differing(t, same[0], gone), where: where(t, same[0]) }], dialect));
+        if (!t.added.length) continue;
+        for (const link of links(t)) {
+            const child = live.find((x) => x.name === link.table);
+            const refs = reader(t, link.refs);
+            const its = child && reader(child, link.columns);
+            if (!child || !refs || !its) continue;
+            const leaving = new Set(t.added.map((r) => text(refs(r))));
+            const missing = new Set(t.removed.map((r) => text(refs(r))));
+            for (const c of child.changed.filter((x) => leaving.has(text(its(x.after))))) {
+                if (!missing.has(text(its(c.before)))) {
+                    const was = its(c.before);
+                    statements.push(...updateRows(child.name, [{ set: link.columns.map((n, i): [string, string] => [n, was[i]]), where: where(child, c.after) }], dialect));
+                } else if (link.deletes !== false) return refuse(`Rows of ${child.name} refer to what it added, and would be deleted with it.`);
+            }
         }
     }
 
     for (const t of [...order].reverse()) {
         // A row that refers to another in the same table goes before it.
-        const rows = rowsInOrder(t, t.added.filter((r) => !moved.get(t)?.added.has(r))).reverse();
+        const rows = rowsInOrder(t, t.added).reverse();
         if (t.key.length) {
             const parts = dialect === 'mysql' && t.self.length ? rows.map((r) => [r]) : chunks(rows);
             for (const part of parts) {
@@ -468,9 +629,26 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
             }
         }
     }
-    const after: string[] = [];
+    // Rows that have another key now get theirs back as they are, before others take the place they leave.
     for (const t of order) {
-        const rows = rowsInOrder(t, t.removed.filter((r) => !moved.get(t)?.removed.has(r)));
+        const back = t.changed.filter((c) => moves(t, c));
+        statements.push(...updateRows(t.name, back.map((c) => ({ set: differing(t, c.after, c.before).filter(([n]) => t.key.includes(n)), where: where(t, c.after) })), dialect));
+    }
+    const after: string[] = [];
+    const open: string[] = [];
+    for (const t of order) {
+        // Tables that refer to each other: what is not there yet is filled in once it is.
+        const later = order.slice(order.indexOf(t) + 1).flatMap((x) => x.children.flatMap((link) => {
+            const its = link.table === t.name && !link.columns.some((c) => t.key.includes(c)) && t.key.length ? reader(t, link.columns) : null;
+            const refs = reader(x, link.refs);
+            return its && refs && x.removed.length ? [{ columns: link.columns, its, coming: new Set(x.removed.map((r) => text(refs(r)))) }] : [];
+        }));
+        const rows = rowsInOrder(t, t.removed).map((row) => {
+            const wait = later.filter((l) => l.coming.has(text(l.its(row)))).flatMap((l) => l.columns);
+            if (!wait.length) return row;
+            open.push(...updateRows(t.name, [{ set: wait.map((c): [string, string] => [c, row[t.columns.indexOf(c)]]), where: where(t, row) }], dialect));
+            return row.map((v, i) => (wait.includes(t.columns[i]) ? 'NULL' : v));
+        });
         if (rows.length && dialect === 'oracle' && t.identityColumn) {
             // The one way to give such a column a number: for a moment it is one that may also be given.
             const modify = (when: string) => `ALTER TABLE ${t.name} MODIFY ${ident(t.identityColumn ?? '')} GENERATED ${when} AS IDENTITY`;
@@ -487,15 +665,20 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
             );
         }
     }
+    statements.push(...open);
     for (const t of order) {
-        statements.push(...updateRows(t.name, t.changed.map((c) => ({ set: differing(t, c.after, c.before), where: where(t, c.after) })), dialect));
+        const rest = t.changed.map((c) => {
+            const set = differing(t, c.after, c.before);
+            return moves(t, c) ? { set: set.filter(([n]) => !t.key.includes(n)), where: where(t, c.before) } : { set, where: where(t, c.after) };
+        });
+        statements.push(...updateRows(t.name, rest.filter((r) => r.set.length), dialect));
     }
     // Where triggers ran: rows they changed on the way are set to what they
     // were once more, now that nothing else is to come.
     if (triggersRun && live.some((t) => t.triggers.length)) {
         for (const t of live.filter((x) => !x.triggers.length)) {
             const all = (c: { before: Row }) => t.columns.flatMap((n, i): [string, string][] => (n === t.identityColumn ? [] : [[n, c.before[i]]]));
-            statements.push(...updateRows(t.name, t.changed.map((c) => ({ set: all(c), where: where(t, c.after) })), dialect));
+            statements.push(...updateRows(t.name, t.changed.map((c) => ({ set: all(c), where: where(t, c.before) })), dialect));
         }
     }
 
@@ -504,10 +687,7 @@ export function planChange(change: Change, dialect: SqlDialect, queries: StateQu
         else if (dialect === 'mssql') statements.push(`ALTER TABLE ${t.name} ENABLE TRIGGER ${t.triggers.map((x) => quoteName(x.name, dialect)).join(', ')}`);
         else for (const trigger of t.triggers) statements.push(trigger.sql);
     }
-    const counts = live.map((t) => {
-        const pairs = moved.get(t)?.added.size ?? 0;
-        return { table: t.name, back: t.removed.length - pairs, reset: t.changed.length + pairs, out: t.added.length - pairs };
-    });
+    const counts = live.map((t) => ({ table: t.name, back: t.removed.length, reset: t.changed.length, out: t.added.length }));
     const restore = counts.reduce((n, c) => n + c.back + c.reset + c.out, 0);
     const schema = change.schema;
     if (schema) {

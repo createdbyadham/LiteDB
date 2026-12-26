@@ -7,7 +7,7 @@
 import { isBytesType, isClrType, isNumberType, isOldDateType } from '../../src/lib/db/mssqlTypes';
 import { oracleKind, oracleTypeName } from '../../src/lib/db/oracleTypes';
 import { textLiteral } from '../../src/lib/sqlDialect';
-import type { ForeignKey, Table } from './undoModel';
+import type { ForeignKey, SchemaVersion, Table } from './undoModel';
 
 /** Where a catalog's rows go. A table not added is left out of everything that names it. */
 export interface ModelBuilder {
@@ -15,45 +15,51 @@ export interface ModelBuilder {
     add(schema: string, bare: string, kind: Table['kind'], visible: boolean, body?: string): Table;
     of(schema: unknown, bare: unknown): Table | undefined;
     key(table: Table | undefined, index: string, column: string, primary?: boolean): void;
-    fk(child: Table | undefined, name: string, parent: Table | undefined, column: string, ref: string, acts: boolean): ForeignKey | null;
+    fk(child: Table | undefined, name: string, parent: Table | undefined, column: string, ref: string, acts: boolean, deletes: boolean): ForeignKey | null;
     alias(name: string, schema: unknown, bare: unknown): void;
 }
 
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v));
 const yes = (v: unknown) => v === true || v === 'YES' || v === 'Y' || Number(v) === 1;
 
-export async function sqlServerModel(m: ModelBuilder): Promise<void> {
+/**
+ * Every table, view, trigger and foreign key with when it was last changed, as
+ * one value. Making, altering, renaming, switching off or dropping any of them,
+ * a column or an index changes it, and so does USE. Writing rows does not.
+ */
+const SCHEMA_VERSION = "SELECT CONCAT(DB_ID(), ' ', SCHEMA_ID(), ' ', COUNT(*), ' ', CONVERT(nvarchar(30), MAX(modify_date), 121), ' ', CHECKSUM_AGG(CHECKSUM(object_id, modify_date))) FROM sys.objects WHERE is_ms_shipped = 0";
+
+export async function sqlServerModel(m: ModelBuilder): Promise<SchemaVersion> {
     const mine = 'o.is_ms_shipped = 0';
-    // A bare name is looked for in the user's own schema, then in dbo.
-    for (const r of await m.rows(
-        `SELECT s.name, o.name, o.type, CASE WHEN s.name IN (SCHEMA_NAME(), N'dbo') THEN 1 ELSE 0 END, OBJECT_DEFINITION(o.object_id)
+    const version: SchemaVersion = { sql: SCHEMA_VERSION, was: str((await m.rows(SCHEMA_VERSION))[0]?.[0]) };
+    // At once: on the pool, each has a connection of its own. A bare name is looked for in the user's own schema, then in dbo.
+    const [objects, columns, keys, foreign, triggers] = await Promise.all([
+        m.rows(`SELECT s.name, o.name, o.type, CASE WHEN s.name IN (SCHEMA_NAME(), N'dbo') THEN 1 ELSE 0 END, OBJECT_DEFINITION(o.object_id)
          FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type IN ('U', 'V') AND ${mine}
-         ORDER BY CASE WHEN s.name = SCHEMA_NAME() THEN 0 ELSE 1 END, o.object_id`,
-    )) m.add(str(r[0]), str(r[1]), str(r[2]).trim() === 'V' ? 'view' : 'table', yes(r[3]), str(r[4]));
-    for (const r of await m.rows(
-        `SELECT s.name, o.name, c.name, CASE WHEN t.is_assembly_type = 1 THEN t.name ELSE COALESCE(TYPE_NAME(c.system_type_id), t.name) END,
+         ORDER BY CASE WHEN s.name = SCHEMA_NAME() THEN 0 ELSE 1 END, o.object_id`),
+        m.rows(`SELECT s.name, o.name, c.name, CASE WHEN t.is_assembly_type = 1 THEN t.name ELSE COALESCE(TYPE_NAME(c.system_type_id), t.name) END,
                 CASE WHEN c.is_computed = 1 OR c.generated_always_type > 0 OR TYPE_NAME(c.system_type_id) = 'timestamp' THEN 1 ELSE 0 END, c.is_identity
          FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id JOIN sys.types t ON t.user_type_id = c.user_type_id
-         WHERE o.type IN ('U', 'V') AND ${mine} ORDER BY c.object_id, c.column_id`,
-    )) {
+         WHERE o.type IN ('U', 'V') AND ${mine} ORDER BY c.object_id, c.column_id`),
+        m.rows(`SELECT s.name, o.name, i.name, COL_NAME(k.object_id, k.column_id), i.is_primary_key
+         FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id
+         WHERE i.is_unique = 1 AND i.has_filter = 0 AND i.is_disabled = 0 AND k.key_ordinal > 0 AND o.type = 'U' AND ${mine} ORDER BY i.is_primary_key DESC, i.object_id, i.index_id, k.key_ordinal`),
+        m.rows(`SELECT OBJECT_SCHEMA_NAME(f.parent_object_id), OBJECT_NAME(f.parent_object_id), f.name, OBJECT_SCHEMA_NAME(f.referenced_object_id), OBJECT_NAME(f.referenced_object_id),
+                COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id), f.delete_referential_action + f.update_referential_action, f.delete_referential_action
+         FROM sys.foreign_keys f JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id ORDER BY f.object_id, k.constraint_column_id`),
+        m.rows(`SELECT s.name, o.name, t.name, OBJECT_DEFINITION(t.object_id) FROM sys.triggers t JOIN sys.objects o ON o.object_id = t.parent_id JOIN sys.schemas s ON s.schema_id = o.schema_id
+         WHERE t.is_disabled = 0 AND t.is_ms_shipped = 0`),
+    ]);
+    for (const r of objects) m.add(str(r[0]), str(r[1]), str(r[2]).trim() === 'V' ? 'view' : 'table', yes(r[3]), str(r[4]));
+    for (const r of columns) {
         const table = m.of(r[0], r[1]);
         table?.columns.push({ name: str(r[2]), type: str(r[3]), generated: yes(r[4]) });
         if (table && yes(r[5])) table.identity = str(r[2]);
     }
-    for (const r of await m.rows(
-        `SELECT s.name, o.name, i.name, COL_NAME(k.object_id, k.column_id), i.is_primary_key
-         FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id
-         WHERE i.is_unique = 1 AND i.has_filter = 0 AND i.is_disabled = 0 AND k.key_ordinal > 0 AND o.type = 'U' AND ${mine} ORDER BY i.is_primary_key DESC, i.object_id, i.index_id, k.key_ordinal`,
-    )) m.key(m.of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
-    for (const r of await m.rows(
-        `SELECT OBJECT_SCHEMA_NAME(f.parent_object_id), OBJECT_NAME(f.parent_object_id), f.name, OBJECT_SCHEMA_NAME(f.referenced_object_id), OBJECT_NAME(f.referenced_object_id),
-                COL_NAME(k.parent_object_id, k.parent_column_id), COL_NAME(k.referenced_object_id, k.referenced_column_id), f.delete_referential_action + f.update_referential_action
-         FROM sys.foreign_keys f JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id ORDER BY f.object_id, k.constraint_column_id`,
-    )) m.fk(m.of(r[0], r[1]), str(r[2]), m.of(r[3], r[4]), str(r[5]), str(r[6]), Number(r[7]) > 0);
-    for (const r of await m.rows(
-        `SELECT s.name, o.name, t.name, OBJECT_DEFINITION(t.object_id) FROM sys.triggers t JOIN sys.objects o ON o.object_id = t.parent_id JOIN sys.schemas s ON s.schema_id = o.schema_id
-         WHERE t.is_disabled = 0 AND t.is_ms_shipped = 0`,
-    )) m.of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
+    for (const r of keys) m.key(m.of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
+    for (const r of foreign) m.fk(m.of(r[0], r[1]), str(r[2]), m.of(r[3], r[4]), str(r[5]), str(r[6]), Number(r[7]) > 0, Number(r[8]) === 1);
+    for (const r of triggers) m.of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
+    return version;
 }
 
 /** What Oracle's dictionary has about keys and indexes. Joined here: its views join slowly, the first time for seconds. */
@@ -85,7 +91,30 @@ export async function oracleKeys(rows: ModelBuilder['rows'], owners: string) {
 /** A line of code from the catalog. Oracle leaves a NUL at the end of a trigger it has renamed, which it then refuses to read back. */
 export const sourceLine = (text: unknown): string => str(text).replace(/\0/g, '');
 
-export async function oracleModel(m: ModelBuilder): Promise<void> {
+/**
+ * A table's time moves with its columns and keys, and with every trigger on it
+ * that is made, replaced, switched on or off, or dropped, whoever owns it. It
+ * has no fractions: a change right after one in the same second would not show.
+ */
+async function oracleVersion(rows: ModelBuilder['rows'], users: string): Promise<SchemaVersion> {
+    const sql = `SELECT COUNT(*) || ' ' || SUM(o.object_id) || ' ' || SUM(ROUND((o.last_ddl_time - DATE '2000-01-01') * 86400)) || ' ' || SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'),
+                        CASE WHEN MAX(o.last_ddl_time) > SYSDATE - 2 / 86400 THEN 1 ELSE 0 END, TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS')
+                 FROM all_objects o WHERE ${users.replace('@', 'o.owner')} AND o.object_type IN ('TABLE', 'VIEW', 'SYNONYM')`;
+    const [[value, fresh, now]] = await rows(sql);
+    return { sql, was: yes(fresh) ? null : str(value), at: str(now) };
+}
+
+/** Oracle: whether any of these was changed after `at`, even if it is now as it was. */
+export async function changedSince(rows: ModelBuilder['rows'], at: string, tables: Pick<Table, 'schema' | 'bare'>[]): Promise<boolean> {
+    for (let i = 0; i < tables.length; i += 500) {
+        const names = tables.slice(i, i + 500).map((t) => `(${textLiteral(t.schema, 'oracle')}, ${textLiteral(t.bare, 'oracle')})`).join(', ');
+        const [[changed]] = await rows(`SELECT COUNT(*) FROM all_objects o WHERE (o.owner, o.object_name) IN (${names}) AND o.object_type IN ('TABLE', 'VIEW') AND o.last_ddl_time >= TO_DATE('${at}', 'YYYYMMDDHH24MISS')`);
+        if (Number(changed)) return true;
+    }
+    return false;
+}
+
+export async function oracleModel(m: ModelBuilder): Promise<SchemaVersion> {
     // The schemas people made. Oracle's own hold thousands of tables nobody's statement means.
     // Named one by one: as a query inside each of these it takes a second a time.
     const [schemas, [[current, charset]]] = await Promise.all([
@@ -95,6 +124,7 @@ export async function oracleModel(m: ModelBuilder): Promise<void> {
     const own = textLiteral(str(current), 'oracle');
     const users = `(@ IN (${[...new Set([str(current), ...schemas.map((r) => str(r[0]))])].slice(0, 999).map((name) => textLiteral(name, 'oracle')).join(', ')}))`;
     const of = (column: string) => users.replace('@', column);
+    const version = await oracleVersion(m.rows, users);
     const [tables, copies, views, synonyms, columns, identities, keys, source, triggers] = await Promise.all([
         m.rows(`SELECT t.owner, t.table_name FROM all_tables t WHERE ${of('t.owner')} AND t.nested = 'NO' AND t.secondary = 'N' AND t.dropped = 'NO' AND (t.iot_type IS NULL OR t.iot_type = 'IOT')`),
         m.rows(`SELECT v.owner, v.mview_name FROM all_mviews v WHERE ${of('v.owner')}`),
@@ -141,7 +171,7 @@ export async function oracleModel(m: ModelBuilder): Promise<void> {
     }
     for (const c of keys.constraints) {
         if (c.type !== 'R' || !c.parent) continue;
-        for (const [i, column] of c.columns.entries()) m.fk(m.of(c.owner, c.table), c.name, m.of(c.parent.owner, c.parent.table), column, c.parent.columns[i], /CASCADE|SET/i.test(c.deleteRule));
+        for (const [i, column] of c.columns.entries()) m.fk(m.of(c.owner, c.table), c.name, m.of(c.parent.owner, c.parent.table), column, c.parent.columns[i], /CASCADE|SET/i.test(c.deleteRule), /CASCADE/i.test(c.deleteRule));
     }
     const bodies = new Map<string, string>();
     for (const r of source) {
@@ -149,6 +179,7 @@ export async function oracleModel(m: ModelBuilder): Promise<void> {
         bodies.set(id, (bodies.get(id) ?? '') + sourceLine(r[2]));
     }
     for (const r of triggers) m.of(r[0], r[1])?.triggers.push({ name: str(r[3]), sql: '', body: bodies.get(`${str(r[2])}.${str(r[3])}`) ?? '' });
+    return version;
 }
 
 /**

@@ -373,8 +373,12 @@ function readSqlitePlan(rows: unknown[][] | Record<string, unknown>[] | null): s
 export async function previewStatement(
     statement: StatementClassification,
     dialect: SqlDialect,
-    run: PreviewRunner,
+    ask: PreviewRunner,
+    /** `ask` sends what is asked in the same moment together, so ask what there is to ask before any of it is needed. */
+    ahead = false,
 ): Promise<ImpactEstimate> {
+    const asked = new Map<string, ReturnType<PreviewRunner>>();
+    const run: PreviewRunner = (sql) => asked.get(sql) ?? ask(sql);
     const estimate: ImpactEstimate = {
         statement,
         exactRows: null,
@@ -395,6 +399,18 @@ export async function previewStatement(
         if (!verdict.ok) throw new Error(`preview query rejected by guard: ${verdict.reason}`);
         return run(verdict.sql);
     };
+
+    if (ahead) {
+        const count = buildCountQuery(statement);
+        for (const sql of [count, count || statement.unbounded ? buildTableCountQuery(statement) : null]) {
+            const verdict = sql ? guardReadOnly(sql, dialect) : null;
+            if (verdict?.ok) asked.set(verdict.sql, ask(verdict.sql));
+        }
+        const plan = buildExplainQuery(statement.sql, dialect);
+        if (canValidate(statement, dialect)) asked.set(plan, ask(plan));
+        // Each is read below, where a failure is told; one that is not needed after all may fail in silence.
+        for (const answer of asked.values()) answer.catch(() => undefined);
+    }
 
     try {
         const countSql = buildCountQuery(statement);
@@ -543,7 +559,10 @@ export async function previewImpact(
     statements: StatementClassification[],
     dialect: SqlDialect,
     run: PreviewRunner,
+    /** `run` sends what is asked in the same moment together, so ask about every statement at once. */
+    atOnce = false,
 ): Promise<ImpactEstimate[]> {
+    if (atOnce) return Promise.all(statements.filter((s) => s.kind !== 'read').map((s) => previewStatement(s, dialect, run, dialect === 'postgres')));
     const previews: ImpactEstimate[] = [];
     for (const statement of statements) {
         if (statement.kind === 'read') continue;

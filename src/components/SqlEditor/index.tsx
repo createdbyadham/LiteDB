@@ -45,6 +45,7 @@ import { dbCancel, newQueryId, type RunError, type StatementResult } from '@/lib
 import { setInTransaction, visibleTables, type OpenConnection } from '@/lib/db/connections';
 import { PgClient } from '@/lib/db/pgClient';
 import { SchemaClient } from '@/lib/db/schemaClient';
+import { readTogether } from '@/lib/db/together';
 import { MySqlClient } from '@/lib/db/mysqlClient';
 import { useSafetyPolicy } from '@/hooks/useSafetyPolicy';
 import { useInlineSuggestionsSetting } from '@/hooks/useInlineSuggestionsSetting';
@@ -421,10 +422,6 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
 
   // --- helpers ----------------------------------------------------------------------
 
-  /** Reads for the impact preview and the validator. Never raises a toast. */
-  // Read-only whatever the text says: this runs before anyone has approved it.
-  const previewRunner: PreviewRunner = useCallback(async (sql) => (await client.query(sql, { readOnly: true })).rows, [client]);
-
   /**
    * Compile generated SQL against the live database and report the first
    * error, so the model can fix it before it reaches the editor. Compiled
@@ -722,7 +719,9 @@ const SqlEditor = ({ conn, refreshTables, requestAiDialog = null, onAiDialogRequ
     setIsPreviewing(true);
     setNoUndo(null);
     try {
-      const [next, refusal] = await Promise.all([previewImpact(decision.statements, dialect, previewRunner), undoRefusal(conn, decision.statements).catch(() => null)]);
+      const together = readTogether(client.id, dialect);
+      const reads: PreviewRunner = async (sql) => (await together(sql))?.rows ?? [];
+      const [next, refusal] = await Promise.all([previewImpact(decision.statements, dialect, reads, true), undoRefusal(conn, decision.statements).catch(() => null)]);
       if (gen !== previewGen.current) return;
       setPreviews(next);
       setNoUndo(refusal);

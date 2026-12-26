@@ -12,6 +12,7 @@
 import { DIALECT_NAMES } from '../sqlDialect';
 import { exercise, fixtureSql } from './privacyServerChecks';
 import { agentChecks } from './serverAgentChecks';
+import { dropScriptTables, scriptServerChecks } from './scriptServerChecks';
 import { clientOver, gridChecks, OTHER_SCHEMA, ORACLE_OTHER } from './serverClientChecks';
 import { openMsSqlForTests, openOracleForTests, type TestServer } from './serverTestDriver';
 import { undoChecks, undoEdges } from './serverUndoChecks';
@@ -19,7 +20,7 @@ import { undoChecks, undoEdges } from './serverUndoChecks';
 type Dialect = 'mssql' | 'oracle';
 
 const DATABASE = 'litedb_checks';
-const PARTS = ['grid', 'masking', 'agents', 'undo', 'edges'] as const;
+const PARTS = ['grid', 'masking', 'agents', 'undo', 'edges', 'scripts'] as const;
 
 const failed: string[] = [];
 function check(name: string, condition: boolean, detail = ''): void {
@@ -84,6 +85,7 @@ async function all(dialect: Dialect, url: string, parts: readonly string[]): Pro
         process.stdout.write(`  ${Math.round((Date.now() - started) / 1000)} s\n`);
     };
     try {
+        await dropScriptTables(server, dialect);
         await part('grid', 'the grid and the structure editor', () => gridChecks(check, server, dialect));
         const schemas = parts.includes('masking') || parts.includes('agents') ? await twoSchemas(server, dialect) : null;
         await part('masking', 'masking', async () => {
@@ -95,6 +97,7 @@ async function all(dialect: Dialect, url: string, parts: readonly string[]): Pro
         await part('agents', 'agents', () => agentChecks(check, server, dialect, schemas !== null));
         await part('undo', 'Undo', () => undoChecks(check, server, dialect));
         await part('edges', 'Undo, the awkward cases', () => undoEdges(check, server, dialect));
+        await part('scripts', 'scripts', () => scriptServerChecks(check, dialect, () => open(dialect, url)));
     } finally {
         await server.close();
     }

@@ -9,19 +9,32 @@
 
 import { MySqlCatalog, PostgresCatalog, SqliteCatalog, type QueryResult } from '../../../mcp/src/catalog';
 import { prepareUndoFor, withReturning, type CaptureOptions, type UndoSource } from '../../../mcp/src/undoCapture';
+import { CannotUndo, stillHolds, type Kept } from '../../../mcp/src/undoModel';
 import { classifyStatement, type StatementClassification } from '@/lib/sqlClassifier';
-import { serializeUndo, UNDO_FOLDER, UNDO_MAX_ROWS, UNDO_TOGETHER, type UndoNote, type UndoRecord } from '@/lib/undoWrite';
+import { tokenize } from '@/lib/sqlTokenizer';
+import { serializeUndo, UNDO_FOLDER, UNDO_TOGETHER, type UndoNote, type UndoRecord } from '@/lib/undoWrite';
 import { UNDO_DONE } from '@/lib/undoEvents';
 import type { OpenConnection } from './connections';
 import { dbRun, inTauri, type RunOptions, type StatementResult } from './native';
+import { readTogether } from './together';
+
+/** Made once a session, not before every file. */
+let undoFolder: Promise<void> | undefined;
 
 /** Undo files beside the audit log, where the Audit panel's Undo looks. */
 export async function saveUndoRecord(record: UndoRecord): Promise<string> {
     const fs = await import('@tauri-apps/plugin-fs');
     const base = { baseDir: fs.BaseDirectory.AppLocalData };
     const folder = `audit/${UNDO_FOLDER}`;
-    await fs.mkdir(folder, { ...base, recursive: true });
-    await fs.writeTextFile(`${folder}/${record.id}.json`, serializeUndo(record), base);
+    const write = () => fs.writeTextFile(`${folder}/${record.id}.json`, serializeUndo(record), base);
+    try {
+        await (undoFolder ??= fs.mkdir(folder, { ...base, recursive: true }));
+        await write();
+    } catch {
+        // Deleted since: make it again, and let a second failure through.
+        await (undoFolder = fs.mkdir(folder, { ...base, recursive: true }));
+        await write();
+    }
     return `${UNDO_FOLDER}/${record.id}.json`;
 }
 
@@ -37,26 +50,34 @@ export interface CaptureRoute {
     readOnly?: boolean;
 }
 
-function failed(response: Awaited<ReturnType<typeof dbRun>>): QueryResult {
+/**
+ * Rows a read may bring back. The rows of a table are asked for with a limit
+ * of their own, so this is for the lists of columns and keys, which have a row
+ * for each one in the database.
+ */
+const MOST_ROWS = 500_000;
+
+/** A list that was cut off looks like one of a database without the rest. */
+function whole(result: StatementResult | null | undefined): QueryResult {
+    if (result?.truncated) throw new CannotUndo(`This database has more than ${MOST_ROWS.toLocaleString('en-US')} columns, keys or other parts, more than LiteDB reads to work out what a write changes.`);
+    return { columns: result?.columns ?? [], rows: result?.rows ?? [], rowsAffected: 0 };
+}
+
+/** What each of a call's reads answered, from its statement `first` on. */
+function answers(response: Awaited<ReturnType<typeof dbRun>>, reads: number, first = 0): QueryResult[] {
     const error = response.errors[0];
     if (error) throw new Error(error.message);
-    const result = response.results[response.results.length - 1];
-    return result ? { columns: result.columns, rows: result.rows, rowsAffected: 0 } : { columns: [], rows: [], rowsAffected: 0 };
+    return Array.from({ length: reads }, (_, i) => whole(response.results.filter((r) => r.statement === first + i).pop()));
 }
 
 function reader(id: string, route: CaptureRoute, dialect: OpenConnection['dialect']) {
-    const options: RunOptions = { fullBlobs: true, session: route.session, readOnly: route.readOnly, maxRows: UNDO_MAX_ROWS * 2 };
+    const options: RunOptions = { fullBlobs: true, session: route.session, readOnly: route.readOnly, maxRows: MOST_ROWS };
     const guarded = dialect === 'postgres' && route.session && route.inTransaction;
-    return async (sql: string): Promise<QueryResult> => {
-        if (!guarded) return failed(await dbRun(id, [sql], options));
-        await dbRun(id, ['SAVEPOINT litedb_undo'], options);
-        const response = await dbRun(id, [sql], options);
-        if (response.errors.length > 0) {
-            await dbRun(id, ['ROLLBACK TO SAVEPOINT litedb_undo', 'RELEASE SAVEPOINT litedb_undo'], options);
-            return failed(response);
-        }
-        await dbRun(id, ['RELEASE SAVEPOINT litedb_undo'], options);
-        return failed(response);
+    return async (sqls: string[]): Promise<QueryResult[]> => {
+        if (!guarded) return answers(await dbRun(id, sqls, options), sqls.length);
+        const response = await dbRun(id, ['SAVEPOINT litedb_undo', ...sqls, 'RELEASE SAVEPOINT litedb_undo'], options);
+        if (response.errors.length > 0) await dbRun(id, ['ROLLBACK TO SAVEPOINT litedb_undo', 'RELEASE SAVEPOINT litedb_undo'], options);
+        return answers(response, sqls.length, 1);
     };
 }
 
@@ -107,12 +128,36 @@ class CaptureMySql extends MySqlCatalog {
     async close(): Promise<void> {}
 }
 
+/** Changes rows and nothing about the schema, so what is known of the catalog still holds after it. */
+const rowsOnly = (s: StatementClassification) => s.kind !== 'ddl' && ['INSERT', 'UPDATE', 'DELETE', 'REPLACE'].includes(s.verb);
+
+/** What may stand before a bracket in a read without any code of the database's own running. */
+const PLAIN = new Set(
+    'SELECT FROM WHERE AND OR NOT IN EXISTS ANY ALL SOME AS ON BY USING VALUES WITH UNION INTERSECT EXCEPT JOIN LATERAL OVER FILTER THEN ELSE WHEN CASE HAVING LIMIT OFFSET DISTINCT LIKE ILIKE BETWEEN MATERIALIZED COUNT SUM MIN MAX AVG COALESCE NULLIF LOWER UPPER LENGTH ROUND CAST EXTRACT NOW VARCHAR CHAR NUMERIC DECIMAL'.split(' '),
+);
+/** Whether it may run code: a procedure, or in Postgres a function in a SELECT, which can change the schema too. */
+const runsCode = (s: StatementClassification) =>
+    s.kind === 'unknown' ||
+    (s.kind === 'read' &&
+        s.dialect === 'postgres' &&
+        tokenize(s.sql, s.dialect).some((t, i, all) => all[i + 1]?.value === '(' && (t.kind === 'ident' || (t.kind === 'word' && !PLAIN.has(t.value)))));
+
+/** The catalog as each connection last read it, where asking whether it still holds is far quicker than reading it. */
+const lately = new WeakMap<object, NonNullable<Kept['last']>>();
+function nothingKept(conn: OpenConnection): Kept {
+    if (conn.dialect !== 'mssql' && conn.dialect !== 'oracle') return { large: new Set() };
+    const last = lately.get(conn.client) ?? {};
+    lately.set(conn.client, last);
+    return { large: new Set(), last };
+}
+
 function sourceFor(conn: OpenConnection, route: CaptureRoute): UndoSource {
-    const run = reader(conn.client.id, route, conn.dialect);
+    const readAll = reader(conn.client.id, route, conn.dialect);
+    const run = async (sql: string) => (await readAll([sql]))[0];
     // Their catalogs are read in mcp/src/undoCatalogs.ts, and columns only where rows are named one by one, which they never are.
     if (conn.dialect === 'mssql' || conn.dialect === 'oracle') return { dialect: conn.dialect, read: run, columns: async () => [] };
-    if (conn.dialect === 'mysql') return new CaptureMySql(run);
-    return conn.dialect === 'postgres' ? new CapturePostgres(run) : new CaptureSqlite(run);
+    if (conn.dialect === 'mysql') return Object.assign(new CaptureMySql(run), { readAll });
+    return conn.dialect === 'postgres' ? Object.assign(new CapturePostgres(run), { readAll }) : new CaptureSqlite(run);
 }
 
 export type { UndoNote };
@@ -122,8 +167,20 @@ export async function undoRefusal(conn: OpenConnection, statements: StatementCla
     if (!inTauri()) return null;
     const source = sourceFor(conn, { readOnly: true });
     const write = async () => '';
-    for (const statement of statements) {
-        const { undo, reason } = await prepareUndoFor(source, statement, conn.id, write, { around: true, returning: true }).catch(() => ({ undo: null, reason: null }));
+    const ask = (statement: StatementClassification) =>
+        prepareUndoFor(source, statement, conn.id, write, { around: true, returning: true }).catch(() => ({ undo: null, reason: null }));
+    // Nothing runs while this asks: the catalog is the same for every statement, and they can all be asked about at once.
+    source.kept = nothingKept(conn);
+    // One statement alone has nothing to wait for, and is quicker asked directly. SQL Server gained nothing from it.
+    const atOnce = conn.dialect !== 'mssql' && statements.length > 1;
+    if (atOnce) {
+        const read = readTogether(conn.client.id, conn.dialect, { fullBlobs: true, maxRows: MOST_ROWS });
+        source.read = async (sql) => whole(await read(sql));
+        if (source.readAll) source.readAll = (sqls) => Promise.all(sqls.map((sql) => source.read(sql)));
+    }
+    const asked = atOnce ? await Promise.all(statements.map(ask)) : null;
+    for (const [i, statement] of statements.entries()) {
+        const { undo, reason } = asked ? asked[i] : await ask(statement);
         // Later statements may be about what an earlier one is still to make.
         if (!undo && reason && statement === statements[0]) return reason;
         if (undo?.partial) return undo.partial;
@@ -169,7 +226,7 @@ export interface PreparedWrite {
      * transaction, with the isolation `dialect` needs when that is only for this.
      * Their rows go to `saved` through `pictures`.
      */
-    around?: { queries: string[]; dialect: OpenConnection['dialect']; pictures(before: unknown[][][], after: unknown[][][]): Promise<void> };
+    around?: { queries: string[]; kept?: string[]; dialect: OpenConnection['dialect']; pictures(before: unknown[][][], after: unknown[][][]): Promise<void> };
     /** The SQL to run: the statement, or the statement with RETURNING added. */
     sql: string;
     /** Whether `sql` is not the statement as written (the result rows are LiteDB's, not the user's). */
@@ -192,10 +249,60 @@ export class UndoCollector {
     constructor(
         private readonly conn: OpenConnection,
         private readonly route: CaptureRoute = {},
-    ) {}
+    ) {
+        this.kept = nothingKept(conn);
+    }
+
+    /** The catalog as the last statement left it. */
+    private kept: Kept;
+
+    /** On a server: the statements whose pictures were built from the catalog kept for the script. Null while it is asked for again each time. */
+    private built: StatementClassification[] | null = null;
+
+    /** Whether the script itself may have changed the schema since `keepCatalog`. */
+    altered = false;
 
     /** The open transaction is the user's own, so it may still be rolled back. */
     private open = false;
+
+    /**
+     * On a server: read the catalog once for the statements that follow. Someone
+     * else can add a trigger or a cascade to a table the script has yet to
+     * write, so this is only for a transaction that can be taken back when
+     * `catalogHeld` says so.
+     */
+    keepCatalog(on: boolean): void {
+        this.kept = nothingKept(this.conn);
+        this.built = on ? [] : null;
+        this.altered = false;
+    }
+
+    /** Whether the catalog still says what it did when the pictures were built from it. */
+    async catalogHeld(): Promise<boolean> {
+        const { kept, built } = this;
+        if (!built?.length || !kept.model) return true;
+        try {
+            // MySQL shows a transaction the catalog as it was when that began. Any other connection sees it as it is.
+            return await stillHolds(sourceFor(this.conn, this.conn.dialect === 'mysql' ? { readOnly: true } : this.route), await kept.model, built);
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Before a statement of such a script: whether what is kept can be, or, as
+     * this one may change the schema, whether it held until now.
+     */
+    async mayGoOn(statement: StatementClassification, writes: boolean): Promise<boolean> {
+        const code = runsCode(statement);
+        if (!this.built || (!code && (!writes || rowsOnly(statement)) && statement.kind !== 'session')) return true;
+        if (!(await this.catalogHeld())) return false;
+        this.kept = nothingKept(this.conn);
+        this.altered = true;
+        // What code did beside the database is not taken back by a ROLLBACK, so from here on the script is not to be run again.
+        this.built = code ? null : [];
+        return true;
+    }
 
     /** A script opened or closed a transaction on the session since this was made. */
     setInTransaction(inTransaction: boolean, byUser = inTransaction): void {
@@ -241,8 +348,17 @@ export class UndoCollector {
             this.byStatement.set(statement, value);
         };
         this.byStatement.set(statement, null);
+        const source = sourceFor(this.conn, this.route);
+        // In SQLite a transaction is enough: outside one, another program may change the schema between two statements.
+        const same = this.built !== null || (this.conn.dialect === 'sqlite' && this.route.inTransaction);
+        source.kept = same ? this.kept : nothingKept(this.conn);
+        this.built?.push(statement);
+        if (all.length > 1 || !rowsOnly(statement)) {
+            this.kept = nothingKept(this.conn);
+            if (this.built) this.built = [];
+        }
         const { undo, reason } = await prepareUndoFor(
-            sourceFor(this.conn, this.route),
+            source,
             all.length > 1 ? all.map((s) => classifyStatement(s, this.conn.dialect)) : statement,
             this.conn.id,
             saveUndoRecord,
@@ -264,6 +380,7 @@ export class UndoCollector {
         return {
             around: undo.around && {
                 queries: undo.around.queries,
+                kept: undo.around.kept,
                 dialect: this.conn.dialect,
                 pictures: async (before, after) => settle((await undo.around?.taken(before, after).catch(() => null)) ?? null),
             },

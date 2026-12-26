@@ -717,3 +717,9 @@ export function splitStatements(script: string, how: SqlDialect | Reading = {}):
 
     return statements;
 }
+
+/** Whether nothing in the text is left open: no string, comment or bracket would take in what is written after it. */
+export function closesItself(sql: string, dialect: SqlDialect): boolean {
+    const last = tokenize(`${sql}\n;`, dialect).pop();
+    return last?.value === ';' && last.depth === 0;
+}

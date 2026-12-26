@@ -1,6 +1,6 @@
-// SQL Server and Oracle for the self-tests, answering as the app's Rust
-// drivers do (src-tauri/src/db/mssql.rs, oracle.rs), through the drivers their
-// makers publish for Node. With LITEDB_DRIVERS_PORT set it is the Rust drivers
+// The servers for the self-tests, answering as the app's Rust drivers do
+// (src-tauri/src/db/mssql.rs, oracle.rs and the like), through the drivers for
+// Node. With LITEDB_DRIVERS_PORT set it is the Rust drivers
 // themselves, served on that port by src-tauri/src/db/bridge.rs.
 //
 // Named by EVAL_MSSQL_URL and EVAL_ORACLE_URL, in any form the connection
@@ -8,6 +8,7 @@
 
 import { isPlsql } from '../plsql';
 import { tokenize } from '../sqlTokenizer';
+import type { SqlDialect } from '../schemaTypes';
 import { decodeCell, type RunError, type RunOptions, type RunResponse, type StatementResult } from './native';
 import { parseServerUrl, SERVERS } from './serverUrls';
 
@@ -24,7 +25,8 @@ type Outcome = { results: Answer[] } | { error: string; code: string | null };
 const none = (rowsAffected = 0): Answer => ({ columns: [], columnTypes: [], rows: [], returnsRows: false, rowsAffected });
 
 /** LiteDB's own EXPLAIN: the statement after it, or null. */
-function explained(sql: string, dialect: 'mssql' | 'oracle'): string | null {
+function explained(sql: string, dialect: SqlDialect): string | null {
+    if (dialect !== 'mssql' && dialect !== 'oracle') return null;
     const [first, second] = tokenize(sql, dialect);
     if (first?.kind !== 'word' || first.value !== 'EXPLAIN' || !second || second.value === 'PLAN') return null;
     return sql.slice(second.start);
@@ -50,7 +52,7 @@ const rowsOver = (run: TestServer['run'], options?: RunOptions): TestServer['row
 /** On the connection the editor keeps, where a transaction stays open. */
 export const inSession = (server: TestServer): TestServer['rows'] => rowsOver(server.run, { session: true });
 
-function serverOf(session: Session, dialect: 'mssql' | 'oracle'): TestServer {
+function serverOf(session: Session, dialect: SqlDialect): TestServer {
     const runNow = async (statements: string[], options: RunOptions = {}): Promise<RunResponse> => {
         const results: StatementResult[] = [];
         const errors: RunError[] = [];
@@ -302,5 +304,52 @@ export async function openOracleForTests(url: string, as?: { username: string; p
             close: () => connection.close(),
         },
         'oracle',
+    );
+}
+
+/** A connection that answers statement by statement, with its own EXPLAIN. */
+function plainServer(dialect: 'postgres' | 'mysql', ask: (sql: string) => Promise<Answer>, close: () => Promise<void>): TestServer {
+    let open = false;
+    const send = async (sql: string): Promise<Outcome> => {
+        const [first, second] = tokenize(sql, dialect);
+        try {
+            const answer = await ask(sql);
+            if (first?.value === 'BEGIN') open = true;
+            if (first?.value === 'COMMIT' || (first?.value === 'ROLLBACK' && second?.value !== 'TO')) open = false;
+            return { results: [answer] };
+        } catch (error) {
+            const { message, code } = error as Error & { code?: string };
+            return { error: message, code: code ?? null };
+        }
+    };
+    const quiet = async (sql: string) => void (await send(sql));
+    return serverOf({ send, explain: send, begin: () => quiet('BEGIN'), commit: () => quiet('COMMIT'), rollback: () => quiet('ROLLBACK'), inTransaction: async () => open, close }, dialect);
+}
+
+export async function openPostgresForTests(url: string): Promise<TestServer> {
+    const { default: pg } = await import('pg');
+    const connection = new pg.Client({ connectionString: url });
+    await connection.connect();
+    return plainServer(
+        'postgres',
+        async (sql) => {
+            const { fields = [], rows = [], rowCount } = await connection.query({ text: sql, rowMode: 'array' });
+            return { columns: fields.map((f) => f.name), columnTypes: fields.map(() => ''), rows: rows as unknown[][], returnsRows: fields.length > 0, rowsAffected: fields.length ? 0 : (rowCount ?? 0) };
+        },
+        () => connection.end(),
+    );
+}
+
+export async function openMySqlForTests(url: string): Promise<TestServer> {
+    const mysql = await import('mysql2/promise');
+    const connection = await mysql.createConnection({ uri: url, supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
+    return plainServer(
+        'mysql',
+        async (sql) => {
+            const [rows, fields] = await connection.query({ sql, rowsAsArray: true });
+            if (!Array.isArray(rows)) return none(rows.affectedRows);
+            return { columns: fields.map((f) => f.name), columnTypes: fields.map(() => ''), rows: rows as unknown as unknown[][], returnsRows: true, rowsAffected: 0 };
+        },
+        () => connection.end(),
     );
 }

@@ -29,7 +29,7 @@ import {
     type UndoObject,
     type UndoRecord,
 } from '../../src/lib/undoWrite';
-import { CannotUndo, imageFor, leavesNothing, type Image } from './undoImage';
+import { CannotUndo, imageFor, leavesNothing, setsKey, type Image, type ImageSource } from './undoImage';
 import { UnknownTableError, type Database, type QueryResult } from './catalog';
 
 export interface PreparedUndo {
@@ -38,7 +38,7 @@ export interface PreparedUndo {
      * after it, and pass both to `taken` instead of calling `save`. Absent
      * when the pictures were taken by `prepareUndoFor` itself.
      */
-    around?: { queries: string[]; taken(before: unknown[][][], after: unknown[][][]): Promise<string | null> };
+    around?: { queries: string[]; kept?: string[]; taken(before: unknown[][][], after: unknown[][][]): Promise<string | null> };
     /** After `save` or `taken` returned null: why, when there was something to undo. */
     reason?(): string | null;
     /** What Undo will not put back, when it is not all of it. */
@@ -57,7 +57,7 @@ export interface PreparedUndo {
 export type UndoWriter = (record: UndoRecord) => Promise<string>;
 
 /** What capture reads through: the catalog of the connection the write runs on. */
-export type UndoSource = Pick<Database, 'dialect' | 'read' | 'columns'>;
+export type UndoSource = Pick<Database, 'dialect' | 'read' | 'columns'> & Pick<ImageSource, 'kept' | 'readAll'>;
 
 export interface CaptureOptions {
     /** Add RETURNING * to a Postgres INSERT; the caller runs `sql` and passes its result to `save`. */
@@ -324,7 +324,7 @@ async function imageUndo(
     // MySQL and Oracle commit at TRUNCATE, so its pictures cannot share a transaction with it.
     const apart = (db.dialect === 'mysql' || db.dialect === 'oracle') && statements.some((s) => s.verb === 'TRUNCATE');
     if (around && image.queries.length && !apart) {
-        return { around: { queries: image.queries, taken: keep }, save: async () => null, reason: () => why, partial: image.partial };
+        return { around: { queries: image.queries, kept: image.kept, taken: keep }, save: async () => null, reason: () => why, partial: image.partial };
     }
     const before = await image.look();
     return {
@@ -650,6 +650,9 @@ async function rowsUndo(
         key = ['rowid'];
         sql = sql.replace(/^SELECT \*/, 'SELECT rowid, *');
     }
+
+    // Undo would look for its rows under the key they had.
+    if (setsKey({ key, columns: key }, statement, db.dialect)) return { undo: null, reason: 'It gives rows a new key, so they could not be found again.' };
 
     const result: QueryResult = await db.read(sql);
     if (result.rows.length === 0) return { undo: null, reason: null };

@@ -4,16 +4,29 @@
 
 import type { SqlDialect } from '../../src/lib/schemaTypes';
 import type { StatementClassification } from '../../src/lib/sqlClassifier';
-import { firstRows } from '../../src/lib/sqlDialect';
+import { firstRows, textLiteral } from '../../src/lib/sqlDialect';
 import { EXECUTABLE_COMMENT, tokenize, type SqlToken } from '../../src/lib/sqlTokenizer';
 import { answerOf, insertRows, quoteName, type Change, type Row, type TableShape } from '../../src/lib/undoChange';
 import { UNDO_MAX_ROWS } from '../../src/lib/undoWrite';
 import type { QueryResult } from './catalog';
-import { isClobExpr, oracleLiteral, oracleModel, sqlServerLiteral, sqlServerModel } from './undoCatalogs';
+import { changedSince, isClobExpr, oracleLiteral, oracleModel, sqlServerLiteral, sqlServerModel } from './undoCatalogs';
 
 export interface ImageSource {
     dialect: SqlDialect;
     read(sql: string): Promise<QueryResult>;
+    /** Several reads that do not wait for each other, in one call. Left out, they are asked one by one. */
+    readAll?(sqls: string[]): Promise<QueryResult[]>;
+    /** What one statement of a script learned that still holds for the next. Left out, everything is read anew. */
+    kept?: Kept;
+}
+
+/** Dropped once a statement may have changed the schema. */
+export interface Kept {
+    model?: Promise<Model>;
+    /** Tables too large to picture whole. That is only a reason to look closer, so it is safe to remember. */
+    large: Set<string>;
+    /** The catalog last read on this connection, where one question tells whether it still holds. */
+    last?: { model?: Model };
 }
 
 export interface Image {
@@ -23,6 +36,8 @@ export interface Image {
      * come between. Empty for DDL.
      */
     queries: string[];
+    /** SQL Server: the same reads, in a form it keeps the plan of. An EXEC, which a read-only run does not take. */
+    kept?: string[];
     /** Read it, through the source. For DDL the only way. */
     look(): Promise<unknown>;
     /** The difference, from the pictures before and after. */
@@ -53,7 +68,10 @@ export interface ForeignKey {
     columns: string[];
     parent: string;
     refs: string[];
+    /** Its rule changes or deletes rows. */
     acts: boolean;
+    /** Rows go with the one they refer to. */
+    deletes: boolean;
 }
 
 export interface Table {
@@ -80,13 +98,81 @@ export interface Model {
     aliases: Map<string, string>;
     /** SQL Server: the open database, which a name may spell out. */
     database: string;
+    /** MySQL: the database it is of. */
+    schema?: string;
+    version?: SchemaVersion;
+}
+
+/** What tells whether the schema has changed since, without reading it again. */
+export interface SchemaVersion {
+    sql: string;
+    /** What `sql` answered right before the catalog was read. Null when that was too soon after a change to tell the next one by. */
+    was: string | null;
+    /** Oracle: the server's time then. */
+    at?: string;
 }
 
 export const str = (v: unknown) => (v === null || v === undefined ? '' : String(v));
 export const yes = (v: unknown) => v === true || v === 't' || v === 'true' || Number(v) === 1;
 export const q = (text: string) => `'${text.replace(/'/g, "''")}'`;
 
-export async function loadModel(db: ImageSource): Promise<Model> {
+/** The catalog, read once for a script whose source keeps it. */
+export function modelOf(db: ImageSource): Promise<Model> {
+    const { kept } = db;
+    if (!kept) return loadModel(db);
+    return (kept.model ??= newest(db, kept.last).catch((error) => {
+        // The next statement asks again.
+        kept.model = undefined;
+        throw error;
+    }));
+}
+
+async function newest(db: ImageSource, last: Kept['last']): Promise<Model> {
+    if (last?.model && (await sameVersion(db, last.model))) return last.model;
+    const model = await loadModel(db);
+    if (last) last.model = model;
+    return model;
+}
+
+async function sameVersion(db: ImageSource, { version }: Model): Promise<boolean> {
+    return !!version?.was && str((await db.read(version.sql)).rows[0]?.[0]) === version.was;
+}
+
+/**
+ * Whether the catalog still says of everything `statements` reach what it did
+ * when `was` was read. Asked after they have run, and that makes it safe: a
+ * table that was written cannot get another trigger, column or cascade before
+ * the transaction ends. Only Oracle lets it have a trigger, and notes when.
+ */
+export async function stillHolds(db: ImageSource, was: Model, statements: StatementClassification[]): Promise<boolean> {
+    if (await sameVersion(db, was)) return true;
+    const about = (model: Model) => {
+        const start = new Set<Table>();
+        const unknown: string[] = [];
+        for (const s of statements) {
+            try {
+                for (const t of targets(model, s, db.dialect)) start.add(t);
+            } catch {
+                unknown.push(s.sql);
+            }
+        }
+        const reached = reach(model, start, db.dialect);
+        const ids = new Set([...reached.keys()].map((t) => t.id));
+        const text = (list: unknown[]) => list.map((x) => JSON.stringify(x)).sort();
+        const said = JSON.stringify([
+            unknown,
+            text([...reached].map(([t, how]) => ({ ...t, how, triggers: text(t.triggers) }))),
+            text(model.fks.filter((f) => ids.has(f.child) || ids.has(f.parent))),
+        ]);
+        return { said, tables: [...reached.keys()] };
+    };
+    const before = about(was);
+    if (before.said !== about(await loadModel(db, was.schema)).said) return false;
+    return !was.version?.at || !(await changedSince(async (sql) => (await db.read(sql)).rows, was.version.at, before.tables));
+}
+
+/** `schema`: MySQL, the database to read, when it is not the one this connection has open. */
+export async function loadModel(db: ImageSource, schema?: string): Promise<Model> {
     const tables = new Map<string, Table>();
     const fks: ForeignKey[] = [];
     const aliases = new Map<string, string>();
@@ -96,6 +182,12 @@ export async function loadModel(db: ImageSource): Promise<Model> {
         return table;
     };
     const rows = async (sql: string) => (await db.read(sql)).rows;
+    const all = async (sqls: string[]) => {
+        if (db.readAll) return (await db.readAll(sqls)).map((r) => r.rows);
+        const out: unknown[][][] = [];
+        for (const sql of sqls) out.push(await rows(sql));
+        return out;
+    };
 
     if (db.dialect === 'sqlite') {
         const master = await rows(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`);
@@ -104,7 +196,9 @@ export async function loadModel(db: ImageSource): Promise<Model> {
             if (r[0] === 'table') add('main', str(r[1]), /^\s*CREATE\s+VIRTUAL/i.test(sql) ? 'virtual' : 'table', true, sql);
             if (r[0] === 'view') add('main', str(r[1]), 'view', true, sql);
         }
-        const find = (name: string) => [...tables.values()].find((t) => t.bare.toLowerCase() === name.toLowerCase());
+        const byName = new Map<string, Table>();
+        for (const t of tables.values()) if (!byName.has(t.bare.toLowerCase())) byName.set(t.bare.toLowerCase(), t);
+        const find = (name: string) => byName.get(name.toLowerCase());
         for (const r of master) if (r[0] === 'trigger') find(str(r[2]))?.triggers.push({ name: str(r[1]), sql: str(r[3]), body: str(r[3]) });
         // A list of names and a pragma for each, in one read.
         for (const r of await rows(
@@ -133,98 +227,95 @@ export async function loadModel(db: ImageSource): Promise<Model> {
             const parent = find(str(r[2]));
             if (!child || !parent) continue;
             const acts = [str(r[5]), str(r[6])].some((a) => /CASCADE|SET/i.test(a));
-            addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), r[4] === null ? (parent.keys[0]?.columns[0] ?? '') : str(r[4]), acts);
+            addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), r[4] === null ? (parent.keys[0]?.columns[0] ?? '') : str(r[4]), acts, /CASCADE/i.test(str(r[6])));
         }
         return { tables, fks, aliases, database: '' };
     }
 
     if (db.dialect === 'mssql' || db.dialect === 'oracle') {
         const of = (s: unknown, t: unknown) => tables.get(`${str(s)}.${str(t)}`);
-        await (db.dialect === 'mssql' ? sqlServerModel : oracleModel)({
+        const version = await (db.dialect === 'mssql' ? sqlServerModel : oracleModel)({
             rows,
             add,
             of,
             key: addKeyColumn,
-            fk: (child, name, parent, column, ref, acts) => (child && parent ? addFk(fks, child.id, name, parent.id, column, ref, acts) : null),
+            fk: (child, name, parent, column, ref, acts, deletes) => (child && parent ? addFk(fks, child.id, name, parent.id, column, ref, acts, deletes) : null),
             alias: (name, s, t) => {
                 const table = of(s, t);
                 if (table && !aliases.has(name)) aliases.set(name, table.id);
             },
         });
-        return { tables, fks, aliases, database: db.dialect === 'mssql' ? str((await rows('SELECT DB_NAME()'))[0]?.[0]) : '' };
+        return { tables, fks, aliases, version, database: db.dialect === 'mssql' ? str((await rows('SELECT DB_NAME()'))[0]?.[0]) : '' };
     }
 
     if (db.dialect === 'postgres') {
         const user = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'`;
-        for (const r of await rows(
+        const [listed, columns, keys, foreign, triggers] = await all([
             `SELECT n.nspname, c.relname, c.relkind, pg_table_is_visible(c.oid), CASE WHEN c.relkind = 'v' THEN pg_get_viewdef(c.oid) ELSE '' END
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v') AND NOT c.relispartition AND ${user}`,
-        )) add(str(r[0]), str(r[1]), str(r[2]) === 'v' ? 'view' : 'table', yes(r[3]), str(r[4]));
-        const of = (s: unknown, t: unknown) => tables.get(`${str(s)}.${str(t)}`);
-        for (const r of await rows(
             `SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attgenerated <> '', a.attidentity = 'a'
              FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE c.relkind IN ('r', 'p', 'v') AND a.attnum > 0 AND NOT a.attisdropped AND ${user} ORDER BY a.attrelid, a.attnum`,
-        )) {
-            const table = of(r[0], r[1]);
-            table?.columns.push({ name: str(r[2]), type: str(r[3]), generated: yes(r[4]) });
-            if (table && yes(r[5])) table.identity = true;
-        }
-        for (const r of await rows(
             `SELECT n.nspname, c.relname, i.relname, a.attname, x.indisprimary
              FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
              CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(num, ord) JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num
              WHERE x.indisunique AND x.indpred IS NULL AND x.indexprs IS NULL AND k.ord <= x.indnkeyatts AND ${user} ORDER BY x.indisprimary DESC, x.indexrelid, k.ord`,
-        )) addKeyColumn(of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
-        for (const r of await rows(
             `SELECT n.nspname, c.relname, k.conname, pn.nspname, p.relname, ca.attname, pa.attname, k.confdeltype, k.confupdtype
              FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
              CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY AS u(a, b, ord)
              JOIN pg_attribute ca ON ca.attrelid = c.oid AND ca.attnum = u.a JOIN pg_attribute pa ON pa.attrelid = p.oid AND pa.attnum = u.b
              WHERE k.contype = 'f' ORDER BY k.oid, u.ord`,
-        )) {
-            const child = of(r[0], r[1]);
-            const parent = of(r[3], r[4]);
-            if (child && parent) addFk(fks, child.id, str(r[2]), parent.id, str(r[5]), str(r[6]), /[cnd]/.test(str(r[7]) + str(r[8])));
-        }
-        for (const r of await rows(
             `SELECT n.nspname, c.relname, t.tgname, p.prosrc FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = t.tgfoid
              WHERE NOT t.tgisinternal AND t.tgenabled <> 'D'
              UNION ALL SELECT schemaname, tablename, rulename, definition FROM pg_rules WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND rulename <> '_RETURN'`,
-        )) of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
+        ]);
+        for (const r of listed) add(str(r[0]), str(r[1]), str(r[2]) === 'v' ? 'view' : 'table', yes(r[3]), str(r[4]));
+        const of = (s: unknown, t: unknown) => tables.get(`${str(s)}.${str(t)}`);
+        for (const r of columns) {
+            const table = of(r[0], r[1]);
+            table?.columns.push({ name: str(r[2]), type: str(r[3]), generated: yes(r[4]) });
+            if (table && yes(r[5])) table.identity = true;
+        }
+        for (const r of keys) addKeyColumn(of(r[0], r[1]), str(r[2]), str(r[3]), yes(r[4]));
+        for (const r of foreign) {
+            const child = of(r[0], r[1]);
+            const parent = of(r[3], r[4]);
+            if (child && parent) addFk(fks, child.id, str(r[2]), parent.id, str(r[5]), str(r[6]), /[cnd]/.test(str(r[7]) + str(r[8])), str(r[7]) === 'c');
+        }
+        for (const r of triggers) of(r[0], r[1])?.triggers.push({ name: str(r[2]), sql: '', body: str(r[3]) });
         return { tables, fks, aliases, database: '' };
     }
 
-    const database = str((await rows('SELECT DATABASE()'))[0]?.[0]);
+    const here = schema ? textLiteral(schema, 'mysql') : 'DATABASE()';
+    const [[current], listed, views, columns, keys, foreign, triggers] = await all([
+        `SELECT ${here}`,
+        `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${here}`,
+        `SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ${here}`,
+        `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COALESCE(GENERATION_EXPRESSION, '') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ${here} ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        `SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ${here} AND NON_UNIQUE = 0 ORDER BY TABLE_NAME, INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`,
+        `SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.REFERENCED_TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_COLUMN_NAME, c.UPDATE_RULE, c.DELETE_RULE
+         FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND c.TABLE_NAME = k.TABLE_NAME
+         WHERE k.TABLE_SCHEMA = ${here} AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+        `SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ${here}`,
+    ]);
+    const database = str(current?.[0]);
     if (!database) return { tables, fks, aliases, database: '' };
-    for (const r of await rows(`SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()`)) {
-        add(database, str(r[0]), str(r[1]) === 'VIEW' ? 'view' : 'table', true);
-    }
+    for (const r of listed) add(database, str(r[0]), str(r[1]) === 'VIEW' ? 'view' : 'table', true);
     const of = (t: unknown) => tables.get(`${database}.${str(t)}`);
-    for (const r of await rows(`SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()`)) {
+    for (const r of views) {
         const view = of(r[0]);
         if (view) view.body = str(r[1]);
     }
-    for (const r of await rows(
-        `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COALESCE(GENERATION_EXPRESSION, '') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION`,
-    )) of(r[0])?.columns.push({ name: str(r[1]), type: str(r[2]).toLowerCase(), generated: str(r[3]) !== '' });
-    for (const r of await rows(
-        `SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND NON_UNIQUE = 0 ORDER BY TABLE_NAME, INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`,
-    )) addKeyColumn(of(r[0]), str(r[1]), r[3] === null ? str(r[2]) : '', str(r[1]) === 'PRIMARY');
-    for (const r of await rows(
-        `SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.REFERENCED_TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_COLUMN_NAME, c.UPDATE_RULE, c.DELETE_RULE
-         FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND c.TABLE_NAME = k.TABLE_NAME
-         WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
-    )) {
+    for (const r of columns) of(r[0])?.columns.push({ name: str(r[1]), type: str(r[2]).toLowerCase(), generated: str(r[3]) !== '' });
+    for (const r of keys) addKeyColumn(of(r[0]), str(r[1]), r[3] === null ? str(r[2]) : '', str(r[1]) === 'PRIMARY');
+    for (const r of foreign) {
         const child = of(r[0]);
         const parent = of(r[2]);
-        if (child && parent) addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), str(r[4]), /CASCADE|SET/i.test(str(r[5]) + str(r[6])));
+        if (child && parent) addFk(fks, child.id, str(r[1]), parent.id, str(r[3]), str(r[4]), /CASCADE|SET/i.test(str(r[5]) + str(r[6])), /CASCADE/i.test(str(r[6])));
     }
-    for (const r of await rows(`SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()`)) {
-        of(r[0])?.triggers.push({ name: str(r[1]), sql: '', body: str(r[2]) });
-    }
-    return { tables, fks, aliases, database: '' };
+    for (const r of triggers) of(r[0])?.triggers.push({ name: str(r[1]), sql: '', body: str(r[2]) });
+    return { tables, fks, aliases, database: '', schema: database };
 }
 
 const keyNames = new WeakMap<Key, string>();
@@ -239,11 +330,11 @@ function addKeyColumn(table: Table | undefined, index: string, column: string, p
     key.columns.push(column);
 }
 
-function addFk(fks: ForeignKey[], child: string, name: string, parent: string, column: string, ref: string, acts: boolean): ForeignKey {
+function addFk(fks: ForeignKey[], child: string, name: string, parent: string, column: string, ref: string, acts: boolean, deletes: boolean): ForeignKey {
     const id = `${child}\0${name}`;
     let fk = fks.find((f) => fkNames.get(f) === id);
     if (!fk) {
-        fk = { child, parent, columns: [], refs: [], acts };
+        fk = { child, parent, columns: [], refs: [], acts, deletes };
         fkNames.set(fk, id);
         fks.push(fk);
     }
@@ -473,8 +564,8 @@ export function shapeOf(model: Model, t: Table, dialect: SqlDialect): TableShape
         triggers: t.triggers.map((x) => ({ name: x.name, sql: x.sql })),
         parents: model.fks.filter((f) => f.child === t.id && f.parent !== t.id).flatMap((f) => (model.tables.has(f.parent) ? [sqlName(model.tables.get(f.parent) as Table, dialect)] : [])),
         children: model.fks
-            .filter((f) => f.parent === t.id && f.acts && f.child !== t.id)
-            .flatMap((f) => (model.tables.has(f.child) ? [{ table: sqlName(model.tables.get(f.child) as Table, dialect), columns: f.columns, refs: f.refs }] : [])),
+            .filter((f) => f.parent === t.id && f.acts)
+            .flatMap((f) => (model.tables.has(f.child) ? [{ table: sqlName(model.tables.get(f.child) as Table, dialect), columns: f.columns, refs: f.refs, deletes: f.deletes }] : [])),
         self: model.fks.filter((f) => f.child === t.id && f.parent === t.id).map((f) => ({ columns: f.columns, refs: f.refs })),
         ...(t.identity ? { identity: true } : {}),
         ...(typeof t.identity === 'string' ? { identityColumn: t.identity } : {}),
