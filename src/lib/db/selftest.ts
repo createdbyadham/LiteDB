@@ -14,6 +14,7 @@ import { formatPostgresUrl, looksLikePostgresUrl, parsePostgresUrl } from './pgU
 import { postgresConnectionId } from '../connectionId';
 import { pgSupabaseDirectHint } from '../pgSslHint';
 import { detectDelimiter, headerNames, inferColumnType, parseCsv, sqlTypeFor } from './csv';
+import { tablesToJsonLines } from '../exportFormat';
 import {
     DATA_FILE_EXTENSIONS,
     SAVE_COPY_STATEMENT,
@@ -363,6 +364,30 @@ equal('booleans', inferColumnType(['true', 'false', 'yes']), 'boolean');
 equal('SQLite types', [sqlTypeFor('integer', 'sqlite'), sqlTypeFor('real', 'sqlite'), sqlTypeFor('date', 'sqlite')], ['INTEGER', 'REAL', 'TEXT']);
 equal('Postgres types', [sqlTypeFor('integer', 'postgres'), sqlTypeFor('timestamp', 'postgres')], ['bigint', 'timestamptz']);
 equal('empty and repeated header names are made unique', headerNames(['id', '', 'Id', 'name']), ['id', 'column_2', 'Id_2', 'name']);
+
+process.stdout.write('\nJSON Lines export\n');
+{
+    const empty = { name: 'empty', rows: [] };
+    equal('an empty table writes no lines', tablesToJsonLines([empty]), '');
+    const rows = [
+        { id: 9007199254740993n, note: 'one\r\n"two"', bytes: new Uint8Array([0, 255]) },
+        { id: 2, note: null, bytes: new Uint8Array() },
+    ];
+    equal(
+        'one object per line, with embedded newlines escaped, exact integers and base64 blobs',
+        tablesToJsonLines([{ name: 'notes', rows }]),
+        '{"id":"9007199254740993","note":"one\\r\\n\\"two\\"","bytes":"AP8="}\n{"id":2,"note":null,"bytes":""}\n',
+    );
+    equal(
+        'several tables keep their names outside the row and skip empty tables',
+        tablesToJsonLines([
+            { name: 'first', rows: [{ table: 'a', row: 1 }] },
+            empty,
+            { name: 'last', rows: [{ active: true }] },
+        ]),
+        '{"table":"first","row":{"table":"a","row":1}}\n{"table":"last","row":{"active":true}}\n',
+    );
+}
 
 process.stdout.write('\nSQL literals and copy formats\n');
 equal('strings double their quotes', sqlLiteral("it's", 'sqlite'), "'it''s'");
