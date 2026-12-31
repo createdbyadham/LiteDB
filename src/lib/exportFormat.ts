@@ -16,10 +16,24 @@ export function toJsonValue(value: unknown): unknown {
     return value;
 }
 
+function rowToJson(row: Record<string, unknown>): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(row).map(([k, v]) => [k, toJsonValue(v)]));
+}
+
 export function rowsToJson(rows: Record<string, unknown>[]): Record<string, unknown>[] {
-    return rows.map(row =>
-        Object.fromEntries(Object.entries(row).map(([k, v]) => [k, toJsonValue(v)])),
-    );
+    return rows.map(rowToJson);
+}
+
+/** Keep the table name outside the row so no column name is reserved. */
+export function tablesToJsonLines(tables: { name: string; rows: Record<string, unknown>[] }[]): string {
+    const lines: string[] = [];
+    for (const { name, rows } of tables) {
+        for (const row of rows) {
+            const values = rowToJson(row);
+            lines.push(JSON.stringify(tables.length === 1 ? values : { table: name, row: values }));
+        }
+    }
+    return lines.length === 0 ? '' : lines.join('\n') + '\n';
 }
 
 /** One RFC 4180 CSV field. NULL is an empty field. */

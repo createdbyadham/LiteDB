@@ -6,11 +6,11 @@ import { Label } from '@/components/ui/label';
 import { Loader2 } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { tauriService } from '@/lib/tauri';
-import { csvRow, rowsToJson } from '@/lib/exportFormat';
+import { csvRow, rowsToJson, tablesToJsonLines } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
 import { visibleTables, type OpenConnection } from '@/lib/db/connections';
 
-type DataFormat = 'csv' | 'json' | 'xlsx' | 'sql';
+type DataFormat = 'csv' | 'json' | 'jsonl' | 'xlsx' | 'sql';
 type ImageFormat = 'png' | 'svg';
 
 const ALL = '__all__';
@@ -54,6 +54,8 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
         data.length === 1
           ? JSON.stringify(rowsToJson(data[0].rows), null, 2)
           : JSON.stringify(Object.fromEntries(data.map((d) => [d.name, rowsToJson(d.rows)])), null, 2);
+    } else if (format === 'jsonl') {
+      output = tablesToJsonLines(data);
     } else if (format === 'sql') {
       extension = 'sql';
       const parts = await Promise.all(data.map((d) => (d.rows.length === 0 ? `-- ${d.name}: no rows` : conn.client.insertScript(d.name, d.columns, d.rows))));
@@ -130,6 +132,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
                   <>
                     <SelectItem value="csv">CSV</SelectItem>
                     <SelectItem value="json">JSON</SelectItem>
+                    <SelectItem value="jsonl">JSON Lines (.jsonl)</SelectItem>
                     <SelectItem value="xlsx">Excel (one sheet per table)</SelectItem>
                     <SelectItem value="sql">SQL INSERT statements</SelectItem>
                   </>
@@ -141,6 +144,11 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
                 )}
               </SelectContent>
             </Select>
+            {format === 'jsonl' && table === ALL && tables.length > 1 && (
+              <p className="text-xs text-muted-foreground">
+                Each line has the table name in <code>table</code> and the row’s columns in <code>row</code>.
+              </p>
+            )}
           </div>
         </div>
         <DialogFooter>
