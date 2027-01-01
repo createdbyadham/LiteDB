@@ -5,7 +5,7 @@ import StructureEditor, { type SavedTable } from '@/components/StructureEditor';
 import SqlEditor from '@/components/SqlEditor';
 import { SampleTour } from '@/components/SampleTour';
 import { isSampleConnection } from '@/lib/sampleDatabase';
-import SchemaVisualizer, { SchemaVisualizerRef } from '@/components/SchemaVisualizer';
+import SchemaVisualizer, { type SchemaExportFormat, type SchemaVisualizerRef } from '@/components/SchemaVisualizer';
 import AppLayout from '@/components/AppLayout';
 import StatusBar from '@/components/StatusBar';
 import { Sidebar, SidebarItem } from '@/components/Sidebar';
@@ -420,16 +420,16 @@ function Workspace({ conn }: { conn: OpenConnection }) {
   };
 
   const schemaVisualizerRef = useRef<SchemaVisualizerRef>(null);
-  const handleSchemaExport = async (format: 'png' | 'svg') => {
+  const handleSchemaExport = async (format: SchemaExportFormat) => {
     if (!schemaVisualizerRef.current) return;
     try {
-      const dataUrl = await schemaVisualizerRef.current.exportSchema(format);
-      if (!dataUrl) {
-        toast({ title: 'Error', description: 'Failed to generate schema image', variant: 'destructive' });
+      const output = await schemaVisualizerRef.current.exportSchema(format);
+      if (!output) {
+        toast({ title: 'Error', description: 'Failed to generate schema diagram', variant: 'destructive' });
         return;
       }
-      const result = await tauriService.exportDatabase(dataUrl, format);
-      if (result.success) toast({ title: 'Exported', description: `Schema saved as ${format.toUpperCase()}` });
+      const result = await tauriService.exportDatabase(output, format);
+      if (result.success) toast({ title: 'Exported', description: `Schema saved as ${format === 'mmd' ? 'Mermaid' : format.toUpperCase()}` });
       else if (result.error !== 'Export cancelled') toast({ title: 'Error', description: result.error || 'Failed to export schema', variant: 'destructive' });
     } catch (error) {
       reportError('Export failed', error);

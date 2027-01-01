@@ -6,12 +6,12 @@ import { Label } from '@/components/ui/label';
 import { Loader2 } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { tauriService } from '@/lib/tauri';
+import type { SchemaExportFormat } from '@/components/SchemaVisualizer';
 import { csvRow, rowsToJson } from '@/lib/exportFormat';
 import { buildXlsx } from '@/lib/xlsx';
 import { visibleTables, type OpenConnection } from '@/lib/db/connections';
 
 type DataFormat = 'csv' | 'json' | 'xlsx' | 'sql';
-type ImageFormat = 'png' | 'svg';
 
 const ALL = '__all__';
 
@@ -22,12 +22,12 @@ interface ExportDialogProps {
   mode?: 'data' | 'schema';
   /** Preselected table: the one on screen. */
   initialTable?: string;
-  onExportSchema?: (format: ImageFormat) => Promise<void>;
+  onExportSchema?: (format: SchemaExportFormat) => Promise<void>;
 }
 
 export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialTable, onExportSchema }: ExportDialogProps) {
   const tables = visibleTables(conn);
-  const [format, setFormat] = useState<DataFormat | ImageFormat>(mode === 'schema' ? 'png' : 'csv');
+  const [format, setFormat] = useState<DataFormat | SchemaExportFormat>(mode === 'schema' ? 'png' : 'csv');
   const [table, setTable] = useState<string>(initialTable || ALL);
   const [busy, setBusy] = useState(false);
 
@@ -81,7 +81,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
     setBusy(true);
     try {
       if (mode === 'schema') {
-        await onExportSchema?.(format as ImageFormat);
+        await onExportSchema?.(format as SchemaExportFormat);
         onOpenChange(false);
       } else {
         await exportData();
@@ -98,7 +98,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
       <DialogContent className="sm:max-w-[440px]">
         <DialogHeader>
           <DialogTitle>{mode === 'schema' ? 'Export schema diagram' : 'Export data'}</DialogTitle>
-          <DialogDescription>{mode === 'schema' ? 'Save the diagram as an image.' : 'Every row, not just the page on screen.'}</DialogDescription>
+          <DialogDescription>{mode === 'schema' ? 'Save the diagram as an image or Mermaid text.' : 'Every row, not just the page on screen.'}</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 py-2">
           {mode === 'data' && (
@@ -121,7 +121,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
           )}
           <div className="grid gap-1.5">
             <Label className="text-xs text-muted-foreground">Format</Label>
-            <Select value={format} onValueChange={(v) => setFormat(v as DataFormat | ImageFormat)}>
+            <Select value={format} onValueChange={(v) => setFormat(v as DataFormat | SchemaExportFormat)}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
@@ -137,6 +137,7 @@ export function ExportDialog({ open, onOpenChange, conn, mode = 'data', initialT
                   <>
                     <SelectItem value="png">PNG image</SelectItem>
                     <SelectItem value="svg">SVG image</SelectItem>
+                    <SelectItem value="mmd">Mermaid ER diagram (.mmd)</SelectItem>
                   </>
                 )}
               </SelectContent>
