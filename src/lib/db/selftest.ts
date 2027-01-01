@@ -60,6 +60,7 @@ import { mysqlTarget, postgresTarget, serverHandoff } from '../mcpHandoff';
 import { isSettingsShortcut } from '../commands';
 import { typesText } from '../caret';
 import { completionName } from '../types';
+import { schemaToMermaid } from '../schemaMermaid';
 import { columnOptions, tablesIn, type ColumnCatalog } from '../sqlComplete';
 import { classifyStatement } from '../sqlClassifier';
 import { splitStatements } from '../sqlTokenizer';
@@ -389,6 +390,67 @@ equal(
     formatRows(['a', 'b'], [['x|y', null]], 'markdown', { dialect: 'sqlite' }),
     '| a | b |\n| --- | --- |\n| x\\|y | NULL |',
 );
+
+process.stdout.write('\nMermaid schema export\n');
+{
+    const column = (name: string, pk = 0, type = 'int') => ({ cid: 0, name, type, pk, notnull: pk ? 1 : 0 });
+    const key = (id: number, seq: number, from: string, table: string, to = '') => ({
+        id, seq, from, table, to, on_update: 'NO ACTION', on_delete: 'NO ACTION', match: 'NONE',
+    });
+    const diagram = schemaToMermaid([
+        {
+            name: 'sales.orders',
+            columns: [column('order_id', 2), column('shop', 1)],
+            foreignKeys: [],
+            indexes: [],
+        },
+        {
+            name: 'order lines',
+            columns: [column('shop', 1), column('order_id', 2), column('line', 3), column('unit price', 0, 'decimal(10,2)')],
+            foreignKeys: [key(0, 1, 'order_id', 'sales.orders'), key(0, 0, 'shop', 'sales.orders')],
+            indexes: [],
+        },
+    ]);
+    equal('one relationship per constraint, in key order even with implicit target columns', diagram, [
+        'erDiagram',
+        '    "sales.orders" {',
+        '        int order_id PK',
+        '        int shop PK',
+        '    }',
+        '    "order lines" {',
+        '        int shop PK, FK',
+        '        int order_id PK, FK',
+        '        int line PK',
+        '        decimal(10_2) unit_price "unit price decimal(10,2)"',
+        '    }',
+        '    "sales.orders" ||--o{ "order lines" : "shop, order_id → shop, order_id"',
+        '',
+    ].join('\n'));
+
+    const self = schemaToMermaid([{
+        name: 'a"b',
+        columns: [column('id', 1), column('next_id'), column('outside')],
+        foreignKeys: [key(0, 0, 'next_id', 'a"b', 'id'), key(1, 0, 'outside', 'hidden', 'id')],
+        indexes: [{ name: 'next', unique: true, columns: ['next_id'] }],
+    }]);
+    equal('a nullable unique reference stays in the visible schema', self.split('\n').filter(line => line.includes(' : ')),
+        ['    "a#34;b" |o..o| "a#34;b" : "next_id → id"']);
+
+    const odd = schemaToMermaid([{
+        name: '订单',
+        columns: [column('pk'), column('编号'), column('unit price'), column('unit_price'), column('x"y\nvalue')],
+        foreignKeys: [],
+        indexes: [],
+    }]);
+    equal('reserved words, name collisions and quoted identifiers keep their original spelling', odd.split('\n').slice(1, 7), [
+        '    "订单" {',
+        '        int column1 "pk int"',
+        '        int column2 "编号 int"',
+        '        int unit_price_ "unit price int"',
+        '        int unit_price',
+        '        int x_y_value "x#34;y#10;value int"',
+    ]);
+}
 
 process.stdout.write('\ncell parsing\n');
 const col = (type: string, notnull = 0) => ({ name: 'c', type, notnull });

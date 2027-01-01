@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Export the schema diagram as Mermaid ER text (`.mmd`) to paste into a README, including columns, primary keys and foreign keys.
+
 ## [2.16.0] - 2026-12-26
 
 ### Added

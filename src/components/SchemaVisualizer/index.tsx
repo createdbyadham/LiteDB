@@ -40,6 +40,7 @@ import {
   Workflow
 } from 'lucide-react';
 import type { ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo } from '@/lib/types';
+import { schemaToMermaid, type SchemaTable } from '@/lib/schemaMermaid';
 import { Sidebar, SidebarItem } from '@/components/Sidebar';
 import { useSidebar } from '@/contexts/SidebarContext';
 
@@ -65,15 +66,10 @@ interface SchemaVisualizerProps {
   revision?: number;
 }
 
-export interface SchemaVisualizerRef {
-  exportSchema: (format: 'png' | 'svg') => Promise<string | null>;
-}
+export type SchemaExportFormat = 'png' | 'svg' | 'mmd';
 
-interface SchemaTable {
-  name: string;
-  columns: ColumnInfo[];
-  foreignKeys: ForeignKeyInfo[];
-  indexes: IndexInfo[];
+export interface SchemaVisualizerRef {
+  exportSchema: (format: SchemaExportFormat) => Promise<string | null>;
 }
 
 type LayoutMode = 'Default' | 'Grid' | 'TB';
@@ -358,8 +354,16 @@ const SchemaVisualizer = forwardRef<SchemaVisualizerRef, SchemaVisualizerProps>(
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('Default');
 
+  const loadedSchemaKey = useRef<string | null>(null);
   useImperativeHandle(ref, () => ({
-    exportSchema: async (format: 'png' | 'svg') => {
+    exportSchema: async (format: SchemaExportFormat) => {
+      if (format === 'mmd') {
+        // A reload can leave the previous diagram visible until the new tables arrive.
+        if (!schemaData.length || loadedSchemaKey.current !== tableKey) return null;
+        return schemaToMermaid(schemaData);
+      }
+
+
       if (!reactFlowInstance) {
         return null;
       }
@@ -461,6 +465,7 @@ const SchemaVisualizer = forwardRef<SchemaVisualizerRef, SchemaVisualizerProps>(
 
         if (!mounted) return;
 
+        loadedSchemaKey.current = tableKey;
         const signature = JSON.stringify(data);
         if (signature === laidOutSchemaRef.current) return;
         laidOutSchemaRef.current = signature;
